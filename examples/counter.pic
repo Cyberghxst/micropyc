@@ -1,0 +1,8 @@
+// Cuenta de 0 a 10 (un conteo cada 200 ms) y al llegar enciende RB1.
+$pinMode[RB1;output]
+$let[x;0]
+$while[$get[x]<10;
+  $set[x;$sum[$get[x];1]]
+  $delay[200]
+]
+$setPin[RB1;1]

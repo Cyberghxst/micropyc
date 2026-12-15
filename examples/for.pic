@@ -1,0 +1,9 @@
+// Parpadea RD0 cinco veces y se queda encendido
+$pinMode[RD0;output]
+$for[i;0;5;
+  $setPin[RD0;1]
+  $delay[200]
+  $setPin[RD0;0]
+  $delay[200]
+]
+$setPin[RD0;1]

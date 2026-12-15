@@ -1,0 +1,8 @@
+// Parpadeo en RB0
+$pinMode[RB0;output]
+$while[true;
+  $setPin[RB0;1]
+  $delay[500]
+  $setPin[RB0;0]
+  $delay[500]
+]

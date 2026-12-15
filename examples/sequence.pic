@@ -1,0 +1,18 @@
+// Dos LEDs alternando: RB0 y RB1 se turnan cada 300 ms.
+// El $if dentro del $while ejercita los campos anidados:
+// los ';' del $if no parten los campos del $while.
+$pinMode[RB0;output]
+$pinMode[RB1;output]
+$let[i;0]
+$while[true;
+  $if[$get[i]==0;
+    $setPin[RB0;1]
+    $setPin[RB1;0]
+    $set[i;1]
+  ;
+    $setPin[RB0;0]
+    $setPin[RB1;1]
+    $set[i;0]
+  ]
+  $delay[300]
+]

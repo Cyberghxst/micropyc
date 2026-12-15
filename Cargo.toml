@@ -1,0 +1,14 @@
+[package]
+name = "pic-compiler"
+version = "0.1.0"
+edition = "2021"
+description = "A tiny language that compiles to PIC16F877A machine code, written in Rust to learn compilers and Rust."
+license = "MIT"
+default-run = "pic-compiler"
+
+[dependencies]
+# None on purpose: std only, so `cargo test` works offline.
+
+[[bin]]
+name = "pic-ide"
+path = "src/bin/ide.rs"

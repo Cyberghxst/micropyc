@@ -1,0 +1,209 @@
+//! PIC16 midrange instruction encodings and a tiny two-pass assembler.
+//!
+//! Every instruction is one 14-bit word. The assembler collects lines
+//! (with optional labels), then resolves GOTO/CALL label references to
+//! addresses in a second pass. No external assembler is involved: the
+//! words produced here are exactly what goes into the .hex file.
+//!
+//! File-register operands are 7 bits wide in the instruction; the bank
+//! is selected separately with STATUS.RP0 (that is how TRISB at 0x86
+//! is reached: f = 0x06 with RP0 = 1).
+
+use std::collections::HashMap;
+
+// ---- Instruction encodings (PIC16F877A, 14-bit words) ----
+
+pub fn nop() -> u16 {
+    0x0000
+}
+
+pub fn return_() -> u16 {
+    0x0008
+}
+
+/// MOVLW k: load literal k into W.
+pub fn movlw(k: u8) -> u16 {
+    0x3000 | k as u16
+}
+
+/// MOVWF f: store W into file register f.
+pub fn movwf(f: u8) -> u16 {
+    0x0080 | (f as u16 & 0x7F)
+}
+
+/// MOVF f,W: load file register f into W.
+pub fn movf_w(f: u8) -> u16 {
+    0x0800 | (f as u16 & 0x7F)
+}
+
+/// CLRF f: clear file register f (and set Z).
+pub fn clrf(f: u8) -> u16 {
+    0x0180 | (f as u16 & 0x7F)
+}
+
+/// ADDWF f,W: W = W + f.
+pub fn addwf_w(f: u8) -> u16 {
+    0x0700 | (f as u16 & 0x7F)
+}
+
+/// ADDWF f,F: f = W + f.
+pub fn addwf_f(f: u8) -> u16 {
+    0x0780 | (f as u16 & 0x7F)
+}
+
+/// SUBWF f,W: W = f - W. Sets Z if the result is 0, and C if there
+/// was no borrow (f >= W). This is the heart of every comparison.
+pub fn subwf_w(f: u8) -> u16 {
+    0x0200 | (f as u16 & 0x7F)
+}
+
+/// INCF f,F: f = f + 1.
+pub fn incf_f(f: u8) -> u16 {
+    0x0A80 | (f as u16 & 0x7F)
+}
+
+/// DECFSZ f,F: f = f - 1, skip the next instruction if the result is 0.
+pub fn decfsz_f(f: u8) -> u16 {
+    0x0B80 | (f as u16 & 0x7F)
+}
+
+/// BCF f,b: clear bit b of f.
+pub fn bcf(f: u8, b: u8) -> u16 {
+    0x1000 | ((b as u16 & 0x7) << 7) | (f as u16 & 0x7F)
+}
+
+/// BSF f,b: set bit b of f.
+pub fn bsf(f: u8, b: u8) -> u16 {
+    0x1400 | ((b as u16 & 0x7) << 7) | (f as u16 & 0x7F)
+}
+
+/// BTFSC f,b: skip the next instruction if bit b of f is clear.
+pub fn btfsc(f: u8, b: u8) -> u16 {
+    0x1800 | ((b as u16 & 0x7) << 7) | (f as u16 & 0x7F)
+}
+
+/// BTFSS f,b: skip the next instruction if bit b of f is set.
+pub fn btfss(f: u8, b: u8) -> u16 {
+    0x1C00 | ((b as u16 & 0x7) << 7) | (f as u16 & 0x7F)
+}
+
+/// CALL k: call subroutine at word address k (11-bit, page 0 here).
+pub fn call(k: u16) -> u16 {
+    0x2000 | (k & 0x07FF)
+}
+
+/// GOTO k: jump to word address k (11-bit, page 0 here).
+pub fn goto(k: u16) -> u16 {
+    0x2800 | (k & 0x07FF)
+}
+
+// ---- Assembler ----
+
+enum Fix {
+    Word(u16),
+    Goto(String),
+    Call(String),
+}
+
+struct Line {
+    labels: Vec<String>,
+    text: String,
+    fix: Fix,
+}
+
+/// Collects instructions with labels, then resolves label addresses.
+/// Because every instruction is exactly one word, the address of a
+/// line is simply its index.
+#[derive(Default)]
+pub struct Assembler {
+    lines: Vec<Line>,
+    /// Labels waiting to attach to the next instruction. Several can
+    /// stack up (e.g. an `if` that ends where `__halt` begins).
+    pending_labels: Vec<String>,
+}
+
+impl Assembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attach a label to the next emitted instruction.
+    pub fn label(&mut self, name: &str) {
+        self.pending_labels.push(name.to_string());
+    }
+
+    /// Emit an instruction whose word is already known.
+    pub fn emit(&mut self, text: String, word: u16) {
+        self.lines.push(Line {
+            labels: std::mem::take(&mut self.pending_labels),
+            text,
+            fix: Fix::Word(word),
+        });
+    }
+
+    pub fn goto(&mut self, target: &str) {
+        self.lines.push(Line {
+            labels: std::mem::take(&mut self.pending_labels),
+            text: format!("GOTO {target}"),
+            fix: Fix::Goto(target.to_string()),
+        });
+    }
+
+    pub fn call(&mut self, target: &str) {
+        self.lines.push(Line {
+            labels: std::mem::take(&mut self.pending_labels),
+            text: format!("CALL {target}"),
+            fix: Fix::Call(target.to_string()),
+        });
+    }
+
+    /// Second pass: resolve labels to addresses and produce the words.
+    pub fn resolve(&self) -> Result<Vec<u16>, String> {
+        let mut addresses: HashMap<&str, u16> = HashMap::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            for label in &line.labels {
+                if addresses.insert(label.as_str(), index as u16).is_some() {
+                    return Err(format!("duplicate label '{label}'"));
+                }
+            }
+        }
+        let mut words = Vec::with_capacity(self.lines.len());
+        for line in &self.lines {
+            let word = match &line.fix {
+                Fix::Word(w) => *w,
+                Fix::Goto(target) => {
+                    let addr = addresses
+                        .get(target.as_str())
+                        .ok_or_else(|| format!("unknown label '{target}'"))?;
+                    goto(*addr)
+                }
+                Fix::Call(target) => {
+                    let addr = addresses
+                        .get(target.as_str())
+                        .ok_or_else(|| format!("unknown label '{target}'"))?;
+                    call(*addr)
+                }
+            };
+            words.push(word);
+        }
+        Ok(words)
+    }
+
+    /// Human-readable listing: address, encoded word, label, mnemonic.
+    pub fn listing(&self, words: &[u16]) -> String {
+        let mut out = String::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            let label = line
+                .labels
+                .iter()
+                .map(|name| format!("{name}:"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push_str(&format!(
+                "{index:04X}  {:04X}  {label:<16} {}\n",
+                words[index], line.text
+            ));
+        }
+        out
+    }
+}

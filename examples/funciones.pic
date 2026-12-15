@@ -1,0 +1,16 @@
+// Funciones con parámetros y valor de retorno
+$fn[parpadeo;veces;
+  $for[i;0;$get[veces];
+    $setPin[RB0;1]
+    $delay[200]
+    $setPin[RB0;0]
+    $delay[200]
+  ]
+]
+$fn[doble;n;
+  $return[$sum[$get[n];$get[n]]]
+]
+$pinMode[RB0;output]
+$call[parpadeo;3]
+$delay[1000]
+$call[parpadeo;$call[doble;2]]

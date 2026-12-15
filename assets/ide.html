@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IDE PIC — pic-compiler</title>
+<style>
+  :root {
+    --bg: #1a1d23;
+    --panel: #22262f;
+    --panel2: #262b36;
+    --border: #363d4d;
+    --text: #d7dce6;
+    --muted: #8b94a7;
+    --accent: #4da3ff;
+    --accent-dark: #2b6cb8;
+    --error: #ff6b6b;
+    --ok: #7ee2a0;
+    --gutter: #5b6478;
+    --line-h: 1.45;
+    --font: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, Menlo, monospace;
+    --font-size: 14px;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  header h1 .chip { color: var(--muted); font-weight: 400; font-size: 13px; }
+  header .spacer { flex: 1; }
+  label { color: var(--muted); font-size: 13px; }
+  select, button {
+    font: inherit;
+    font-size: 14px;
+    color: var(--text);
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  #compileBtn {
+    background: var(--accent-dark);
+    border-color: var(--accent-dark);
+    color: #fff;
+    font-weight: 600;
+  }
+  #compileBtn:hover:not(:disabled) { background: var(--accent); }
+  #status { font-size: 13px; color: var(--muted); min-height: 1em; }
+  #status.ok { color: var(--ok); }
+  #status.error { color: var(--error); }
+  #filename {
+    font-family: var(--font);
+    font-size: 13px;
+    color: var(--text);
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    white-space: nowrap;
+  }
+  #filename .dirty { color: var(--accent); }
+  main {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  .editor-wrap {
+    flex: 1.1;
+    display: flex;
+    min-width: 0;
+    border-right: 1px solid var(--border);
+    background: #15181e;
+  }
+  #gutter {
+    padding: 12px 8px 12px 12px;
+    text-align: right;
+    color: var(--gutter);
+    font-family: var(--font);
+    font-size: var(--font-size);
+    line-height: var(--line-h);
+    overflow: hidden;
+    user-select: none;
+    white-space: pre;
+    min-width: 3em;
+  }
+  #gutter .err-line { color: var(--error); font-weight: 700; }
+  .code-area { position: relative; flex: 1; min-width: 0; }
+  #highlight, #editor {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 12px;
+    font-family: var(--font);
+    font-size: var(--font-size);
+    line-height: var(--line-h);
+    tab-size: 2;
+    white-space: pre;
+    overflow: auto;
+  }
+  #highlight { pointer-events: none; color: var(--text); }
+  #editor {
+    background: transparent;
+    color: transparent;
+    caret-color: var(--text);
+    border: 0;
+    outline: none;
+    resize: none;
+  }
+  #editor::selection { background: rgba(77, 163, 255, 0.35); }
+  .tok-func { color: #82c7ff; font-weight: 600; }
+  .tok-num { color: #ffb86b; }
+  .tok-comment { color: #6a7386; font-style: italic; }
+  .tok-pin { color: #c792ea; }
+  .tok-kw { color: #7ee2a0; }
+  .output-wrap {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: var(--panel);
+  }
+  .tabs {
+    display: flex;
+    gap: 2px;
+    padding: 8px 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .tabs button {
+    border-bottom: none;
+    border-radius: 6px 6px 0 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--font);
+    font-size: 13px;
+  }
+  .tabs button.active { background: #15181e; color: var(--text); }
+  #errorBanner {
+    display: none;
+    margin: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--error);
+    border-radius: 6px;
+    color: var(--error);
+    background: rgba(255, 107, 107, 0.08);
+    font-family: var(--font);
+    font-size: 13px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .output-panels { flex: 1; min-height: 0; position: relative; }
+  .output-panels pre {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 12px;
+    overflow: auto;
+    font-family: var(--font);
+    font-size: 13px;
+    line-height: var(--line-h);
+    background: #15181e;
+    color: var(--text);
+    white-space: pre;
+  }
+  .output-panels pre.hidden { display: none; }
+  .placeholder { color: var(--muted); }
+  footer {
+    padding: 6px 14px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12px;
+    background: var(--panel);
+  }
+  kbd {
+    font-family: var(--font);
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0 4px;
+  }
+  @media (max-width: 800px) {
+    main { flex-direction: column; }
+    .editor-wrap { border-right: none; border-bottom: 1px solid var(--border); min-height: 45%; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>IDE PIC <span class="chip">· PIC16F877A</span></h1>
+  <span id="filename" title="Archivo actual">sin título</span>
+  <button id="newBtn">Nuevo</button>
+  <button id="saveBtn">Guardar</button>
+  <button id="saveAsBtn">Guardar como</button>
+  <label for="fileSelect">Archivos:</label>
+  <select id="fileSelect"></select>
+  <button id="openBtn" disabled>Abrir</button>
+  <label for="exampleSelect">Ejemplo:</label>
+  <select id="exampleSelect">
+    <option value="" disabled hidden>—</option>
+    <option value="blink">blink — parpadeo en RB0</option>
+    <option value="counter">counter — cuenta hasta 10</option>
+    <option value="sequence">sequence — dos LEDs alternando</option>
+    <option value="button">button — botón en RB1 enciende RB0</option>
+    <option value="for">for — parpadea RD0 cinco veces</option>
+    <option value="funciones">funciones — $fn, $call y $return</option>
+  </select>
+  <div class="spacer"></div>
+  <span id="status" role="status"></span>
+  <button id="downloadBtn" disabled>Descargar .hex</button>
+  <button id="compileBtn">Compilar</button>
+</header>
+<main>
+  <div class="editor-wrap">
+    <div id="gutter">1</div>
+    <div class="code-area">
+      <pre id="highlight" aria-hidden="true"></pre>
+      <textarea id="editor" spellcheck="false" autocomplete="off"
+        autocapitalize="off" autocorrect="off"
+        aria-label="Editor de código .pic"></textarea>
+    </div>
+  </div>
+  <div class="output-wrap">
+    <div class="tabs" role="tablist">
+      <button id="tabAsm" class="active" role="tab">programa.asm</button>
+      <button id="tabHex" role="tab">programa.hex</button>
+    </div>
+    <div id="errorBanner"></div>
+    <div class="output-panels">
+      <pre id="asmOut"><span class="placeholder">Pulsa «Compilar» (o Ctrl+Enter) para ver el listado ensamblador.</span></pre>
+      <pre id="hexOut" class="hidden"><span class="placeholder">Aquí aparecerá el Intel HEX listo para grabar.</span></pre>
+    </div>
+  </div>
+</main>
+<footer>
+  Sintaxis estilo BDFD: <kbd>$funcion[campo;campo]</kbd> ·
+  <kbd>Ctrl</kbd>+<kbd>Enter</kbd> compila · <kbd>Ctrl</kbd>+<kbd>S</kbd> guarda
+  en <kbd>proyectos/</kbd> · <kbd>Tab</kbd> inserta dos espacios
+</footer>
+<script>
+"use strict";
+// Example sources, embedded by the server binary (works offline).
+const EXAMPLES = __EXAMPLES_JSON__;
+
+const editor = document.getElementById("editor");
+const highlight = document.getElementById("highlight");
+const gutter = document.getElementById("gutter");
+const statusEl = document.getElementById("status");
+const errorBanner = document.getElementById("errorBanner");
+const asmOut = document.getElementById("asmOut");
+const hexOut = document.getElementById("hexOut");
+const downloadBtn = document.getElementById("downloadBtn");
+const compileBtn = document.getElementById("compileBtn");
+const filenameEl = document.getElementById("filename");
+const fileSelect = document.getElementById("fileSelect");
+const openBtn = document.getElementById("openBtn");
+const exampleSelect = document.getElementById("exampleSelect");
+let lastHex = null;
+let errorLine = null;
+// File state: currentName is the proyectos/ file being edited (null
+// for sin título / examples, so Guardar prompts for a name);
+// displayName is what the header shows; savedContent is the content
+// as last saved or loaded, to detect unsaved changes.
+let currentName = null;
+let displayName = "sin título";
+let savedContent = "";
+let selectedExample = "blink";
+
+const STARTER_TEMPLATE =
+  "// Programa nuevo\n" +
+  "$pinMode[RB0;output]\n" +
+  "$while[true;\n" +
+  "  $setPin[RB0;1]\n" +
+  "  $delay[500]\n" +
+  "  $setPin[RB0;0]\n" +
+  "  $delay[500]\n" +
+  "]\n";
+
+function isDirty() {
+  return editor.value !== savedContent;
+}
+
+function updateFilename() {
+  filenameEl.textContent = displayName;
+  if (isDirty()) {
+    const dot = document.createElement("span");
+    dot.className = "dirty";
+    dot.textContent = " ●";
+    dot.title = "Cambios sin guardar";
+    filenameEl.appendChild(dot);
+  }
+}
+
+function confirmDiscard() {
+  return !isDirty() ||
+    confirm("Tienes cambios sin guardar. ¿Descartarlos?");
+}
+
+// Load content into the editor as a fresh, unmodified document.
+function loadContent(content, name, label) {
+  editor.value = content;
+  currentName = name;
+  displayName = label;
+  savedContent = content;
+  errorLine = null;
+  errorBanner.style.display = "none";
+  renderEditor();
+  updateFilename();
+  editor.focus();
+}
+
+async function refreshFiles(selectName) {
+  try {
+    const resp = await fetch("/files");
+    const data = await resp.json();
+    const files = data.files || [];
+    const keep = selectName || fileSelect.value;
+    fileSelect.innerHTML = "";
+    if (files.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "(sin archivos)";
+      opt.disabled = true;
+      fileSelect.appendChild(opt);
+      openBtn.disabled = true;
+    } else {
+      for (const name of files) {
+        const opt = document.createElement("option");
+        opt.value = name;
+        opt.textContent = name;
+        fileSelect.appendChild(opt);
+      }
+      if (files.includes(keep)) fileSelect.value = keep;
+      openBtn.disabled = false;
+    }
+  } catch (err) {
+    setStatus("No se pudo listar proyectos/: " + err, "error");
+  }
+}
+
+async function openFile() {
+  const name = fileSelect.value;
+  if (!name || !confirmDiscard()) return;
+  try {
+    const resp = await fetch("/file?name=" + encodeURIComponent(name));
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      throw new Error(data.error || ("HTTP " + resp.status));
+    }
+    const content = await resp.text();
+    exampleSelect.value = "";
+    selectedExample = "";
+    loadContent(content, name, name);
+    setStatus("Abierto: " + name, "ok");
+  } catch (err) {
+    setStatus("No se pudo abrir " + name + ": " + err.message, "error");
+  }
+}
+
+function validName(name) {
+  return /^[A-Za-z0-9._-]+\.pic$/.test(name) &&
+    !name.startsWith(".") && !name.includes("..");
+}
+
+async function saveFile(alwaysPrompt) {
+  let name = currentName;
+  if (!name || alwaysPrompt) {
+    const suggested = currentName || "programa.pic";
+    const answer = prompt("Nombre del archivo (en proyectos/):", suggested);
+    if (answer === null) return; // cancelled
+    name = answer.trim();
+    if (name && !name.endsWith(".pic")) name += ".pic";
+    if (!validName(name)) {
+      setStatus("Nombre no válido: usa letras, números, . _ - y termina en .pic",
+        "error");
+      return;
+    }
+  }
+  try {
+    const resp = await fetch("/file?name=" + encodeURIComponent(name), {
+      method: "POST",
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      body: editor.value
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || ("HTTP " + resp.status));
+    }
+    currentName = name;
+    displayName = name;
+    savedContent = editor.value;
+    updateFilename();
+    setStatus("Guardado: " + name, "ok");
+    refreshFiles(name);
+  } catch (err) {
+    setStatus("No se pudo guardar: " + err.message, "error");
+  }
+}
+
+document.getElementById("newBtn").addEventListener("click", () => {
+  if (!confirmDiscard()) return;
+  exampleSelect.value = "";
+  selectedExample = "";
+  loadContent(STARTER_TEMPLATE, null, "sin título");
+  setStatus("", "");
+});
+document.getElementById("saveBtn").addEventListener("click", () => saveFile(false));
+document.getElementById("saveAsBtn").addEventListener("click", () => saveFile(true));
+openBtn.addEventListener("click", openFile);
+fileSelect.addEventListener("dblclick", openFile);
+document.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    saveFile(false);
+  }
+});
+
+function escapeHtml(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+// Simple hand-written scanner: comments, $functions, numbers, pins, keywords.
+function highlightCode(src) {
+  let out = "";
+  let i = 0;
+  const isIdentStart = c => /[A-Za-z_]/.test(c);
+  const isIdent = c => /[A-Za-z0-9_]/.test(c);
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "/" && src[i + 1] === "/") {
+      let j = i;
+      while (j < src.length && src[j] !== "\n") j++;
+      out += '<span class="tok-comment">' + escapeHtml(src.slice(i, j)) + "</span>";
+      i = j;
+    } else if (c === "$" && isIdentStart(src[i + 1] || "")) {
+      let j = i + 1;
+      while (j < src.length && isIdent(src[j])) j++;
+      out += '<span class="tok-func">' + escapeHtml(src.slice(i, j)) + "</span>";
+      i = j;
+    } else if (/[0-9]/.test(c)) {
+      let j = i;
+      // Decimal, 0x hex, 0b binary.
+      while (j < src.length && /[0-9A-Za-z]/.test(src[j])) j++;
+      out += '<span class="tok-num">' + escapeHtml(src.slice(i, j)) + "</span>";
+      i = j;
+    } else if (isIdentStart(c)) {
+      let j = i;
+      while (j < src.length && isIdent(src[j])) j++;
+      const word = src.slice(i, j);
+      if (/^R[BCD][0-7]$/.test(word)) {
+        out += '<span class="tok-pin">' + escapeHtml(word) + "</span>";
+      } else if (word === "output" || word === "input" ||
+                 word === "true" || word === "false") {
+        out += '<span class="tok-kw">' + escapeHtml(word) + "</span>";
+      } else {
+        out += escapeHtml(word);
+      }
+      i = j;
+    } else {
+      out += escapeHtml(c);
+      i++;
+    }
+  }
+  // Trailing newline so the overlay height matches the textarea.
+  return out + "\n";
+}
+
+function renderEditor() {
+  highlight.innerHTML = highlightCode(editor.value);
+  const lines = editor.value.split("\n").length;
+  let g = "";
+  for (let n = 1; n <= lines; n++) {
+    g += (n === errorLine)
+      ? '<span class="err-line">' + n + "</span>\n"
+      : n + "\n";
+  }
+  gutter.innerHTML = g;
+  syncScroll();
+}
+
+function syncScroll() {
+  highlight.scrollTop = editor.scrollTop;
+  highlight.scrollLeft = editor.scrollLeft;
+  gutter.scrollTop = editor.scrollTop;
+}
+
+editor.addEventListener("input", () => {
+  errorLine = null;
+  renderEditor();
+  updateFilename();
+});
+editor.addEventListener("scroll", syncScroll);
+editor.addEventListener("keydown", e => {
+  if (e.key === "Tab") {
+    e.preventDefault();
+    const start = editor.selectionStart;
+    editor.setRangeText("  ", start, editor.selectionEnd, "end");
+    errorLine = null;
+    renderEditor();
+    updateFilename();
+  } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    compile();
+  }
+});
+
+exampleSelect.addEventListener("change", e => {
+  if (!confirmDiscard()) {
+    exampleSelect.value = selectedExample; // keep what was loaded
+    return;
+  }
+  selectedExample = e.target.value;
+  // Examples are read-only starting points: currentName stays null so
+  // Guardar prompts for a name and saves a copy into proyectos/.
+  loadContent(EXAMPLES[selectedExample] || "", null,
+    selectedExample + ".pic (ejemplo)");
+  setStatus("", "");
+});
+
+function setStatus(text, cls) {
+  statusEl.textContent = text;
+  statusEl.className = cls || "";
+}
+
+function showTab(which) {
+  asmOut.classList.toggle("hidden", which !== "asm");
+  hexOut.classList.toggle("hidden", which !== "hex");
+  document.getElementById("tabAsm").classList.toggle("active", which === "asm");
+  document.getElementById("tabHex").classList.toggle("active", which === "hex");
+}
+document.getElementById("tabAsm").addEventListener("click", () => showTab("asm"));
+document.getElementById("tabHex").addEventListener("click", () => showTab("hex"));
+
+function goToLine(line) {
+  const lines = editor.value.split("\n");
+  if (line < 1 || line > lines.length) return;
+  let pos = 0;
+  for (let n = 0; n < line - 1; n++) pos += lines[n].length + 1;
+  editor.focus();
+  editor.setSelectionRange(pos, pos + lines[line - 1].length);
+  const lineHeight = parseFloat(getComputedStyle(editor).lineHeight) || 20;
+  editor.scrollTop = Math.max(0, (line - 3) * lineHeight);
+  syncScroll();
+}
+
+async function compile() {
+  compileBtn.disabled = true;
+  setStatus("Compilando…", "");
+  try {
+    const resp = await fetch("/compile", {
+      method: "POST",
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      body: editor.value
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      errorLine = null;
+      errorBanner.style.display = "none";
+      asmOut.textContent = data.asm;
+      hexOut.textContent = data.hex;
+      lastHex = data.hex;
+      downloadBtn.disabled = false;
+      setStatus("Compilado: " + data.words + " palabras", "ok");
+      renderEditor();
+    } else {
+      const msg = data.error || "Error desconocido";
+      errorBanner.textContent = "Error de compilación: " + msg;
+      errorBanner.style.display = "block";
+      setStatus("Error de compilación", "error");
+      const m = /line\s+(\d+)/.exec(msg);
+      errorLine = m ? parseInt(m[1], 10) : null;
+      renderEditor();
+      if (errorLine) goToLine(errorLine);
+    }
+  } catch (err) {
+    errorBanner.textContent = "No se pudo contactar el servidor local: " + err;
+    errorBanner.style.display = "block";
+    setStatus("Sin conexión con el servidor", "error");
+  } finally {
+    compileBtn.disabled = false;
+  }
+}
+compileBtn.addEventListener("click", compile);
+
+downloadBtn.addEventListener("click", () => {
+  if (!lastHex) return;
+  const blob = new Blob([lastHex], { type: "text/plain" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "programa.hex";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+});
+
+// Start with the blink example loaded, and list proyectos/.
+exampleSelect.value = "blink";
+loadContent(EXAMPLES.blink || "", null, "blink.pic (ejemplo)");
+refreshFiles();
+</script>
+</body>
+</html>
