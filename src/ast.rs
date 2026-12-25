@@ -141,7 +141,8 @@ pub enum Expr {
     /// 8 bits of the 10-bit result, left-justified in ADRESH).
     AdcRead(AnalogPin),
     Bin(Box<Expr>, BinOp, Box<Expr>),
-    /// `datos[i]` — one element of a fixed-size list/tuple.
+    /// `datos[i]` / `mensaje[i]` — one element/character code
+    /// of a fixed-size list/tuple/string.
     /// `name` is the array's base variable; codegen knows its
     /// bank-0 base address and adds the index through FSR/INDF
     /// (a literal index could be direct, but one path keeps the
@@ -195,13 +196,15 @@ pub enum Stmt {
     Let { name: String, init: Option<Expr> },
     /// `x = expr` assigning an existing variable
     Assign { name: String, expr: Expr },
-    /// `datos = [1, 2, 3]` declaring a fixed-size list/tuple:
-    /// one bank-0 byte per element, allocated contiguously in
-    /// declaration order, initialised in order.
+    /// `datos = [1, 2, 3]` / `mensaje = "hola"` declaring a
+    /// fixed-size list/tuple/string: one bank-0 byte per
+    /// element/character, allocated contiguously in declaration
+    /// order, initialised in order. (An empty string never
+    /// reaches the AST: it has no allocation.)
     LetArray { name: String, inits: Vec<Expr> },
-    /// `datos = [4, 5, 6]` re-initialising an existing list of
-    /// the same length (the frontend rejects a different size:
-    /// the allocation is fixed at compile time).
+    /// `datos = [4, 5, 6]` re-initialising an existing
+    /// list/tuple/string of the same length (the frontend
+    /// rejects a different size: the allocation is fixed).
     AssignArray { name: String, inits: Vec<Expr> },
     /// `datos[i] = expr`. The index is evaluated once, parked,
     /// then the value is evaluated, so `datos[i] = datos[j]`

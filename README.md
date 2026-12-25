@@ -273,10 +273,11 @@ literal de más de 60 segundos es error: usa un lazo.
   (`x = a and b` es error: en Python eso devuelve un operando, no
   un booleano; asigna dentro de un `if`). Sin comparaciones
   encadenadas (`0 < x < 5`).
-- Los floats solo existen dentro de `time.sleep(...)`; los strings
-  solo como nombre de pin. Sin listas, dicts ni tuplas: cada
-  variable es un solo `u8` (las clases sí existen, ver abajo).
-  Sin `print()`: el PIC no tiene consola (mira un LED).
+- Los floats solo existen dentro de `time.sleep(...)`. Sin dicts:
+  cada variable es un solo `u8`, salvo listas, tuplas y strings
+  de tamaño fijo (ver abajo). Sin `print()` todavía: el PIC no
+  tiene consola (mira un LED); los strings quedan listos para
+  cuando exista UART.
 
 ### Control de flujo y funciones
 
@@ -297,7 +298,9 @@ for i in range(1, 5):     # 1, 2, 3, 4
     total += i
 ```
 
-- `for` solo acepta `range(n)` o `range(a, b)`, contando de 1 en 1
+- `for` acepta `range(n)`, `range(a, b)`, una lista/tupla
+  (`for v in datos:`) o un string (`for c in mensaje:`, códigos),
+  contando de 1 en 1
   (el `range` con paso distinto de 1 es error). El único fin que
   pasa de `u8` es `range(256)` (o `range(a, 256)`): recorre
   0..255 y sale cuando el contador envuelve a 0, justo para
@@ -402,8 +405,8 @@ Semántica, pensada para el PIC:
   `main` (configurar pines en la librería funciona).
 - Solo se incluye el código **alcanzable**: una función de
   librería que nadie llama no ocupa flash.
-- Las constantes de módulo en **MAYÚSCULAS** (`ESPERA = 150`) se
-  sustituyen al compilar y no ocupan RAM. Las variables de
+- Las constantes de módulo en **MAYÚSCULAS** (`ESPERA = 150`,
+  `SALUDO = "hola"`) se sustituyen al compilar y no ocupan RAM. Las variables de
   módulo en minúsculas son globales propias del módulo: se leen
   y escriben calificadas (`utilidades.cuenta = 0`) o importadas
   por nombre.
@@ -557,6 +560,95 @@ a, b = b, a                # intercambio, como en Python
 Ejemplo en `examples/listas.py` (secuencia de 4 LEDs desde una
 lista de patrones, 93 palabras), también en el selector del IDE.
 
+### Strings de tamaño fijo
+
+Un string es una secuencia fija de **códigos `u8`**: un byte del
+banco 0 por carácter, contiguos, sin byte terminador (el largo se
+conoce al compilar en cada uso). Es inmutable como una tupla:
+reasignar el string entero del mismo tamaño sí se vale, cambiar
+un carácter no. Los caracteres son códigos ASCII/Latin-1 de un
+byte (`ñ` vale 241), no UTF-8.
+
+```python
+comando = "on "           # mismo tamaño que "off"
+mensaje = "ho" + "la"     # concatenación: "hola"
+saludo = mensaje + "!"    # string nuevo, otro tamaño: "hola!"
+eco = "ab" * 3            # repetición con cuenta literal
+letra = chr(65)           # string de 1 carácter: "A"
+
+n = len(mensaje)          # constante de compilación: 4
+x = mensaje[0]            # código de 'h' (104)
+y = mensaje[-1]           # código de 'a'
+i = 1
+z = mensaje[i]            # índice variable, con FSR/INDF
+
+if comando == "on ":      # comparación carácter por carácter
+    led.on()
+elif comando != "off":
+    led.off()
+
+for c in saludo:          # recorre los códigos
+    total += c
+
+a, b = "xy"               # desempaquetado de códigos
+grito = "hola".upper()    # upper/lower solo de literales
+```
+
+- Literales con comillas simples o dobles, adyacentes que se
+  concatenan (`"ho" "la"`), y escapes `\n`, `\t`, `\r`, `\0`,
+  `\\`, `\'`, `\"`, `\xNN`. Un carácter que no cabe en un byte
+  es error claro que sugiere `\xNN`. Sin strings triples ni
+  docstrings.
+- `len(mensaje)`, `len("hola")` y `len("ho" + "la")` son
+  constantes de compilación. El índice literal se valida al
+  compilar y el **variable no se revisa en tiempo de ejecución**,
+  igual que en listas: recorre con `range(len(mensaje))` o
+  `for c in mensaje:` para no salirte. El string vacío `""`
+  existe solo al compilar: `len` 0, no ocupa RAM, nunca es igual
+  a uno no vacío y su `for` no da vueltas.
+- Comparación solo `==` y `!=`, contra literal, otro string,
+  concatenación o `chr(x)`, con cortocircuito en el primer
+  carácter distinto; largos distintos se deciden al compilar.
+  Sin orden lexicográfico (`<`/`>` son error: compara `len(...)`
+  o códigos, `mensaje[0] < ord("m")`). `if mensaje:` es verdadero
+  si no está vacío.
+- Concatenación `+` entre strings (literal o variable) crea un
+  string nuevo de largo conocido al compilar; `*` repite con
+  cuenta literal. Como el tamaño de cada nombre es fijo,
+  `mensaje += "la"` y reasignar un largo distinto son error:
+  construye el string largo con otro nombre
+  (`saludo = mensaje + "!"`).
+- `ord("A")` da el código (también `ord(letra)` si mide 1) y
+  `chr(x)` es el string de 1 carácter con código `x`; asignado a
+  una variable `u8` que ya existe, `chr(x)` es simplemente el
+  código `x`.
+- `.upper()`/`.lower()` solo se pliegan sobre literales al
+  compilar (`"hola".upper()`, `comando == "ON".lower()`). Los
+  demás métodos (`split`, `strip`, `join`, `format`, `find`...)
+  son error claro: no hay librería de strings en tiempo de
+  ejecución. **Sin f-strings** por ahora (error que sugiere
+  concatenar con `chr(x)`); llegarán con UART/`print` si hacen
+  falta.
+- En funciones: un string de nivel superior se lee y compara
+  desde cualquier `def`, y uno declarado dentro de un `def` es
+  estático, como las listas. No se pasa como parámetro ni se
+  regresa con `return` (pasa un código: `mensaje[0]`).
+- Como campo de clase: `self.nombre = "hola"` en `__init__`, o
+  guardar un literal que llega como argumento
+  (`roja = Tarjeta("roja")` con `self.nombre = nombre`); luego
+  `obj.nombre == "roja"`, `len(obj.nombre)`, `for c in obj.nombre:`.
+  Cada instancia reserva sus bytes.
+- En librerías: una constante en MAYÚSCULAS
+  (`SALUDO = "hola"`) se sustituye como literal en cada uso y no
+  ocupa RAM; una variable de módulo en minúsculas
+  (`textos.comando`) sí reserva sus bytes y se compara igual.
+- Si los caracteres no caben en los 64 bytes del banco 0 junto a
+  las demás variables, el error lo dice.
+
+Ejemplo en `examples/strings.py` (comando simulado `"on "`/`"off"`
+que enciende un LED y recorrido de `"hola!"` carácter por
+carácter, 207 palabras), también en el selector del IDE.
+
 ### Qué genera cada construcción
 
 | Escribes | Qué genera |
@@ -587,6 +679,11 @@ lista de patrones, 93 palabras), también en el selector del IDE.
 | `datos[i]` (i variable) | `MOVF i,W` + `ADDLW base` + `MOVWF FSR` + `BCF STATUS,IRP` + `MOVF INDF,W` |
 | `datos[i] = x` | dirección aparcada, valor evaluado, `MOVWF INDF` |
 | `for v in datos:` | contador oculto 0..len-1 + `v = datos[contador]` por vuelta |
+| `mensaje = "hola"` | 4 bytes contiguos en banco 0 con los códigos, sin terminador |
+| `mensaje[i]` (i variable) | igual que `datos[i]`: FSR/INDF sobre la base del string |
+| `comando == "on "` | comparación de códigos carácter por carácter, con cortocircuito |
+| `saludo = mensaje + "!"` | copia de los códigos de `mensaje` + el literal, en RAM nueva |
+| `for c in mensaje:` | contador oculto 0..len-1 + `c = mensaje[contador]` por vuelta |
 
 ### Ejemplos Python
 
@@ -617,6 +714,9 @@ lista de patrones, 93 palabras), también en el selector del IDE.
 - `examples/listas.py` — secuencia de 4 LEDs desde una lista de
   patrones con `range(len(patrones))` e índice variable
   (93 palabras).
+- `examples/strings.py` — strings de tamaño fijo: comando
+  simulado `"on "`/`"off"` comparado completo y recorrido de
+  `"hola!"` carácter por carácter (207 palabras).
 - `examples/librerias/main.py` — imports: librería local
   `utilidades.py` junto al main más la estándar `lib/leds.py`,
   constantes de módulo y función no usada excluida (100 palabras).
@@ -644,7 +744,8 @@ CDN):
   comentarios `#`, números y pines `RB0`–`RD7`. `Tab` inserta 4
   espacios.
 - Selector de ejemplos: blink, button, counter, sequence, for,
-  funciones, busqueda, sensor, motor, clases y listas, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
+  funciones, busqueda, sensor, motor, clases, listas y strings,
+  todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
   cargarlos el archivo queda como «blink.py (ejemplo)» y **Guardar**
   te pide un nombre, para guardar tu copia sin tocar el ejemplo.
 - **Compilar** (o `Ctrl+Enter`) compila el código Python. Muestra el
@@ -718,14 +819,15 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
 ## Límites actuales
 
 - **No es MicroPython**: no hay intérprete ni REPL en el PIC, ni
-  `print`, dicts, strings (salvo el nombre del pin) ni
-  floats (salvo en `time.sleep`). Es un subconjunto de Python con
-  forma de MicroPython que compila a `.hex`. Las clases son
-  plantillas estáticas: sin herencia, sin objetos dinámicos ni
-  como parámetros/retorno, instancias solo en el nivel superior.
-  Las listas/tuplas son de tamaño fijo (sin `append`), no se
-  pasan como parámetro ni se regresan, y el índice variable no
-  se revisa en tiempo de ejecución.
+  `print`, dicts ni floats (salvo en `time.sleep`). Es un
+  subconjunto de Python con forma de MicroPython que compila a
+  `.hex`. Las clases son plantillas estáticas: sin herencia, sin
+  objetos dinámicos ni como parámetros/retorno, instancias solo
+  en el nivel superior. Las listas/tuplas/strings son de tamaño
+  fijo (sin `append` ni `+=` que crezca), no se pasan como
+  parámetro ni se regresan, y el índice variable no se revisa en
+  tiempo de ejecución. Los strings no tienen métodos de runtime
+  ni f-strings; `upper`/`lower` solo se pliegan en literales.
 - Solo `u8`; digital solo en puertos B, C y D (A/E son las entradas
   ADC, con la salvedad del PCFG de arriba) y sin interrupciones.
   El ADC regresa 0–255 (sin `read_u16`) y su referencia es siempre
@@ -779,3 +881,9 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
    literales, índice literal/variable/negativo con FSR/INDF,
    `len()`, `for x in datos:`, desempaquetado, alias/copia,
    campos de clase y listas en librerías; ejemplo `listas.py`.
+10. ~~**Strings de tamaño fijo**~~ — hecho el 2026-12-25:
+    literales con escapes, `len`/índice/`for` sobre códigos,
+    `==`/`!=` carácter por carácter, concatenación y repetición
+    de largo conocido, `ord`/`chr`, `upper`/`lower` de literales,
+    campos de clase y constantes de módulo; ejemplo
+    `strings.py`. Listos para UART/`print` cuando exista.

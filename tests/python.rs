@@ -155,9 +155,10 @@ fn variables_arithmetic_and_u8() {
     assert!(err("x = 10\ny = x // 2\n").contains("no divide instruction"));
     assert!(err("x = 10\ny = x % 3\n").contains("no divide instruction"));
     assert!(err("x = 3\ny = x * 100\n").contains("small constants"));
-    // Floats/strings/None outside their one allowed place.
+    // Floats/None outside their one allowed place. Strings are
+    // fixed-size values now (see tests/strings.rs).
     assert!(err("x = 1.5\n").contains("only allowed in time.sleep"));
-    assert!(err("x = \"hola\"\n").contains("only allowed as a pin name"));
+    ok("mensaje = \"hola\"\nx = mensaje[0]\n");
     assert!(err("x = None\n").contains("bare 'return'"));
     ok("x = [1, 2]\ny = x[0]\n"); // fixed-size lists (see lists_tuples.rs)
     assert!(err("print(1)\n").contains("no console"));
@@ -190,7 +191,7 @@ fn for_range_forms() {
     ok("for i in range(3):\n    for j in range(3):\n        pass\n");
     assert!(err("for i in range(0, 10, 2):\n    pass\n").contains("step must be 1"));
     ok("for i in [1, 2]:\n    pass\n"); // for-in over a literal (see lists_tuples.rs)
-    assert!(err("cosas = 3\nfor i in cosas:\n    pass\n").contains("range(...) or a list/tuple"));
+    assert!(err("cosas = 3\nfor i in cosas:\n    pass\n").contains("range(...), a list/tuple or"));
     assert!(err("for i in range(3):\n    for i in range(3):\n        pass\n")
         .contains("already used by the enclosing for"));
     ok("while True:\n    break\n");

@@ -428,7 +428,7 @@ struct LoopLabels {
 struct Codegen {
     asm: Assembler,
     vars: HashMap<String, u8>,
-    /// Fixed-size lists/tuples: name -> (base address, length).
+    /// Fixed-size lists/tuples/strings: name -> (base, length).
     /// Elements are contiguous bank-0 bytes from the base.
     arrays: HashMap<String, (u8, usize)>,
     next_var: u8,
@@ -473,7 +473,12 @@ impl Codegen {
         self.arrays
             .get(name)
             .copied()
-            .ok_or_else(|| format!("undefined list '{name}' (assign it first, e.g. {name} = [0, 0])"))
+            .ok_or_else(|| {
+                format!(
+                    "undefined list/tuple/string '{name}' (assign it \
+                     first, e.g. {name} = [0, 0] or {name} = \"hola\")"
+                )
+            })
     }
 
     /// Point FSR at `name[index]`: evaluate the index into W at
@@ -533,7 +538,11 @@ impl Codegen {
                     let len = inits.len();
                     if len == 0 || self.next_var as usize + len - 1 > LAST_VAR as usize {
                         return Err(format!(
-                            "not enough RAM for list '{name}' ({len} bytes):                              bank 0 variable space (0x20..=0x5F) is exhausted;                              shorten the list or use fewer variables"
+                            "not enough RAM for '{name}' ({len} bytes, \
+                             fixed-size list/tuple/string): bank 0 \
+                             variable space (0x20..=0x5F) is \
+                             exhausted; shorten it or use fewer \
+                             variables"
                         ));
                     }
                     let base = self.next_var;

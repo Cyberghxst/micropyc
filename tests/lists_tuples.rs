@@ -61,7 +61,7 @@ fn len_is_a_compile_time_constant() {
     let compiled = ok("datos = [1, 2, 3]\nn = len(datos)\n");
     assert!(compiled.asm.contains("MOVLW 3"));
     ok("for i in range(len([4, 5])):\n    pass\n");
-    assert!(err("x = len(5)\n").contains("len() needs a list/tuple"));
+    assert!(err("x = len(5)\n").contains("len() needs a list/tuple/string"));
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn for_in_over_list_tuple_and_literal() {
         \x20   if v == 2:\n        continue\n\
         \x20   if v == 3:\n        break\n");
     assert!(err("cosas = 3\nfor v in cosas:\n    pass\n")
-        .contains("range(...) or a list/tuple"));
+        .contains("range(...), a list/tuple or"));
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn ram_exhaustion_is_a_clear_error() {
         vec!["0"; 40].join(", "),
         vec!["0"; 40].join(", ")
     );
-    assert!(err(&two).contains("not enough RAM for list 'b'"));
+    assert!(err(&two).contains("not enough RAM for 'b'"));
 }
 
 #[test]

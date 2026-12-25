@@ -47,6 +47,7 @@ const EXAMPLE_SENSOR_PY: &str = include_str!("../../examples/sensor.py");
 const EXAMPLE_MOTOR_PY: &str = include_str!("../../examples/motor.py");
 const EXAMPLE_CLASES_PY: &str = include_str!("../../examples/clases.py");
 const EXAMPLE_LISTAS_PY: &str = include_str!("../../examples/listas.py");
+const EXAMPLE_STRINGS_PY: &str = include_str!("../../examples/strings.py");
 
 fn main() {
     if let Err(err) = std::fs::create_dir_all(PROJECTS_DIR) {
@@ -87,7 +88,7 @@ fn ide_page() -> String {
         "{{\"blink.py\":{},\"button.py\":{},\"counter.py\":{},\
          \"sequence.py\":{},\"for.py\":{},\"funciones.py\":{},\
          \"busqueda.py\":{},\"sensor.py\":{},\"motor.py\":{},\
-         \"clases.py\":{},\"listas.py\":{}}}",
+         \"clases.py\":{},\"listas.py\":{},\"strings.py\":{}}}",
         json_string(EXAMPLE_BLINK_PY),
         json_string(EXAMPLE_BUTTON_PY),
         json_string(EXAMPLE_COUNTER_PY),
@@ -99,6 +100,7 @@ fn ide_page() -> String {
         json_string(EXAMPLE_MOTOR_PY),
         json_string(EXAMPLE_CLASES_PY),
         json_string(EXAMPLE_LISTAS_PY),
+        json_string(EXAMPLE_STRINGS_PY),
     );
     IDE_HTML.replace("__EXAMPLES_JSON__", &examples)
 }
