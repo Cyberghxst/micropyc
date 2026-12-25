@@ -1,4 +1,4 @@
-# Cuenta de 0 a 10 y enciende RB1
+# Count from 0 to 10, then turn RB1 on
 from machine import Pin
 import time
 

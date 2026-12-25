@@ -1,4 +1,5 @@
-# Parpadeo en RB0, estilo MicroPython (compila a .hex, no corre en el PIC)
+# Blink on RB0, MicroPython style (compiles to .hex; it does not
+# run on the PIC as Python)
 from machine import Pin
 import time
 

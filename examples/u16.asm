@@ -18,9 +18,9 @@
 000F  00E0                   MOVWF __tmp0
 0010  01E1                   CLRF __tmp1 ; u16 high
 0011  0860                   MOVF __tmp0,W ; u16 low
-0012  00A0                   MOVWF contador ; u16 low byte
+0012  00A0                   MOVWF counter ; u16 low byte
 0013  0861                   MOVF __tmp1,W ; u16 high
-0014  00A1                   MOVWF contador+1 ; u16 high byte
+0014  00A1                   MOVWF counter+1 ; u16 high byte
 0015  3041  __while_1:       MOVLW 0x41 ; ADCON0: AN0 (RA0), Fosc/8, ADON=1
 0016  009F                   MOVWF ADCON0
 0017  3007                   MOVLW 7 ; acquisition ~20 us
@@ -69,16 +69,16 @@
 0042  1003                   BCF STATUS,C
 0043  0CE1                   RRF __tmp1,F ; ADRESH >> 6
 0044  0860                   MOVF __tmp0,W ; u16 low
-0045  00A2                   MOVWF valor ; u16 low byte
+0045  00A2                   MOVWF value ; u16 low byte
 0046  0861                   MOVF __tmp1,W ; u16 high
-0047  00A3                   MOVWF valor+1 ; u16 high byte
+0047  00A3                   MOVWF value+1 ; u16 high byte
 0048  3000                   MOVLW 0 ; u16 512 low
 0049  00E0                   MOVWF __tmp0
 004A  3002                   MOVLW 2 ; u16 512 high
 004B  00E1                   MOVWF __tmp1
-004C  0822                   MOVF valor,W ; u16 low
+004C  0822                   MOVF value,W ; u16 low
 004D  00E2                   MOVWF __tmp2
-004E  0823                   MOVF valor+1,W ; u16 high
+004E  0823                   MOVF value+1,W ; u16 high
 004F  00E3                   MOVWF __tmp3
 0050  0863                   MOVF __tmp3,W
 0051  0261                   SUBWF __tmp1,W ; u16 compare high
@@ -95,9 +95,9 @@
 005C  1406                   BSF PORTB,0
 005D  285F                   GOTO __endif_6
 005E  1006  __else_5:        BCF PORTB,0
-005F  0820  __endif_6:       MOVF contador,W ; u16 low
+005F  0820  __endif_6:       MOVF counter,W ; u16 low
 0060  00E0                   MOVWF __tmp0
-0061  0821                   MOVF contador+1,W ; u16 high
+0061  0821                   MOVF counter+1,W ; u16 high
 0062  00E1                   MOVWF __tmp1
 0063  3001                   MOVLW 1 ; u16 1 low
 0064  00E2                   MOVWF __tmp2
@@ -109,12 +109,12 @@
 006A  0863                   MOVF __tmp3,W
 006B  07E1                   ADDWF __tmp1,F ; u16 high + high
 006C  0860                   MOVF __tmp0,W ; u16 low
-006D  00A0                   MOVWF contador ; u16 low byte
+006D  00A0                   MOVWF counter ; u16 low byte
 006E  0861                   MOVF __tmp1,W ; u16 high
-006F  00A1                   MOVWF contador+1 ; u16 high byte
-0070  0820                   MOVF contador,W ; u16 low
+006F  00A1                   MOVWF counter+1 ; u16 high byte
+0070  0820                   MOVF counter,W ; u16 low
 0071  00E0                   MOVWF __tmp0
-0072  0821                   MOVF contador+1,W ; u16 high
+0072  0821                   MOVF counter+1,W ; u16 high
 0073  00E1                   MOVWF __tmp1
 0074  30E8                   MOVLW 232 ; u16 1000 low
 0075  00E2                   MOVWF __tmp2
@@ -136,9 +136,9 @@
 0085  00E0                   MOVWF __tmp0
 0086  01E1                   CLRF __tmp1 ; u16 high
 0087  0860                   MOVF __tmp0,W ; u16 low
-0088  00A0                   MOVWF contador ; u16 low byte
+0088  00A0                   MOVWF counter ; u16 low byte
 0089  0861                   MOVF __tmp1,W ; u16 high
-008A  00A1                   MOVWF contador+1 ; u16 high byte
+008A  00A1                   MOVWF counter+1 ; u16 high byte
 008B  3000                   MOVLW 0
 008C  1886                   BTFSC PORTB,1
 008D  3001                   MOVLW 1

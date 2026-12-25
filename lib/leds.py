@@ -1,46 +1,45 @@
-# leds.py - librería estándar de micropyc.
+# leds.py - micropyc standard library.
 #
-# Dos LEDs de ejemplo en RB0 (rojo) y RB1 (verde). Al importar
-# este módulo, los pines se configuran solos; las funciones que
-# no uses no ocupan flash (el compilador solo incluye el código
-# alcanzable).
+# Two example LEDs on RB0 (red) and RB1 (green). Importing this
+# module sets the pins up by itself; functions you do not use take
+# up no flash (the compiler only includes reachable code).
 #
-# Uso:
+# Usage:
 #   import leds
-#   leds.parpadear(5)
+#   leds.blink(5)
 #
-#   from leds import alternar
-#   alternar(10)
+#   from leds import alternate
+#   alternate(10)
 
 from machine import Pin
 import time
 
-# Constante de módulo: se sustituye en tiempo de compilación.
-ESPERA_MS = 200
+# Module constant: substituted at compile time.
+WAIT_MS = 200
 
-led_rojo = Pin("RB0", Pin.OUT)
-led_verde = Pin("RB1", Pin.OUT)
-
-
-def apagar_todo():
-    led_rojo.off()
-    led_verde.off()
+red_led = Pin("RB0", Pin.OUT)
+green_led = Pin("RB1", Pin.OUT)
 
 
-def parpadear(veces):
-    for i in range(veces):
-        led_rojo.on()
-        time.sleep_ms(ESPERA_MS)
-        led_rojo.off()
-        time.sleep_ms(ESPERA_MS)
+def all_off():
+    red_led.off()
+    green_led.off()
 
 
-def alternar(veces):
-    for i in range(veces):
-        led_rojo.on()
-        led_verde.off()
-        time.sleep_ms(ESPERA_MS)
-        led_rojo.off()
-        led_verde.on()
-        time.sleep_ms(ESPERA_MS)
-    apagar_todo()
+def blink(times):
+    for i in range(times):
+        red_led.on()
+        time.sleep_ms(WAIT_MS)
+        red_led.off()
+        time.sleep_ms(WAIT_MS)
+
+
+def alternate(times):
+    for i in range(times):
+        red_led.on()
+        green_led.off()
+        time.sleep_ms(WAIT_MS)
+        red_led.off()
+        green_led.on()
+        time.sleep_ms(WAIT_MS)
+    all_off()

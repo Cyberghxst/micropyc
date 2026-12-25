@@ -18,8 +18,8 @@ fn err(source: &str) -> String {
 fn spec_example_compiles() {
     // The exact shape Jeff asked for.
     let source = format!(
-        "{HEADER}led = Pin(\"RB0\", Pin.OUT)\nboton = Pin(\"RB1\", Pin.IN)\n\n\
-         while True:\n    if boton.value():\n        led.on()\n    else:\n\
+        "{HEADER}led = Pin(\"RB0\", Pin.OUT)\nbutton = Pin(\"RB1\", Pin.IN)\n\n\
+         while True:\n    if button.value():\n        led.on()\n    else:\n\
          \x20       led.off()\n    time.sleep(0.5)\n"
     );
     let compiled = ok(&source);
@@ -36,8 +36,8 @@ fn python_examples_compile() {
         ("counter.py", include_str!("../examples/counter.py")),
         ("sequence.py", include_str!("../examples/sequence.py")),
         ("for.py", include_str!("../examples/for.py")),
-        ("funciones.py", include_str!("../examples/funciones.py")),
-        ("busqueda.py", include_str!("../examples/busqueda.py")),
+        ("functions.py", include_str!("../examples/functions.py")),
+        ("search.py", include_str!("../examples/search.py")),
         ("sensor.py", include_str!("../examples/sensor.py")),
         ("motor.py", include_str!("../examples/motor.py")),
     ] {
@@ -101,7 +101,7 @@ fn pin_validation_and_methods() {
     assert!(err(&format!("{HEADER}led = Pin(\"RB0\", Pin.PULL_UP)\n")).contains("Pin.OUT or Pin.IN"));
     assert!(err(&format!("{HEADER}led = Pin(\"RB0\", Pin.OUT, pull=1)\n")).contains("keyword"));
     // Writing an input pin is an error; reading an output is fine.
-    let e = err(&format!("{HEADER}boton = Pin(\"RB1\", Pin.IN)\nboton.on()\n"));
+    let e = err(&format!("{HEADER}button = Pin(\"RB1\", Pin.IN)\nbutton.on()\n"));
     assert!(e.contains("input"), "{e}");
     ok(&format!("{HEADER}led = Pin(\"RB0\", Pin.OUT)\nx = led.value()\n"));
     // Unknown method lists the supported ones.
@@ -118,7 +118,7 @@ fn pin_validation_and_methods() {
         .contains("is a pin"));
     ok(&format!("{HEADER}Pin(\"RB0\", Pin.OUT).on()\n"));
     // Alias shares the pin object.
-    ok(&format!("{HEADER}led = Pin(\"RB0\", Pin.OUT)\notro = led\notro.off()\n"));
+    ok(&format!("{HEADER}led = Pin(\"RB0\", Pin.OUT)\nother = led\nother.off()\n"));
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn variables_arithmetic_and_u8() {
     // Floats/None outside their one allowed place. Strings are
     // fixed-size values now (see tests/strings.rs).
     assert!(err("x = 1.5\n").contains("only allowed in time.sleep"));
-    ok("mensaje = \"hola\"\nx = mensaje[0]\n");
+    ok("message = \"hello\"\nx = message[0]\n");
     assert!(err("x = None\n").contains("bare 'return'"));
     ok("x = [1, 2]\ny = x[0]\n"); // fixed-size lists (see lists_tuples.rs)
     assert!(err("print(1)\n").contains("no console"));
@@ -175,8 +175,8 @@ fn conditions_if_elif_else_while() {
     ok("x = 0\nwhile x < 10:\n    x += 1\n");
     ok("x = 0\nwhile not x >= 10:\n    x += 1\n");
     ok(&format!(
-        "{HEADER}boton = Pin(\"RB1\", Pin.IN)\nled = Pin(\"RB0\", Pin.OUT)\n\
-         while True:\n    if not boton.value():\n        led.off()\n"
+        "{HEADER}button = Pin(\"RB1\", Pin.IN)\nled = Pin(\"RB0\", Pin.OUT)\n\
+         while True:\n    if not button.value():\n        led.off()\n"
     ));
     ok("x = 1\nif x: x = 2\n"); // inline suite
     ok("x = 1\nif x and x == 1:\n    x = 2\n");
@@ -193,7 +193,7 @@ fn for_range_forms() {
     ok("for i in range(3):\n    for j in range(3):\n        pass\n");
     assert!(err("for i in range(0, 10, 2):\n    pass\n").contains("step must be 1"));
     ok("for i in [1, 2]:\n    pass\n"); // for-in over a literal (see lists_tuples.rs)
-    assert!(err("cosas = 3\nfor i in cosas:\n    pass\n").contains("range(...), a list/tuple or"));
+    assert!(err("things = 3\nfor i in things:\n    pass\n").contains("range(...), a list/tuple or"));
     assert!(err("for i in range(3):\n    for i in range(3):\n        pass\n")
         .contains("already used by the enclosing for"));
     ok("while True:\n    break\n");
@@ -203,19 +203,19 @@ fn for_range_forms() {
 #[test]
 fn functions_def_return_calls() {
     ok(&format!(
-        "{HEADER}led = Pin(\"RB0\", Pin.OUT)\n\ndef parpadeo(veces):\n\
-         \x20   for i in range(veces):\n        led.toggle()\n        time.sleep_ms(100)\n\n\
-         parpadeo(3)\n"
+        "{HEADER}led = Pin(\"RB0\", Pin.OUT)\n\ndef blink(times):\n\
+         \x20   for i in range(times):\n        led.toggle()\n        time.sleep_ms(100)\n\n\
+         blink(3)\n"
     ));
     // Return value as an expression, nested calls, def after use.
-    ok("x = doble(21)\n\ndef doble(n):\n    return n + n\n");
-    ok("def suma(a, b):\n    return a + b\nx = suma(suma(1, 2), 3)\n");
+    ok("x = double(21)\n\ndef double(n):\n    return n + n\n");
+    ok("def total(a, b):\n    return a + b\nx = total(total(1, 2), 3)\n");
     ok("def nada():\n    return\nnada()\n");
     ok("def nada():\n    pass\nx = nada()\n");
     // Globals are readable inside functions; pins too.
     ok(&format!(
-        "{HEADER}led = Pin(\"RB0\", Pin.OUT)\nlimite = 3\n\ndef cuenta():\n\
-         \x20   x = 0\n    while x < limite:\n        x += 1\n    led.on()\n\ncuenta()\n"
+        "{HEADER}led = Pin(\"RB0\", Pin.OUT)\nlimit = 3\n\ndef count():\n\
+         \x20   x = 0\n    while x < limit:\n        x += 1\n    led.on()\n\ncount()\n"
     ));
     assert!(err("def f(a):\n    return a\nx = f(1, 2)\n").contains("expects 1 argument"));
     assert!(err("x = inventada(1)\n").contains("undefined function 'inventada'"));
@@ -338,12 +338,12 @@ fn and_or_in_conditions() {
     ok("x = 1\ny = 2\nz = 3\nif x == 1 and y == 2 and z == 3:\n    x = 4\n");
     ok("x = 1\nif x == 1 or x == 2 or x == 3:\n    x = 4\n");
     ok(&format!(
-        "{HEADER}boton = Pin(\"RB1\", Pin.IN)\nx = 0\n\
-         while x < 10 and boton.value():\n    x += 1\n"
+        "{HEADER}button = Pin(\"RB1\", Pin.IN)\nx = 0\n\
+         while x < 10 and button.value():\n    x += 1\n"
     ));
     ok(&format!(
-        "{HEADER}boton = Pin(\"RB1\", Pin.IN)\nled = Pin(\"RB0\", Pin.OUT)\n\
-         if boton.value() or not led.value():\n    led.on()\n"
+        "{HEADER}button = Pin(\"RB1\", Pin.IN)\nled = Pin(\"RB0\", Pin.OUT)\n\
+         if button.value() or not led.value():\n    led.on()\n"
     ));
     // Precedence is Python's: not > and > or. Parenthesizing the
     // other way must generate different code.
@@ -403,8 +403,8 @@ fn and_or_short_circuit_in_generated_code() {
     // Same for a pin read on the right of `and`: the BTFSC only
     // executes when the left side held.
     let compiled = ok(&format!(
-        "{HEADER}boton = Pin(\"RB1\", Pin.IN)\nx = 1\n\
-         if x == 1 and boton.value():\n    x = 2\n"
+        "{HEADER}button = Pin(\"RB1\", Pin.IN)\nx = 1\n\
+         if x == 1 and button.value():\n    x = 2\n"
     ));
     let asm = &compiled.asm;
     assert!(
@@ -414,9 +414,9 @@ fn and_or_short_circuit_in_generated_code() {
 }
 
 #[test]
-fn busqueda_example_word_count_is_stable() {
+fn search_example_word_count_is_stable() {
     // break + continue + and/or example: 92 words.
-    let compiled = ok(include_str!("../examples/busqueda.py"));
+    let compiled = ok(include_str!("../examples/search.py"));
     assert_eq!(compiled.word_count(), 92);
     assert!(compiled.asm.contains("GOTO __for_next"));
     assert!(compiled.asm.contains("or short-circuit"));
@@ -429,7 +429,7 @@ fn reserved_names_cannot_be_redefined() {
     assert!(err("__py_sleep_i = 0\n").contains("reserved"));
     // An empty class is fine now; inheritance is not.
     ok("class Led:\n    pass\n");
-    assert!(err("class Led(Otro):\n    pass\n").contains("inheritance"));
+    assert!(err("class Led(Other):\n    pass\n").contains("inheritance"));
 }
 
 
@@ -439,8 +439,8 @@ fn adc_spec_example_compiles() {
     let source = concat!(
         "from machine import ADC, Pin\nimport time\n\n",
         "sensor = ADC(Pin(\"RA0\"))\nled = Pin(\"RB0\", Pin.OUT)\n\n",
-        "while True:\n    valor = sensor.read()\n",
-        "    if valor > 128:\n        led.on()\n    else:\n",
+        "while True:\n    value = sensor.read()\n",
+        "    if value > 128:\n        led.on()\n    else:\n",
         "        led.off()\n    time.sleep_ms(100)\n"
     );
     let compiled = ok(source);
@@ -489,7 +489,7 @@ fn adc_channel_selection_per_pin() {
     ok("from machine import ADC\nsensor = ADC(\"RA0\")\nx = sensor.read()\n");
     ok("from machine import ADC, Pin\nsensor = ADC(Pin(\"RA0\", Pin.IN))\nx = sensor.read()\n");
     ok("import machine\nsensor = machine.ADC(machine.Pin(\"RE1\"))\nx = sensor.read()\n");
-    ok("from machine import ADC, Pin\nsensor = ADC(Pin(\"RA0\"))\notro = sensor\nx = otro.read()\n");
+    ok("from machine import ADC, Pin\nsensor = ADC(Pin(\"RA0\"))\nother = sensor\nx = other.read()\n");
     ok("from machine import ADC, Pin\nx = ADC(Pin(\"RA0\")).read()\n");
 }
 
@@ -682,7 +682,7 @@ fn pwm_frequency_prescaler_and_pr2() {
     ok("from machine import PWM, Pin\nmotor = PWM(Pin(\"RC2\"), 1000)\nmotor.duty_u8(128)\n");
     ok("import machine\nmotor = machine.PWM(machine.Pin(\"RC1\"), freq=1000)\nmotor.duty_u16(1000)\n");
     ok("from machine import PWM\nmotor = PWM(\"RC2\", freq=1000)\n");
-    ok("from machine import PWM, Pin\nmotor = PWM(Pin(\"RC2\", Pin.OUT), freq=1000)\notro = motor\notro.duty_u8(1)\n");
+    ok("from machine import PWM, Pin\nmotor = PWM(Pin(\"RC2\", Pin.OUT), freq=1000)\nother = motor\nother.duty_u8(1)\n");
     ok("from machine import PWM, Pin\nPWM(Pin(\"RC2\"), freq=1000).duty_u8(128)\n");
 }
 

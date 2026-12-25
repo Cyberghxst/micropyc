@@ -30,8 +30,8 @@
 001B  191F  __adc_wait_4:    BTFSC ADCON0,GO/DONE ; still converting?
 001C  281B                   GOTO __adc_wait_4
 001D  081E                   MOVF ADRESH,W ; 0..=255
-001E  00A0                   MOVWF valor
-001F  0820                   MOVF valor,W
+001E  00A0                   MOVWF value
+001F  0820                   MOVF value,W
 0020  00EF                   MOVWF __cmp
 0021  30C0                   MOVLW 192
 0022  026F                   SUBWF __cmp,W
@@ -44,7 +44,7 @@
 0029  1506                   BSF PORTB,2
 002A  1586                   BSF PORTB,3
 002B  2857                   GOTO __endif_6
-002C  0820  __else_5:        MOVF valor,W
+002C  0820  __else_5:        MOVF value,W
 002D  00EF                   MOVWF __cmp
 002E  3080                   MOVLW 128
 002F  026F                   SUBWF __cmp,W
@@ -57,7 +57,7 @@
 0036  1506                   BSF PORTB,2
 0037  1186                   BCF PORTB,3
 0038  2857                   GOTO __endif_8
-0039  0820  __else_7:        MOVF valor,W
+0039  0820  __else_7:        MOVF value,W
 003A  00EF                   MOVWF __cmp
 003B  3040                   MOVLW 64
 003C  026F                   SUBWF __cmp,W
@@ -70,7 +70,7 @@
 0043  1106                   BCF PORTB,2
 0044  1186                   BCF PORTB,3
 0045  2857                   GOTO __endif_10
-0046  0820  __else_9:        MOVF valor,W
+0046  0820  __else_9:        MOVF value,W
 0047  00EF                   MOVWF __cmp
 0048  3010                   MOVLW 16
 0049  026F                   SUBWF __cmp,W

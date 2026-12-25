@@ -270,16 +270,16 @@ fn run_u8(source: &str, name: &str) -> u8 {
 fn declaration_forms_and_range() {
     // Literal past 255 declares u16; u16(...) forces the width;
     // the annotation forms work too.
-    assert_eq!(run_u16("contador = 1000\n", "contador"), 1000);
-    assert_eq!(run_u16("contador = u16(0)\ncontador = 1000\n", "contador"), 1000);
-    assert_eq!(run_u16("contador: u16 = 0\ncontador = 1000\n", "contador"), 1000);
-    assert_eq!(run_u16("contador: u16\ncontador = 1000\n", "contador"), 1000);
-    assert_eq!(run_u16("contador = 65535\n", "contador"), 65535);
+    assert_eq!(run_u16("counter = 1000\n", "counter"), 1000);
+    assert_eq!(run_u16("counter = u16(0)\ncounter = 1000\n", "counter"), 1000);
+    assert_eq!(run_u16("counter: u16 = 0\ncounter = 1000\n", "counter"), 1000);
+    assert_eq!(run_u16("counter: u16\ncounter = 1000\n", "counter"), 1000);
+    assert_eq!(run_u16("counter = 65535\n", "counter"), 65535);
     // Out of range literals are clear errors.
-    assert!(err("contador = 65536\n").contains("65535"));
-    assert!(err("contador = u16(65536)\n").contains("65535"));
-    assert!(err("contador = u16(-1)\n").contains("u16"));
-    assert!(err("contador: u32 = 0\n").contains("u16"));
+    assert!(err("counter = 65536\n").contains("65535"));
+    assert!(err("counter = u16(65536)\n").contains("65535"));
+    assert!(err("counter = u16(-1)\n").contains("u16"));
+    assert!(err("counter: u32 = 0\n").contains("u16"));
     // u8/u16 are built-in names.
     assert!(err("u16 = 5\n").contains("built-in"));
     assert!(err("def f(u16):\n    pass\n").contains("built-in"));
@@ -372,8 +372,8 @@ fn conversion_rules() {
     let e = err("a = 1000\ny = 0\ny = a + 1\n");
     assert!(e.contains("u16"), "{e}");
     // A u16 in a u8 slot (pin value, list element) errors too.
-    assert!(err("a = 1000\ndatos = [a, 2]\n").contains("lists of u16"));
-    assert!(err("datos = [0, 0]\ndatos[0] = 1000\n").contains("u8"));
+    assert!(err("a = 1000\ndata = [a, 2]\n").contains("lists of u16"));
+    assert!(err("data = [0, 0]\ndata[0] = 1000\n").contains("u8"));
 }
 
 #[test]
@@ -396,8 +396,8 @@ fn range_with_u16_bound() {
     // The loop variable itself is u16 and readable in the body.
     assert_eq!(
         run_u16(
-            "ultimo = u16(0)\nfor i in range(1000):\n    ultimo = i\n",
-            "ultimo"
+            "last = u16(0)\nfor i in range(1000):\n    last = i\n",
+            "last"
         ),
         999
     );
@@ -421,19 +421,19 @@ fn function_param_and_return() {
     // Annotated parameter and return.
     assert_eq!(
         run_u16(
-            "def doble(n: u16) -> u16:\n    return n * 2\nr = doble(1000)\n",
+            "def double(n: u16) -> u16:\n    return n * 2\nr = double(1000)\n",
             "r"
         ),
         2000
     );
     // Inferred return: a u16 literal / global / local.
     assert_eq!(
-        run_u16("def limite():\n    return 1000\nr = limite()\n", "r"),
+        run_u16("def limit():\n    return 1000\nr = limit()\n", "r"),
         1000
     );
     assert_eq!(
         run_u16(
-            "contador = 1000\ndef siguiente():\n    return contador + 1\nr = siguiente()\n",
+            "counter = 1000\ndef siguiente():\n    return counter + 1\nr = siguiente()\n",
             "r"
         ),
         1001
@@ -442,7 +442,7 @@ fn function_param_and_return() {
     // u8 parameter is an error.
     assert_eq!(
         run_u16(
-            "def suma_uno(n: u16) -> u16:\n    return n + 1\nx = 5\nr = suma_uno(x)\n",
+            "def total_one(n: u16) -> u16:\n    return n + 1\nx = 5\nr = total_one(x)\n",
             "r"
         ),
         6
@@ -450,16 +450,16 @@ fn function_param_and_return() {
     assert!(err("def f(n):\n    return n\na = 1000\nr = f(a)\n")
         .contains("u16"));
     // A u16 return used as u8 errors; u8(...) converts.
-    assert!(err("def limite():\n    return 1000\ny = 0\ny = limite()\n")
+    assert!(err("def limit():\n    return 1000\ny = 0\ny = limit()\n")
         .contains("u8"));
     assert_eq!(
-        run_u8("def limite():\n    return 1000\ny = u8(limite())\n", "y"),
+        run_u8("def limit():\n    return 1000\ny = u8(limit())\n", "y"),
         232
     );
     // Nested u16 calls keep both operands alive.
     assert_eq!(
         run_u16(
-            "def doble(n: u16) -> u16:\n    return n * 2\nr = doble(500) + doble(250)\n",
+            "def double(n: u16) -> u16:\n    return n * 2\nr = double(500) + double(250)\n",
             "r"
         ),
         1500
@@ -469,37 +469,37 @@ fn function_param_and_return() {
 #[test]
 fn class_field_u16() {
     let source = concat!(
-        "class Contador:\n",
-        "    def __init__(self, inicio: u16):\n",
-        "        self.total = inicio\n",
+        "class Counter:\n",
+        "    def __init__(self, start: u16):\n",
+        "        self.total = start\n",
         "    def subir(self):\n",
         "        self.total += 1\n",
         "    def leer(self) -> u16:\n",
         "        return self.total\n",
-        "c = Contador(1000)\n",
+        "c = Counter(1000)\n",
         "c.subir()\n",
         "r = c.leer()\n",
     );
     assert_eq!(run_u16(source, "r"), 1001);
     // Two instances keep independent u16 fields.
     let source = concat!(
-        "class Contador:\n",
-        "    def __init__(self, inicio):\n",
-        "        self.total = inicio\n",
+        "class Counter:\n",
+        "    def __init__(self, start):\n",
+        "        self.total = start\n",
         "    def subir(self):\n",
         "        self.total += 1\n",
-        "a = Contador(1000)\n",
-        "b = Contador(2000)\n",
+        "a = Counter(1000)\n",
+        "b = Counter(2000)\n",
         "a.subir()\n",
         "r = b.total\n",
     );
     assert_eq!(run_u16(source, "r"), 2000);
     // A field declared by a big literal in __init__.
     let source = concat!(
-        "class Limite:\n",
+        "class Limit:\n",
         "    def __init__(self):\n",
         "        self.total = 5000\n",
-        "x = Limite()\n",
+        "x = Limit()\n",
         "r = x.total\n",
     );
     assert_eq!(run_u16(source, "r"), 5000);
@@ -517,24 +517,24 @@ fn module_constant_and_variable_u16() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
-        dir.join("limites.py"),
-        "LIMITE = 1000\ncontador = u16(0)\n",
+        dir.join("limits.py"),
+        "LIMIT = 1000\ncounter = u16(0)\n",
     )
     .unwrap();
     std::fs::write(
         dir.join("main.py"),
-        "import limites\n\
-         from limites import LIMITE\n\
-         limites.contador = LIMITE + 1\n\
-         r = limites.contador\n",
+        "import limits\n\
+         from limits import LIMIT\n\
+         limits.counter = LIMIT + 1\n\
+         r = limits.counter\n",
     )
     .unwrap();
     let compiled = micropyc::compile_file(&dir.join("main.py"))
         .unwrap_or_else(|err| panic!("should compile: {err}"));
     // The ALL-CAPS constant is substituted (no RAM); the module
     // u16 variable allocates two bytes.
-    assert!(!compiled.asm.contains("MOVWF LIMITE"));
-    assert!(compiled.asm.contains("__mod_limites__contador"));
+    assert!(!compiled.asm.contains("MOVWF LIMIT"));
+    assert!(compiled.asm.contains("__mod_limits__counter"));
     let mem = simulate(&compiled);
     let a = addr_of(&compiled, "r");
     assert_eq!(mem[a] as u16 | ((mem[a + 1] as u16) << 8), 1001);
@@ -546,9 +546,9 @@ fn read_u16_adc() {
     let compiled = ok(concat!(
         "from machine import ADC, Pin\n",
         "sensor = ADC(Pin(\"RA0\"))\n",
-        "valor = sensor.read_u16()\n",
-        "if valor > 512:\n",
-        "    valor = 512\n",
+        "value = sensor.read_u16()\n",
+        "if value > 512:\n",
+        "    value = 512\n",
     ));
     // 10-bit reconstruction from ADRESH/ADRESL (ADFM=0).
     assert!(compiled.asm.contains("ADRESL"), "{}", compiled.asm);
@@ -580,9 +580,9 @@ fn pwm_duty_and_sleep_with_u16() {
     ))
     .contains("duty_u16"));
     // sleep_ms with a u16 variable loops on a hidden counter.
-    let compiled = ok("import time\nespera = 1500\ntime.sleep_ms(espera)\n");
+    let compiled = ok("import time\nwait = 1500\ntime.sleep_ms(wait)\n");
     assert!(compiled.asm.contains("__py_sleep_i16"), "{}", compiled.asm);
-    ok("import time\nespera = 1500\ntime.sleep_ms(espera)\n");
+    ok("import time\nwait = 1500\ntime.sleep_ms(wait)\n");
 }
 
 #[test]
@@ -597,9 +597,9 @@ fn ram_and_other_errors() {
     // Unpacking stays u8.
     assert!(err("a, b = 1000, 2\n").contains("unpack"));
     // A u16 list index needs an explicit conversion.
-    assert!(err("datos = [1, 2, 3]\ni = 1000\nx = datos[i]\n")
+    assert!(err("data = [1, 2, 3]\ni = 1000\nx = data[i]\n")
         .contains("u8"));
-    ok("datos = [1, 2, 3]\ni = 1000\nx = datos[u8(i)]\n");
+    ok("data = [1, 2, 3]\ni = 1000\nx = data[u8(i)]\n");
 }
 
 #[test]

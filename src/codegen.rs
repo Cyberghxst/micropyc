@@ -554,7 +554,7 @@ impl Codegen {
             .ok_or_else(|| {
                 format!(
                     "undefined list/tuple/string '{name}' (assign it \
-                     first, e.g. {name} = [0, 0] or {name} = \"hola\")"
+                     first, e.g. {name} = [0, 0] or {name} = \"hello\")"
                 )
             })
     }

@@ -140,13 +140,13 @@ pub enum PwmDuty {
 pub enum Expr {
     Lit(u32),
     Var(String),
-    /// `boton.value()` — reads a pin as 0 or 1.
+    /// `button.value()` — reads a pin as 0 or 1.
     PinRead(Pin),
     /// `sensor.read()` — one ADC conversion, 0..=255 (the top
     /// 8 bits of the 10-bit result, left-justified in ADRESH).
     AdcRead(AnalogPin),
     Bin(Box<Expr>, BinOp, Box<Expr>),
-    /// `datos[i]` / `mensaje[i]` — one element/character code
+    /// `data[i]` / `message[i]` — one element/character code
     /// of a fixed-size list/tuple/string.
     /// `name` is the array's base variable; codegen knows its
     /// bank-0 base address and adds the index through FSR/INDF
@@ -155,14 +155,14 @@ pub enum Expr {
     /// indices against the length; a variable index is NOT
     /// bounds-checked at runtime (documented behaviour).
     Index { name: String, index: Box<Expr> },
-    /// `doble(2)` as an expression: evaluates to the return
+    /// `double(2)` as an expression: evaluates to the return
     /// value the function leaves in W.
     Call {
         name: String,
         args: Vec<CallArg>,
         line: usize,
     },
-    /// `u8(contador)`: the low byte of a u16 value (explicit
+    /// `u8(counter)`: the low byte of a u16 value (explicit
     /// truncation; the frontend never narrows silently).
     LowByte(Box<Expr16>),
 }
@@ -194,7 +194,7 @@ pub enum Expr16 {
     /// 10-bit result 0..=1023.
     AdcRead(AnalogPin),
     Bin(Box<Expr16>, BinOp, Box<Expr16>),
-    /// `contador * 3`: a small constant factor (0..=16) as
+    /// `counter * 3`: a small constant factor (0..=16) as
     /// repeated 16-bit addition of the operand, evaluated once.
     MulConst(Box<Expr16>, u16),
     /// A call to a function declared/inferred `-> u16`: the low
@@ -246,27 +246,27 @@ pub enum Stmt {
     Let { name: String, init: Option<Expr> },
     /// `x = expr` assigning an existing variable
     Assign { name: String, expr: Expr },
-    /// `contador = 1000` declaring a u16 variable: two
+    /// `counter = 1000` declaring a u16 variable: two
     /// contiguous bank-0 bytes (low, high).
     Let16 { name: String, init: Option<Expr16> },
-    /// `contador = expr` assigning an existing u16 variable or
+    /// `counter = expr` assigning an existing u16 variable or
     /// u16 parameter.
     Assign16 { name: String, expr: Expr16 },
-    /// `datos = [1, 2, 3]` / `mensaje = "hola"` declaring a
+    /// `data = [1, 2, 3]` / `message = "hello"` declaring a
     /// fixed-size list/tuple/string: one bank-0 byte per
     /// element/character, allocated contiguously in declaration
     /// order, initialised in order. (An empty string never
     /// reaches the AST: it has no allocation.)
     LetArray { name: String, inits: Vec<Expr> },
-    /// `datos = [4, 5, 6]` re-initialising an existing
+    /// `data = [4, 5, 6]` re-initialising an existing
     /// list/tuple/string of the same length (the frontend
     /// rejects a different size: the allocation is fixed).
     AssignArray { name: String, inits: Vec<Expr> },
-    /// `datos[i] = expr`. The index is evaluated once, parked,
-    /// then the value is evaluated, so `datos[i] = datos[j]`
+    /// `data[i] = expr`. The index is evaluated once, parked,
+    /// then the value is evaluated, so `data[i] = data[j]`
     /// and an index expression with a call are safe.
     AssignIndex { name: String, index: Expr, expr: Expr },
-    /// `datos[i] += expr` / `-=`: index evaluated once, then
+    /// `data[i] += expr` / `-=`: index evaluated once, then
     /// INDF is updated in place.
     AugAssignIndex { name: String, index: Expr, op: BinOp, expr: Expr },
     /// `Pin("RD0", Pin.OUT)` / `Pin("RB1", Pin.IN)`
@@ -341,7 +341,7 @@ pub enum Stmt {
         end: Expr16,
         body: Vec<Stmt>,
     },
-    /// `parpadeo(3)` as a statement: the return value in W is
+    /// `blink(3)` as a statement: the return value in W is
     /// discarded.
     Call {
         name: String,
@@ -364,7 +364,7 @@ pub enum Stmt {
     Continue { line: usize },
 }
 
-/// A user function: `def nombre(param1, param2):`. Definitions
+/// A user function: `def name(param1, param2):`. Definitions
 /// live at the top level only, but may appear anywhere there —
 /// before or after the code that calls them. Parameters are
 /// slots private to each function (u8, or two bytes when

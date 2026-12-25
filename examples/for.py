@@ -1,4 +1,4 @@
-# Parpadea RD0 cinco veces y se queda encendido
+# Blink RD0 five times and leave it on
 from machine import Pin
 import time
 

@@ -128,14 +128,14 @@ fn comparison_flag_tests_are_correct() {
 #[test]
 fn pin_read_in_conditions_and_expressions() {
     let words = words_of(&format!(
-        "{HEADER}boton = Pin(\"RB1\", Pin.IN)\nled = Pin(\"RB0\", Pin.OUT)\n\
-         if boton.value() == 1:\n    led.on()\n"
+        "{HEADER}button = Pin(\"RB1\", Pin.IN)\nled = Pin(\"RB0\", Pin.OUT)\n\
+         if button.value() == 1:\n    led.on()\n"
     ));
     assert!(words.contains(&0x1886), "missing BTFSC PORTB,1");
 
     // Read into a variable, then reassign from the pin.
     let words = words_of(&format!(
-        "{HEADER}boton = Pin(\"RB1\", Pin.IN)\nx = boton.value()\nx = boton.value()\n"
+        "{HEADER}button = Pin(\"RB1\", Pin.IN)\nx = button.value()\nx = button.value()\n"
     ));
     assert!(words.contains(&0x1886), "missing BTFSC PORTB,1");
     assert!(words.contains(&asm::movwf(0x20))); // x
@@ -307,9 +307,9 @@ fn function_call_levels_do_not_clobber_caller_scratch() {
     // while the caller's partial result is parked in a temporary.
     // Compiles, and the hex is well-formed.
     let compiled = compile(
-        "def suma_lenta(n):\n    total = 0\n    for i in range(n):\n\
+        "def total_lenta(n):\n    total = 0\n    for i in range(n):\n\
          \x20       total += 1\n    return total\n\n\
-         x = suma_lenta(3) + suma_lenta(4)\n",
+         x = total_lenta(3) + total_lenta(4)\n",
     )
     .unwrap();
     assert!(hex::parse_intel_hex(&compiled.hex).is_ok());

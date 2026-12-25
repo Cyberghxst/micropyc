@@ -342,12 +342,12 @@ fn tokenize_line(
                             "f-strings are not supported yet (there is \
                              no print/UART to format for); build the \
                              string with concatenation instead: \
-                             mensaje = \"valor=\" + chr(x)"
+                             message = \"value=\" + chr(x)"
                                 .to_string()
                         } else {
                             format!(
                                 "string prefix '{word}' is not supported; \
-                                 write a plain string: \"hola\""
+                                 write a plain string: \"hello\""
                             )
                         },
                     ));
@@ -538,7 +538,7 @@ enum PyExprKind {
     List(Vec<PyExpr>),
     /// `(1, 2)`, `(5,)` or bare `1, 2` tuple literal.
     Tuple(Vec<PyExpr>),
-    /// `datos[i]` element access.
+    /// `data[i]` element access.
     Index(Box<PyExpr>, Box<PyExpr>),
 }
 
@@ -554,11 +554,11 @@ struct PyStmt {
 
 #[derive(Debug, Clone)]
 enum PyImport {
-    /// `import time`, `import paquete.modulo as alias`, ...
+    /// `import time`, `import package.module as alias`, ...
     /// Each entry is the dotted path plus the optional alias.
     Modules(Vec<(Vec<String>, Option<String>)>),
-    /// `from paquete.modulo import funcion as alias, CONSTANTE`
-    /// or `from modulo import *` (`star`).
+    /// `from package.module import function as alias, CONSTANT`
+    /// or `from module import *` (`star`).
     Names {
         module: Vec<String>,
         names: Vec<(String, Option<String>)>,
@@ -575,10 +575,10 @@ enum PyStmtKind {
     /// error during class desugaring).
     AssignAttr { obj: PyExpr, attr: String, expr: PyExpr },
     AugAssignAttr { obj: PyExpr, attr: String, op: PyBinOp, expr: PyExpr },
-    /// `datos[i] = expr` / `obj.campo[i] = expr`.
+    /// `data[i] = expr` / `obj.campo[i] = expr`.
     AssignIndex { obj: PyExpr, index: PyExpr, expr: PyExpr },
     AugAssignIndex { obj: PyExpr, index: PyExpr, op: PyBinOp, expr: PyExpr },
-    /// `a, b = punto` / `a, b = 1, 2` unpacking into plain names.
+    /// `a, b = point` / `a, b = 1, 2` unpacking into plain names.
     AssignTuple { names: Vec<String>, expr: PyExpr },
     ExprStmt(PyExpr),
     If { branches: Vec<(PyExpr, Vec<PyStmt>)>, els: Vec<PyStmt> },
@@ -594,7 +594,7 @@ enum PyStmtKind {
         return16: bool,
         body: Vec<PyStmt>,
     },
-    /// `class Nombre:` with only `def` methods inside (checked
+    /// `class Name:` with only `def` methods inside (checked
     /// during desugaring; inheritance is rejected by the parser).
     Class { name: String, body: Vec<PyStmt> },
     Return(Option<PyExpr>),
@@ -943,7 +943,7 @@ impl Parser {
         if self.peek() == &Tok::Op("(") {
             return Err(err(
                 line,
-                "inheritance is not supported: write 'class Nombre:'                  with no base class (instances are static, compiled                  per object)",
+                "inheritance is not supported: write 'class Name:'                  with no base class (instances are static, compiled                  per object)",
             ));
         }
         self.expect_op(":")?;
@@ -1029,7 +1029,7 @@ impl Parser {
                 let mut names = vec![first.clone()];
                 while self.accept_op(",") {
                     if self.peek() == &Tok::Op("=") {
-                        break; // trailing comma: `a, = punto`
+                        break; // trailing comma: `a, = point`
                     }
                     names.push(self.expect_name("a variable name to unpack into")?);
                 }
@@ -1098,7 +1098,7 @@ impl Parser {
             let is_assign = self.peek() == &Tok::Op("=");
             self.bump();
             let expr = self.parse_expr()?;
-            // Bare tuple on the right: `punto = 10, 20`.
+            // Bare tuple on the right: `point = 10, 20`.
             let expr = if is_assign {
                 self.maybe_bare_tuple(expr)?
             } else {
@@ -1159,14 +1159,14 @@ impl Parser {
         if self.peek() == &Tok::Op(",") {
             return Err(err(
                 line,
-                "a bare tuple has no effect here; assign it: punto = 10, 20",
+                "a bare tuple has no effect here; assign it: point = 10, 20",
             ));
         }
         Ok(vec![PyStmt { kind: PyStmtKind::ExprStmt(lhs), line, file: self.file.clone() }])
     }
 
     /// After parsing one expression in an assignment, fold a
-    /// following `, expr, ...` into a bare tuple (`punto = 10, 20`
+    /// following `, expr, ...` into a bare tuple (`point = 10, 20`
     /// and the right side of `a, b = 1, 2`).
     fn maybe_bare_tuple(&mut self, first: PyExpr) -> Result<PyExpr, String> {
         if self.peek() != &Tok::Op(",") {
@@ -1176,16 +1176,16 @@ impl Parser {
         let mut items = vec![first];
         while self.accept_op(",") {
             if matches!(self.peek(), Tok::Newline | Tok::Eof | Tok::Op(";")) {
-                break; // trailing comma: `punto = (10,),` shape
+                break; // trailing comma: `point = (10,),` shape
             }
             items.push(self.parse_expr()?);
         }
         Ok(PyExpr { kind: PyExprKind::Tuple(items), line })
     }
 
-    /// `import a`, `import paquete.modulo as alias`,
-    /// `from paquete.modulo import funcion as alias, CONSTANTE`,
-    /// `from modulo import *`. Parentheses around the from-list
+    /// `import a`, `import package.module as alias`,
+    /// `from package.module import function as alias, CONSTANT`,
+    /// `from module import *`. Parentheses around the from-list
     /// are accepted, like Python.
     fn parse_import(&mut self) -> Result<PyStmt, String> {
         let line = self.line();
@@ -1223,7 +1223,7 @@ impl Parser {
         if self.peek() == &Tok::Op(".") {
             return Err(err(
                 line,
-                "relative imports ('from . import ...') are not                  supported; import by module name: from modulo import nombre",
+                "relative imports ('from . import ...') are not                  supported; import by module name: from module import name",
             ));
         }
         let module = dotted(self)?;
@@ -1428,16 +1428,16 @@ impl Parser {
                 if self.peek() == &Tok::Op(":") {
                     return Err(err(
                         line,
-                        "slices (datos[1:3]) are not supported; \
-                         index one element: datos[i]",
+                        "slices (data[1:3]) are not supported; \
+                         index one element: data[i]",
                     ));
                 }
                 let index = self.parse_expr()?;
                 if self.peek() == &Tok::Op(":") {
                     return Err(err(
                         line,
-                        "slices (datos[1:3]) are not supported; \
-                         index one element: datos[i]",
+                        "slices (data[1:3]) are not supported; \
+                         index one element: data[i]",
                     ));
                 }
                 if self.peek() == &Tok::Op(",") {
@@ -1527,7 +1527,7 @@ impl Parser {
             Tok::Float(value) => PyExprKind::Float(value),
             Tok::Str(mut value) => {
                 // Adjacent literals concatenate, like Python:
-                // "ho" "la" is "hola".
+                // "he" "llo" is "hello".
                 while let Tok::Str(next) = self.peek().clone() {
                     self.bump();
                     value.push_str(&next);
@@ -1909,7 +1909,7 @@ fn const_eval(expr: &PyExpr) -> Option<i64> {
 }
 
 /// The bytes of a string literal. Characters are single u8 codes
-/// (ASCII / Latin-1), NOT UTF-8: `ñ` is code 241, one byte. A
+/// (ASCII / Latin-1), NOT UTF-8: the n-tilde is code 241, one byte. A
 /// character past 255 cannot be a byte here, so it is an error
 /// that points at the `\xNN` escape for raw bytes.
 fn string_bytes(value: &str, line: usize) -> Result<Vec<u8>, String> {
@@ -1932,7 +1932,7 @@ fn string_bytes(value: &str, line: usize) -> Result<Vec<u8>, String> {
 }
 
 /// Constant-fold a string expression made only of literals:
-/// `"ho" + "la"`, `"ab" * 3`, `chr(65)`, `"hola".upper()`.
+/// `"he" + "llo"`, `"ab" * 3`, `chr(65)`, `"hello".upper()`.
 /// Returns None for anything that reads a variable. Used for
 /// ALL-CAPS module constants and class fields, where the length
 /// (and content) must be known without a scope.
@@ -1999,14 +1999,14 @@ enum StrElem {
 
 /// A string value whose length is known at compile time: a
 /// literal, a named string, a concatenation, `chr(x)`,
-/// `"hola".upper()`, ... Every string context (assignment,
+/// `"hello".upper()`, ... Every string context (assignment,
 /// equality, len, for, index) resolves its operand to this and
 /// then works element by element, so no runtime string object
 /// ever exists.
 #[derive(Debug, Clone)]
 struct StrOperand {
     elems: Vec<StrElem>,
-    /// For error messages: `'mensaje'`, `a string literal`, ...
+    /// For error messages: `'message'`, `a string literal`, ...
     display: String,
 }
 
@@ -2063,8 +2063,8 @@ impl Translator {
                 line,
                 format!(
                     ".{method}() only folds on a string literal at \
-                     compile time: \"hola\".{method}() or \
-                     comando == \"ON\".lower(); {display} is read at \
+                     compile time: \"hello\".{method}() or \
+                     command == \"ON\".lower(); {display} is read at \
                      runtime, so compare against the exact text"
                 ),
             ),
@@ -2241,7 +2241,7 @@ impl Translator {
                             display: "chr(...)".to_string(),
                         }))
                     }
-                    // "hola".upper() / mensaje.strip(): method on
+                    // "hello".upper() / message.strip(): method on
                     // a string operand.
                     PyExprKind::Attr(obj, method) => {
                         let Some(mut operand) = self.str_operand(obj, scope)?
@@ -2339,7 +2339,7 @@ impl Translator {
         self.expr(index, scope)
     }
 
-    /// `datos[i]` as a value.
+    /// `data[i]` as a value.
     fn index_read(
         &mut self,
         obj: &PyExpr,
@@ -2369,7 +2369,7 @@ impl Translator {
                         format!(
                             "undefined list/tuple/string '{name}' here \
                              (assign it first: {name} = [0, 0] or \
-                             {name} = \"hola\"; one created inside \
+                             {name} = \"hello\"; one created inside \
                              another function is not visible)"
                         ),
                     ));
@@ -2404,7 +2404,7 @@ impl Translator {
                 }
                 Err(err(
                     line,
-                    "assign the list to a variable first to index it                      with a variable: datos = [10, 20]; x = datos[i]",
+                    "assign the list to a variable first to index it                      with a variable: data = [10, 20]; x = data[i]",
                 ))
             }
             PyExprKind::Index(..) => Err(err(
@@ -2413,7 +2413,7 @@ impl Translator {
                  be indexed again",
             )),
             _ => {
-                // "hola"[1], ("ho" + "la")[-1], chr(x)[0]: a
+                // "hello"[1], ("he" + "llo")[-1], chr(x)[0]: a
                 // string operand indexed by a literal folds to
                 // that character's code; a variable index needs
                 // real storage, so assign it first.
@@ -2438,14 +2438,14 @@ impl Translator {
                     return Err(err(
                         line,
                         "assign the string to a variable first to \
-                         index it with a variable: mensaje = \"hola\"; \
-                         x = mensaje[i]",
+                         index it with a variable: message = \"hello\"; \
+                         x = message[i]",
                     ));
                 }
                 Err(err(
                     line,
                     "only a list/tuple/string variable can be \
-                     indexed: datos[i] / mensaje[i]",
+                     indexed: data[i] / message[i]",
                 ))
             }
         }
@@ -2470,7 +2470,7 @@ impl Translator {
             | "sort" | "reverse" => err(
                 line,
                 format!(
-                    "'{name}.{method}()' is not supported: lists have a                      fixed size decided at compile time, so they cannot                      grow or shrink; assign elements by index instead:                      {name}[i] = valor"
+                    "'{name}.{method}()' is not supported: lists have a                      fixed size decided at compile time, so they cannot                      grow or shrink; assign elements by index instead:                      {name}[i] = value"
                 ),
             ),
             "index" | "count" => err(
@@ -2519,8 +2519,8 @@ impl Translator {
                     line,
                     format!(
                         ".{method}() makes a string; assign it or \
-                         compare it: mensaje = \"hola\".{method}() \
-                         or comando == \"ON\".lower()"
+                         compare it: message = \"hello\".{method}() \
+                         or command == \"ON\".lower()"
                     ),
                 )));
             }
@@ -2533,7 +2533,7 @@ impl Translator {
         Ok(None)
     }
 
-    /// `len(datos)` / `len("hola")`: a compile-time constant.
+    /// `len(data)` / `len("hello")`: a compile-time constant.
     fn len_expr(
         &mut self,
         args: &[PyExpr],
@@ -2543,7 +2543,7 @@ impl Translator {
     ) -> Result<Expr, String> {
         self.reject_kwargs(kwargs, line, "len")?;
         if args.len() != 1 {
-            return Err(err(line, "len() takes exactly one argument: len(datos)"));
+            return Err(err(line, "len() takes exactly one argument: len(data)"));
         }
         match &args[0].kind {
             PyExprKind::Name(name) => {
@@ -2573,8 +2573,8 @@ impl Translator {
                 }
                 Err(err(
                     line,
-                    "len() needs a list/tuple/string: len(datos) / \
-                     len(mensaje)",
+                    "len() needs a list/tuple/string: len(data) / \
+                     len(message)",
                 ))
             }
         }
@@ -2652,7 +2652,7 @@ impl Translator {
                     if args.len() != 1 {
                         return Err(err(
                             expr.line,
-                            "u16() takes exactly one argument: u16(0) or u16(valor)",
+                            "u16() takes exactly one argument: u16(0) or u16(value)",
                         ));
                     }
                     return self.expr16(&args[0], scope);
@@ -2716,9 +2716,9 @@ impl Translator {
                     return Err(err(
                         expr.line,
                         "a string cannot be used as a number here; \
-                         assign the string first (mensaje = \"ho\" + \"la\"), \
-                         compare it (comando == \"on\"), or use a character \
-                         code: mensaje[0] / ord(\"A\")",
+                         assign the string first (message = \"he\" + \"llo\"), \
+                         compare it (command == \"on\"), or use a character \
+                         code: message[0] / ord(\"A\")",
                     ));
                 }
                 match op {
@@ -2852,7 +2852,7 @@ impl Translator {
                         format!(
                             "value {value} does not fit in u8 (0..=255); \
                              it is a u16 value: assign it to a u16 \
-                             variable (contador = {value}) or convert \
+                             variable (counter = {value}) or convert \
                              it with u8(...) (low byte)"
                         )
                     },
@@ -2883,9 +2883,9 @@ impl Translator {
                 expr.line,
                 format!(
                     "a string of {} character(s) cannot be used as a \
-                     single u8 value; assign it (mensaje = \"hola\"), \
-                     compare it (comando == \"on\"), index it \
-                     (\"hola\"[0] is the code) or take len(...)",
+                     single u8 value; assign it (message = \"hello\"), \
+                     compare it (command == \"on\"), index it \
+                     (\"hello\"[0] is the code) or take len(...)",
                     value.chars().count()
                 ),
             )),
@@ -2945,14 +2945,14 @@ impl Translator {
             PyExprKind::List(items) => Err(err(
                 expr.line,
                 format!(
-                    "a list of {} element(s) cannot be used as a single                      value; assign it first: datos = [...]",
+                    "a list of {} element(s) cannot be used as a single                      value; assign it first: data = [...]",
                     items.len()
                 ),
             )),
             PyExprKind::Tuple(items) => Err(err(
                 expr.line,
                 format!(
-                    "a tuple of {} element(s) cannot be used as a single                      value; assign it first: punto = (...) or unpack it:                      a, b = ...",
+                    "a tuple of {} element(s) cannot be used as a single                      value; assign it first: point = (...) or unpack it:                      a, b = ...",
                     items.len()
                 ),
             )),
@@ -3057,9 +3057,9 @@ impl Translator {
             return Err(err(
                 line,
                 "a string cannot be used as a u8 number here; \
-                 assign the string first (mensaje = \"ho\" + \"la\"), \
-                 compare it (comando == \"on\"), or use a character \
-                 code: mensaje[0] / ord(\"A\")",
+                 assign the string first (message = \"he\" + \"llo\"), \
+                 compare it (command == \"on\"), or use a character \
+                 code: message[0] / ord(\"A\")",
             ));
         }
         match op {
@@ -3105,7 +3105,7 @@ impl Translator {
                     {
                         Expr::Var(name.clone())
                     }
-                    // datos[i] * 3: repeated addition re-reads the
+                    // data[i] * 3: repeated addition re-reads the
                     // element, so the index must be a literal or a
                     // plain variable (no call side effects).
                     PyExprKind::Index(obj, index)
@@ -3120,7 +3120,7 @@ impl Translator {
                         return Err(err(
                             line,
                             "multiplication only supports a plain variable \
-                             (or datos[i]) times a small constant, e.g. x * 3",
+                             (or data[i]) times a small constant, e.g. x * 3",
                         ));
                     }
                 };
@@ -3163,7 +3163,7 @@ impl Translator {
                     "lists/tuples/strings cannot be passed to \
                      '{func_name}(...)': they are fixed allocations; \
                      make it top-level and index/compare it inside \
-                     the function (or pass one u8 code: mensaje[0])"
+                     the function (or pass one u8 code: message[0])"
                 ),
             ));
         }
@@ -3186,7 +3186,7 @@ impl Translator {
                     return self.len_expr(args, kwargs, line, scope);
                 }
                 if name == "ord" && !self.functions.contains_key(name) {
-                    // ord("A") / ord(mensaje) with len 1: the
+                    // ord("A") / ord(message) with len 1: the
                     // character's u8 code.
                     self.reject_kwargs(kwargs, line, "ord")?;
                     if args.len() != 1 {
@@ -3208,7 +3208,7 @@ impl Translator {
                             line,
                             format!(
                                 "ord() needs exactly 1 character, {} \
-                                 has {}; index it instead: mensaje[i]",
+                                 has {}; index it instead: message[i]",
                                 operand.display,
                                 operand.elems.len()
                             ),
@@ -3238,7 +3238,7 @@ impl Translator {
                     if args.len() != 1 {
                         return Err(err(
                             line,
-                            "u8() takes exactly one argument: u8(contador)",
+                            "u8() takes exactly one argument: u8(counter)",
                         ));
                     }
                     if let Some(value) = const_eval(&args[0]) {
@@ -3426,7 +3426,7 @@ impl Translator {
                 line,
                 "read_u16() returns a u16 (0..=1023) and cannot be \
                  used as u8; assign it to a u16 variable \
-                 (valor = sensor.read_u16()) or use .read() (0..=255)",
+                 (value = sensor.read_u16()) or use .read() (0..=255)",
             );
         }
         err(
@@ -3470,7 +3470,7 @@ impl Translator {
         self.cond_polarity(expr, scope, false)
     }
 
-    /// `comando == "on"` / `!=`: element-by-element code
+    /// `command == "on"` / `!=`: element-by-element code
     /// comparison with short-circuit (Cond::And / Cond::Or), so
     /// the first differing character decides. Different lengths
     /// are decided at compile time. Ordering (<, >, ...) is not
@@ -3494,7 +3494,7 @@ impl Translator {
                     format!(
                         "cannot compare {} with a non-string; \
                          compare strings with strings (== / !=) or \
-                         one character code: mensaje[0] == ord(\"o\")",
+                         one character code: message[0] == ord(\"o\")",
                         a.display
                     ),
                 ));
@@ -3505,7 +3505,7 @@ impl Translator {
                     format!(
                         "cannot compare a non-string with {}; \
                          compare strings with strings (== / !=) or \
-                         one character code: mensaje[0] == ord(\"o\")",
+                         one character code: message[0] == ord(\"o\")",
                         b.display
                     ),
                 ));
@@ -3517,7 +3517,7 @@ impl Translator {
                 line,
                 "strings only compare with == and != here (no \
                  lexicographic order); compare len(...) or \
-                 character codes: mensaje[0] < ord(\"m\")",
+                 character codes: message[0] < ord(\"m\")",
             ));
         }
         if a.elems.len() != b.elems.len() {
@@ -3630,7 +3630,7 @@ impl Translator {
                     return Ok(cond);
                 }
                 // Either side u16: compare in 16 bits, the
-                // other side promotes (contador > 255, x < 1000).
+                // other side promotes (counter > 255, x < 1000).
                 if self.is_u16_expr(left, scope) || self.is_u16_expr(right, scope)
                 {
                     let left = self.expr16(left, scope)?;
@@ -3642,7 +3642,7 @@ impl Translator {
                 Ok(Cond::Cmp(left, op, right))
             }
             _ => {
-                // Bare string: `if mensaje:` is true when it is
+                // Bare string: `if message:` is true when it is
                 // not empty, like Python (length is compile-time).
                 if let Some(operand) = self.str_operand(expr, scope)? {
                     let truthy = !operand.elems.is_empty();
@@ -3652,7 +3652,7 @@ impl Translator {
                         Cond::False
                     });
                 }
-                // Bare value: `if boton.value():` / `if x:` means
+                // Bare value: `if button.value():` / `if x:` means
                 // != 0 (and `if not x:` means == 0). A bare u16
                 // compares both bytes against 0.
                 let op = if negated { CmpOp::Eq } else { CmpOp::Ne };
@@ -4162,7 +4162,7 @@ impl Translator {
                 duty: PwmDuty::Literal(duty10),
             });
         }
-        // Runtime u16 value: duty_u16(contador) scales the
+        // Runtime u16 value: duty_u16(counter) scales the
         // 0..=65535 range (codegen rounds to the nearest 1/256
         // step). duty_u8 of a u16 is a width error.
         if self.is_u16_expr(expr, scope) {
@@ -4522,7 +4522,7 @@ impl Translator {
                             line,
                             "this function returns u8 but the return \
                              value is u16; annotate it: \
-                             def nombre(...) -> u16: or convert the \
+                             def name(...) -> u16: or convert the \
                              value with u8(...)",
                         ));
                     }
@@ -4606,7 +4606,7 @@ impl Translator {
             ));
         }
 
-        // datos = [1, 2, 3] / punto = (10, 20): fixed-size
+        // data = [1, 2, 3] / point = (10, 20): fixed-size
         // list/tuple declaration or re-initialisation.
         if let PyExprKind::List(items) | PyExprKind::Tuple(items) = &expr.kind {
             let kind = if matches!(expr.kind, PyExprKind::Tuple(_)) {
@@ -4616,9 +4616,9 @@ impl Translator {
             };
             return self.assign_list_literal(name, items, kind, line, scope);
         }
-        // mensaje = "hola" / saludo = "ho" + "la" / letra =
+        // message = "hello" / greeting = "he" + "llo" / letter =
         // chr(x): a fixed-size string. A plain name on the right
-        // (otra = mensaje) goes through the alias/copy path
+        // (other = message) goes through the alias/copy path
         // below, like lists.
         if !matches!(expr.kind, PyExprKind::Name(_)) {
             // chr(x) is ambiguous: a 1-character string for a new
@@ -4636,7 +4636,7 @@ impl Translator {
                 }
             }
         }
-        // otra = datos: alias (same RAM) for a new name, or an
+        // other = data: alias (same RAM) for a new name, or an
         // element-by-element copy when the name is already a list.
         if let PyExprKind::Name(other) = &expr.kind {
             if let Some(info) = self.array_info(other, scope) {
@@ -4652,7 +4652,7 @@ impl Translator {
                 }
                 if let Some(existing) = self.arrays.get(name).cloned() {
                     if existing.canonical == info.canonical {
-                        return Ok(Vec::new()); // datos = datos / alias = datos
+                        return Ok(Vec::new()); // data = data / alias = data
                     }
                     if existing.len != info.len {
                         return Err(err(
@@ -4721,7 +4721,7 @@ impl Translator {
                     info.kind.name(),
                     info.len,
                     if info.kind == ArrayKind::List {
-                        format!("one element ({name}[i] = valor) ")
+                        format!("one element ({name}[i] = value) ")
                     } else {
                         String::new()
                     },
@@ -4860,7 +4860,7 @@ impl Translator {
                 };
             }
         }
-        // otro = sensor  (ADC alias, same channel)
+        // other = sensor  (ADC alias, same channel)
         if let PyExprKind::Name(other) = &expr.kind {
             if let Some(&analog) = self.adcs.get(other) {
                 if scope.params.contains(name)
@@ -4894,7 +4894,7 @@ impl Translator {
                 return Ok(Vec::new());
             }
         }
-        // otro = motor  (PWM alias, same channel)
+        // other = motor  (PWM alias, same channel)
         if let PyExprKind::Name(other) = &expr.kind {
             if let Some(&info) = self.pwms.get(other) {
                 if scope.params.contains(name)
@@ -4993,7 +4993,7 @@ impl Translator {
     }
 
 
-    /// `datos = [1, 2, 3]` / `punto = (10, 20)`: declare the
+    /// `data = [1, 2, 3]` / `point = (10, 20)`: declare the
     /// fixed allocation on first assignment, re-initialise it
     /// (same size only) afterwards. Elements are u8 expressions
     /// evaluated left to right.
@@ -5041,8 +5041,8 @@ impl Translator {
         self.assign_array(name, inits, kind, line, scope)
     }
 
-    /// `mensaje = "hola"` / `saludo = "ho" + "la"` /
-    /// `letra = chr(x)`: a fixed-size string, one bank-0 byte
+    /// `message = "hello"` / `greeting = "he" + "llo"` /
+    /// `letter = chr(x)`: a fixed-size string, one bank-0 byte
     /// per character. An empty string is the one zero-size
     /// allocation: it exists only at compile time (len 0, never
     /// equal to a non-empty string, no RAM).
@@ -5055,7 +5055,7 @@ impl Translator {
     ) -> Result<Vec<Stmt>, String> {
         // Elements first, like list literals: a first
         // declaration cannot read itself, and reassigning from
-        // itself (mensaje = mensaje + "!") reads the old bytes
+        // itself (message = message + "!") reads the old bytes
         // before the size check rejects the growth.
         let mut inits = Vec::new();
         for elem in &operand.elems {
@@ -5172,7 +5172,7 @@ impl Translator {
         }])
     }
 
-    /// `datos[i] = expr` / `datos[i] += expr`.
+    /// `data[i] = expr` / `data[i] += expr`.
     fn assign_index(
         &mut self,
         obj: &PyExpr,
@@ -5186,7 +5186,7 @@ impl Translator {
             return Err(err(
                 line,
                 "only a list variable can be assigned by index: \
-                 datos[i] = valor (strings/tuples are immutable)",
+                 data[i] = value (strings/tuples are immutable)",
             ));
         };
         if scope.params.contains(name) {
@@ -5262,12 +5262,12 @@ impl Translator {
             }]),
             Some(_) => Err(err(
                 line,
-                "only += and -= are supported on list elements                  (datos[i] += 1); write datos[i] = datos[i] * 3 style                  expressions out in full",
+                "only += and -= are supported on list elements                  (data[i] += 1); write data[i] = data[i] * 3 style                  expressions out in full",
             )),
         }
     }
 
-    /// `a, b = punto` / `a, b = 1, 2`: the right side is fully
+    /// `a, b = point` / `a, b = 1, 2`: the right side is fully
     /// evaluated into hidden temporaries first, so swaps work.
     fn assign_tuple(
         &mut self,
@@ -5284,7 +5284,7 @@ impl Translator {
                     return Err(err(
                         line,
                         format!(
-                            "cannot unpack '{other}': only a list/tuple/string                       can be unpacked (a, b = punto)"
+                            "cannot unpack '{other}': only a list/tuple/string                       can be unpacked (a, b = point)"
                         ),
                     ));
                 };
@@ -5321,7 +5321,7 @@ impl Translator {
                             line,
                             "cannot unpack this value: only a \
                              list/tuple/string can be unpacked \
-                             (a, b = punto or a, b = 1, 2)",
+                             (a, b = point or a, b = 1, 2)",
                         ));
                     }
                 }
@@ -5360,7 +5360,7 @@ impl Translator {
                 return Err(err(
                     element.line,
                     "unpacking moves u8 values; assign the u16 value \
-                     on its own line instead: contador = 1000",
+                     on its own line instead: counter = 1000",
                 ));
             }
         }
@@ -5445,7 +5445,7 @@ impl Translator {
                          character(s); it cannot grow with += \
                          (the allocation is decided at compile \
                          time): build the longer string under a \
-                         new name: otro = {name} + \"...\"",
+                         new name: other = {name} + \"...\"",
                         info.len
                     )
                 } else {
@@ -5464,7 +5464,7 @@ impl Translator {
                 line,
                 format!(
                     "cannot use += with a string on '{name}'; \
-                     strings are assigned whole: mensaje = \"hola\""
+                     strings are assigned whole: message = \"hello\""
                 ),
             ));
         }
@@ -5544,7 +5544,7 @@ impl Translator {
                 ),
             ));
         }
-        // for x in datos: / for c in mensaje: / for x in (1, 2, 3):
+        // for x in data: / for c in message: / for x in (1, 2, 3):
         // iterate the elements/character codes with a hidden
         // counter. A literal iterable is stored in a hidden fixed
         // allocation, re-initialised each time the for statement
@@ -5590,7 +5590,7 @@ impl Translator {
             }
             _ => None,
         };
-        // for c in "hola": / for c in "ho" + "la": / for c in
+        // for c in "hello": / for c in "he" + "llo": / for c in
         // chr(x): a string operand gets the same hidden storage.
         // An empty string iterates zero times and needs none.
         let iterable_array = match iterable_array {
@@ -5702,8 +5702,8 @@ impl Translator {
                 return Err(err(
                     line,
                     "for loops support range(...), a list/tuple or \
-                     a string: for i in range(5):, for x in datos: \
-                     or for c in mensaje:",
+                     a string: for i in range(5):, for x in data: \
+                     or for c in message:",
                 ));
             }
         };
@@ -5724,7 +5724,7 @@ impl Translator {
         } else {
             (Some(&args[0]), &args[1])
         };
-        // Width: a u16 bound (range(1000), range(contador)) or
+        // Width: a u16 bound (range(1000), range(counter)) or
         // an existing u16 loop variable makes a u16 loop. The
         // one exception is range(256) / range(a, 256) with a
         // fresh/u8 counter: the u8 ramp that exits on the wrap,
@@ -5751,8 +5751,8 @@ impl Translator {
                 return Err(err(
                     end_arg.line,
                     "range(65536) does not fit the u16 bound; count \
-                     with a while instead: while contador < 65535: \
-                     ... contador += 1 (plus the last pass)",
+                     with a while instead: while counter < 65535: \
+                     ... counter += 1 (plus the last pass)",
                 ));
             }
             let start = match start_arg {
@@ -5822,7 +5822,7 @@ impl Translator {
                 return Err(err(
                     line,
                     "a string on its own has no effect (no \
-                     docstrings here); assign it: mensaje = \"hola\" \
+                     docstrings here); assign it: message = \"hello\" \
                      or use a # comment",
                 ));
             }
@@ -6126,7 +6126,7 @@ impl Translator {
             ));
         }
         // A u16 duration loops on a hidden u16 counter:
-        // sleep_ms(espera) with espera up to 65535 ms.
+        // sleep_ms(wait) with wait up to 65535 ms.
         if self.is_u16_expr(arg, scope) {
             let end = self.expr16(arg, scope)?;
             self.declared.insert(SLEEP_COUNTER16.to_string());
@@ -6338,15 +6338,15 @@ fn check_recursion(defs: &[&PyStmt]) -> Result<(), String> {
 //
 // Everything still compiles to one .hex. The loader reads every
 // imported `.py` file, each module's names are rewritten to
-// qualified internal names (`__mod_leds__parpadear`), module
+// qualified internal names (`__mod_leds__blink`), module
 // top-level code becomes initialization statements that run before
 // main (in dependency order), and only reachable functions from
 // imported modules are kept, so unused library code costs no
 // flash. Classes are desugared after the merge (see below).
 //
-// Resolution order for `import paquete.modulo`:
-//   1. the main file's directory (paquete/modulo.py or
-//      paquete/modulo/__init__.py; __init__.py is optional, a
+// Resolution order for `import package.module`:
+//   1. the main file's directory (package/module.py or
+//      package/module/__init__.py; __init__.py is optional, a
 //      folder without it is a namespace package),
 //   2. `lib/` next to the main file, in the current directory,
 //      and next to / above the micropyc executable,
@@ -6654,7 +6654,7 @@ impl Loader {
                         if is_builtin_module(path) {
                             continue;
                         }
-                        // import paquete.modulo loads both levels.
+                        // import package.module loads both levels.
                         for end in 1..=path.len() {
                             self.load_module(&path[..end].join("."), display, stmt.line)?;
                         }
@@ -6668,7 +6668,7 @@ impl Loader {
                         self.load_module(&module[..end].join("."), display, stmt.line)?;
                     }
                     if !star {
-                        // from paquete import modulo: load the
+                        // from package import module: load the
                         // submodule when the package does not define
                         // that name itself.
                         let parent = module.join(".");
@@ -6882,7 +6882,7 @@ fn collect_own_symbols(module: &mut ModuleData) -> Result<(), String> {
                 // Only ALL-CAPS names become compile-time
                 // constants (the Python convention); a lowercase
                 // module variable stays assignable, including
-                // from other modules as modulo.variable = x.
+                // from other modules as module.variable = x.
                 let is_constant_name = name.chars().any(|c| c.is_ascii_alphabetic())
                     && name
                         .chars()
@@ -6893,7 +6893,7 @@ fn collect_own_symbols(module: &mut ModuleData) -> Result<(), String> {
                     if let Some(value) = const_eval(expr) {
                         // Past 255 it is a u16 constant: substituted
                         // as a literal, so width rules apply at
-                        // every use (x = LIMITE declares u16).
+                        // every use (x = LIMIT declares u16).
                         if (0..=65535).contains(&value) {
                             symbols.insert(name.clone(), Binding::Const(value));
                         }
@@ -6945,7 +6945,7 @@ fn build_bindings(
                 line,
                 format!(
                     "imported name '{name}' conflicts with the {name} \
-                     defined in this module; use an alias: ... as otro_nombre"
+                     defined in this module; use an alias: ... as other_name"
                 ),
             ));
         }
@@ -6954,7 +6954,7 @@ fn build_bindings(
                 line,
                 format!(
                     "name '{name}' is imported twice; use an alias \
-                     for one of them: ... as otro_nombre"
+                     for one of them: ... as other_name"
                 ),
             ));
         }
@@ -7094,7 +7094,7 @@ fn build_bindings(
                                     if available.is_empty() {
                                         if namespace_snapshot[target_idx] {
                                             " (it is a package folder; import \
-                                             a submodule: from paquete import modulo)"
+                                             a submodule: from package import module)"
                                                 .to_string()
                                         } else {
                                             String::new()
@@ -7163,7 +7163,7 @@ impl<'a> Rewriter<'a> {
                     line,
                     format!(
                         "module '{dotted}' cannot be used as a value; \
-                         use {dotted}.nombre"
+                         use {dotted}.name"
                     ),
                 ));
             }
@@ -7336,7 +7336,7 @@ impl<'a> Rewriter<'a> {
                 })])
             }
             PyStmtKind::AssignAttr { obj, attr, expr } => {
-                // modulo.variable = expr: assignment to a module
+                // module.variable = expr: assignment to a module
                 // global through its qualified name.
                 let qualified = PyExpr {
                     kind: PyExprKind::Attr(Box::new(obj.clone()), attr.clone()),
@@ -7637,8 +7637,8 @@ impl<'a> Rewriter<'a> {
         }
     }
 
-    /// Resolve `modulo.nombre`, `paquete.modulo.funcion`,
-    /// `modulo.led.on` (attribute of a module-level pin) and
+    /// Resolve `module.name`, `package.module.function`,
+    /// `module.led.on` (attribute of a module-level pin) and
     /// friends. Returns None when the base is not a module.
     fn resolve_module_attr(
         &self,
@@ -7699,7 +7699,7 @@ impl<'a> Rewriter<'a> {
                                 line: expr.line,
                             }));
                         }
-                        // modulo.SALUDO.upper(): the constant
+                        // module.GREETING.upper(): the constant
                         // substitutes as a literal, then the
                         // method applies to it.
                         if matches!(binding, Binding::ConstStr(_)) {
@@ -7744,7 +7744,7 @@ impl<'a> Rewriter<'a> {
             expr.line,
             format!(
                 "module '{current}' cannot be used as a value; \
-                 use {current}.nombre"
+                 use {current}.name"
             ),
         ))
     }
@@ -7800,7 +7800,7 @@ fn rewrite_module(
     rewriter.rewrite_stmts(&modules[idx].stmts, &scope)
 }
 
-/// Names called anywhere in a statement list (plain `nombre(...)`
+/// Names called anywhere in a statement list (plain `name(...)`
 /// calls; method calls were desugared to plain calls already).
 fn collect_call_names(stmts: &[PyStmt], out: &mut HashSet<String>) {
     fn in_expr(expr: &PyExpr, out: &mut HashSet<String>) {
@@ -7921,10 +7921,10 @@ fn prune_unreachable(stmts: Vec<PyStmt>) -> Vec<PyStmt> {
 //
 // A class is a compile-time template. Each instance created at
 // the top level (`led = Led(Pin("RB0", Pin.OUT))`) reserves its
-// u8 fields as ordinary variables (`led__estado`), a Pin/ADC/PWM
+// u8 fields as ordinary variables (`led__state`), a Pin/ADC/PWM
 // field becomes a named pin object (`led__pin`), and every method
 // compiles to a plain function per instance
-// (`__cls_Led__alternar__led`) with `self` resolved to that
+// (`__cls_Led__toggle__led`) with `self` resolved to that
 // instance. No inheritance, no dynamic attributes, no objects as
 // parameters or return values: instances are static, like
 // everything else on a 368-byte-RAM microcontroller.
@@ -7943,7 +7943,7 @@ enum FieldKind {
     /// argument each instance passes (a Pin/ADC/PWM constructor
     /// or object, or a plain u8 value).
     Param,
-    /// `self.datos = [1, 2, 3]` / `self.nombre = "hola"` in
+    /// `self.data = [1, 2, 3]` / `self.name = "hello"` in
     /// __init__: a fixed-size list/tuple/string field, one
     /// bank-0 byte per element/character.
     List { len: usize, kind: ArrayKind },
@@ -8185,7 +8185,7 @@ fn collect_classes(
                                         None,
                                     )
                                 } else if let Some(bytes) = const_string(expr) {
-                                    // self.nombre = "hola" (or a
+                                    // self.name = "hello" (or a
                                     // literal concatenation): a
                                     // fixed-size string field.
                                     (
@@ -8803,7 +8803,7 @@ impl Desugar {
             ));
         };
         let kind = self.field_kind(&instance, attr).unwrap_or(field.kind);
-        // self.nombre = nombre in __init__, where the instance
+        // self.name = name in __init__, where the instance
         // passed a string literal: already emitted at the
         // instantiation site and the parameter was consumed.
         if matches!(kind, FieldKind::List { kind: ArrayKind::Str, .. })
@@ -8855,7 +8855,7 @@ impl Desugar {
                         array_kind.name(),
                         array_kind.name(),
                         if array_kind == ArrayKind::List {
-                            format!(" or one element (.{attr}[i] = valor)")
+                            format!(" or one element (.{attr}[i] = value)")
                         } else {
                             String::new()
                         }
@@ -8955,7 +8955,7 @@ impl Desugar {
                         "lists/tuples cannot be passed to \
                          {display}.__init__ ('{param}'); create the \
                          list field inside __init__: \
-                         self.datos = [0, 0, 0]"
+                         self.data = [0, 0, 0]"
                     ),
                 ));
             }
@@ -8964,7 +8964,7 @@ impl Desugar {
                 .iter()
                 .find(|field| field.param.as_deref() == Some(param.as_str()));
             // A string literal argument can only be stored in a
-            // field (self.nombre = nombre): the field becomes a
+            // field (self.name = name): the field becomes a
             // fixed-size string of that length for this instance,
             // created here like a hardware object.
             if let Some(bytes) = const_string(arg) {
@@ -9585,7 +9585,7 @@ fn desugar_classes(stmts: Vec<PyStmt>) -> Result<Vec<PyStmt>, String> {
 /// Is this expression obviously u16 given the names already
 /// known u16 and the functions known to return u16? Used only
 /// to infer a function's return width when it has no `-> u16`
-/// annotation: `return 1000`, `return contador + 1` and
+/// annotation: `return 1000`, `return counter + 1` and
 /// `return sensor.read_u16()` all make the function return u16.
 fn expr_u16_known(
     expr: &PyExpr,

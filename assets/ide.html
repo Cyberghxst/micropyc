@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -205,34 +205,34 @@
 <body>
 <header>
   <h1>micropyc <span class="chip">IDE · PIC16F877A</span></h1>
-  <span id="filename" title="Archivo actual">sin título</span>
-  <button id="newBtn">Nuevo</button>
-  <button id="saveBtn">Guardar</button>
-  <button id="saveAsBtn">Guardar como</button>
-  <label for="fileSelect">Archivos:</label>
+  <span id="filename" title="Current file">untitled</span>
+  <button id="newBtn">New</button>
+  <button id="saveBtn">Save</button>
+  <button id="saveAsBtn">Save as</button>
+  <label for="fileSelect">Files:</label>
   <select id="fileSelect"></select>
-  <button id="openBtn" disabled>Abrir</button>
-  <label for="exampleSelect">Ejemplo:</label>
+  <button id="openBtn" disabled>Open</button>
+  <label for="exampleSelect">Example:</label>
   <select id="exampleSelect">
     <option value="" disabled hidden>—</option>
-    <option value="blink.py">blink.py — parpadeo en RB0</option>
-    <option value="button.py">button.py — botón en RB1 enciende RB0</option>
-    <option value="counter.py">counter.py — cuenta hasta 10</option>
-    <option value="sequence.py">sequence.py — dos LEDs alternando</option>
-    <option value="for.py">for.py — parpadea RD0 cinco veces</option>
-    <option value="funciones.py">funciones.py — def, for y return</option>
-    <option value="busqueda.py">busqueda.py — break, continue y and/or</option>
-    <option value="sensor.py">sensor.py — ADC en RA0, barra de LEDs</option>
-    <option value="motor.py">motor.py — potenciómetro controla PWM en RC2</option>
-    <option value="clases.py">clases.py — clases Led y Contador</option>
-    <option value="listas.py">listas.py — secuencia de LEDs desde una lista</option>
-    <option value="strings.py">strings.py — comando "on"/"off" y recorrer un mensaje</option>
-    <option value="u16.py">u16.py — enteros de 16 bits y ADC de 10 bits</option>
+    <option value="blink.py">blink.py — blink on RB0</option>
+    <option value="button.py">button.py — button on RB1 lights RB0</option>
+    <option value="counter.py">counter.py — count to 10</option>
+    <option value="sequence.py">sequence.py — two alternating LEDs</option>
+    <option value="for.py">for.py — blink RD0 five times</option>
+    <option value="functions.py">functions.py — def, for and return</option>
+    <option value="search.py">search.py — break, continue and and/or</option>
+    <option value="sensor.py">sensor.py — ADC on RA0, LED bar</option>
+    <option value="motor.py">motor.py — potentiometer controls PWM on RC2</option>
+    <option value="classes.py">classes.py — Led and Counter classes</option>
+    <option value="lists.py">lists.py — LED sequence from a list</option>
+    <option value="strings.py">strings.py — "on"/"off" command and walking a message</option>
+    <option value="u16.py">u16.py — 16-bit integers and 10-bit ADC</option>
   </select>
   <div class="spacer"></div>
   <span id="status" role="status"></span>
-  <button id="downloadBtn" disabled>Descargar .hex</button>
-  <button id="compileBtn">Compilar</button>
+  <button id="downloadBtn" disabled>Download .hex</button>
+  <button id="compileBtn">Compile</button>
 </header>
 <main>
   <div class="editor-wrap">
@@ -241,25 +241,25 @@
       <pre id="highlight" aria-hidden="true"></pre>
       <textarea id="editor" spellcheck="false" autocomplete="off"
         autocapitalize="off" autocorrect="off"
-        aria-label="Editor de código Python estilo MicroPython"></textarea>
+        aria-label="MicroPython-style Python code editor"></textarea>
     </div>
   </div>
   <div class="output-wrap">
     <div class="tabs" role="tablist">
-      <button id="tabAsm" class="active" role="tab">programa.asm</button>
-      <button id="tabHex" role="tab">programa.hex</button>
+      <button id="tabAsm" class="active" role="tab">program.asm</button>
+      <button id="tabHex" role="tab">program.hex</button>
     </div>
     <div id="errorBanner"></div>
     <div class="output-panels">
-      <pre id="asmOut"><span class="placeholder">Pulsa «Compilar» (o Ctrl+Enter) para ver el listado ensamblador.</span></pre>
-      <pre id="hexOut" class="hidden"><span class="placeholder">Aquí aparecerá el Intel HEX listo para grabar.</span></pre>
+      <pre id="asmOut"><span class="placeholder">Press "Compile" (or Ctrl+Enter) to see the assembly listing.</span></pre>
+      <pre id="hexOut" class="hidden"><span class="placeholder">The Intel HEX, ready to flash, will appear here.</span></pre>
     </div>
   </div>
 </main>
 <footer>
-  Sintaxis Python estilo MicroPython ·
-  <kbd>Ctrl</kbd>+<kbd>Enter</kbd> compila · <kbd>Ctrl</kbd>+<kbd>S</kbd> guarda
-  en <kbd>proyectos/</kbd> · <kbd>Tab</kbd> inserta 4 espacios
+  MicroPython-style Python syntax ·
+  <kbd>Ctrl</kbd>+<kbd>Enter</kbd> compiles · <kbd>Ctrl</kbd>+<kbd>S</kbd> saves
+  into <kbd>projects/</kbd> · <kbd>Tab</kbd> inserts 4 spaces
 </footer>
 <script>
 "use strict";
@@ -281,17 +281,17 @@ const openBtn = document.getElementById("openBtn");
 const exampleSelect = document.getElementById("exampleSelect");
 let lastHex = null;
 let errorLine = null;
-// File state: currentName is the proyectos/ file being edited (null
-// for sin título / examples, so Guardar prompts for a name);
+// File state: currentName is the projects/ file being edited (null
+// for untitled / examples, so Save prompts for a name);
 // displayName is what the header shows; savedContent is the content
 // as last saved or loaded, to detect unsaved changes.
 let currentName = null;
-let displayName = "sin título";
+let displayName = "untitled";
 let savedContent = "";
 let selectedExample = "blink.py";
 
 const STARTER_TEMPLATE =
-  "# Programa nuevo\n" +
+  "# New program\n" +
   "from machine import Pin\n" +
   "import time\n" +
   "\n" +
@@ -313,14 +313,14 @@ function updateFilename() {
     const dot = document.createElement("span");
     dot.className = "dirty";
     dot.textContent = " ●";
-    dot.title = "Cambios sin guardar";
+    dot.title = "Unsaved changes";
     filenameEl.appendChild(dot);
   }
 }
 
 function confirmDiscard() {
   return !isDirty() ||
-    confirm("Tienes cambios sin guardar. ¿Descartarlos?");
+    confirm("You have unsaved changes. Discard them?");
 }
 
 // Load content into the editor as a fresh, unmodified document.
@@ -346,7 +346,7 @@ async function refreshFiles(selectName) {
     if (files.length === 0) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "(sin archivos)";
+      opt.textContent = "(no files)";
       opt.disabled = true;
       fileSelect.appendChild(opt);
       openBtn.disabled = true;
@@ -361,7 +361,7 @@ async function refreshFiles(selectName) {
       openBtn.disabled = false;
     }
   } catch (err) {
-    setStatus("No se pudo listar proyectos/: " + err, "error");
+    setStatus("Could not list projects/: " + err, "error");
   }
 }
 
@@ -378,9 +378,9 @@ async function openFile() {
     exampleSelect.value = "";
     selectedExample = "";
     loadContent(content, name, name);
-    setStatus("Abierto: " + name, "ok");
+    setStatus("Opened: " + name, "ok");
   } catch (err) {
-    setStatus("No se pudo abrir " + name + ": " + err.message, "error");
+    setStatus("Could not open " + name + ": " + err.message, "error");
   }
 }
 
@@ -392,15 +392,15 @@ function validName(name) {
 async function saveFile(alwaysPrompt) {
   let name = currentName;
   if (!name || alwaysPrompt) {
-    const suggested = currentName || "programa.py";
-    const answer = prompt("Nombre del archivo (en proyectos/):", suggested);
+    const suggested = currentName || "program.py";
+    const answer = prompt("File name (in projects/):", suggested);
     if (answer === null) return; // cancelled
     name = answer.trim();
     if (name && !name.endsWith(".py")) {
       name += ".py";
     }
     if (!validName(name)) {
-      setStatus("Nombre no válido: usa letras, números, . _ - y termina en .py",
+      setStatus("Invalid name: use letters, numbers, . _ - and end in .py",
         "error");
       return;
     }
@@ -419,10 +419,10 @@ async function saveFile(alwaysPrompt) {
     displayName = name;
     savedContent = editor.value;
     updateFilename();
-    setStatus("Guardado: " + name, "ok");
+    setStatus("Saved: " + name, "ok");
     refreshFiles(name);
   } catch (err) {
-    setStatus("No se pudo guardar: " + err.message, "error");
+    setStatus("Could not save: " + err.message, "error");
   }
 }
 
@@ -430,7 +430,7 @@ document.getElementById("newBtn").addEventListener("click", () => {
   if (!confirmDiscard()) return;
   exampleSelect.value = "";
   selectedExample = "";
-  loadContent(STARTER_TEMPLATE, null, "sin título");
+  loadContent(STARTER_TEMPLATE, null, "untitled");
   setStatus("", "");
 });
 document.getElementById("saveBtn").addEventListener("click", () => saveFile(false));
@@ -551,9 +551,9 @@ exampleSelect.addEventListener("change", e => {
   }
   selectedExample = e.target.value;
   // Examples are read-only starting points: currentName stays null so
-  // Guardar prompts for a name and saves a copy into proyectos/.
+  // Save prompts for a name and saves a copy into projects/.
   loadContent(EXAMPLES[selectedExample] || "", null,
-    selectedExample + " (ejemplo)");
+    selectedExample + " (example)");
   setStatus("", "");
 });
 
@@ -585,7 +585,7 @@ function goToLine(line) {
 
 async function compile() {
   compileBtn.disabled = true;
-  setStatus("Compilando…", "");
+  setStatus("Compiling…", "");
   try {
     const resp = await fetch("/compile", {
       method: "POST",
@@ -600,22 +600,22 @@ async function compile() {
       hexOut.textContent = data.hex;
       lastHex = data.hex;
       downloadBtn.disabled = false;
-      setStatus("Compilado: " + data.words + " palabras", "ok");
+      setStatus("Compiled: " + data.words + " words", "ok");
       renderEditor();
     } else {
-      const msg = data.error || "Error desconocido";
-      errorBanner.textContent = "Error de compilación: " + msg;
+      const msg = data.error || "Unknown error";
+      errorBanner.textContent = "Compile error: " + msg;
       errorBanner.style.display = "block";
-      setStatus("Error de compilación", "error");
+      setStatus("Compile error", "error");
       const m = /line\s+(\d+)/.exec(msg);
       errorLine = m ? parseInt(m[1], 10) : null;
       renderEditor();
       if (errorLine) goToLine(errorLine);
     }
   } catch (err) {
-    errorBanner.textContent = "No se pudo contactar el servidor local: " + err;
+    errorBanner.textContent = "Could not reach the local server: " + err;
     errorBanner.style.display = "block";
-    setStatus("Sin conexión con el servidor", "error");
+    setStatus("No connection to the server", "error");
   } finally {
     compileBtn.disabled = false;
   }
@@ -628,16 +628,16 @@ downloadBtn.addEventListener("click", () => {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = "programa.hex";
+  a.download = "program.hex";
   document.body.appendChild(a);
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
 });
 
-// Start with the Python blink example loaded, and list proyectos/.
+// Start with the Python blink example loaded, and list projects/.
 exampleSelect.value = "blink.py";
-loadContent(EXAMPLES["blink.py"] || "", null, "blink.py (ejemplo)");
+loadContent(EXAMPLES["blink.py"] || "", null, "blink.py (example)");
 refreshFiles();
 </script>
 </body>

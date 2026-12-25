@@ -1,39 +1,39 @@
-# Strings de tamaño fijo: cada carácter es un código u8 en RAM.
-# Aquí un comando simulado ("on"/"off") enciende o apaga un LED
-# comparando el string completo, y luego se recorre un mensaje
-# carácter por carácter parpadeando otro LED. Cuando exista
-# UART/print, estos mismos strings podrán enviarse por serial.
+# Fixed-size strings: each character is a u8 code in RAM. Here a
+# simulated command ("on"/"off") turns an LED on or off by
+# comparing the whole string, then a message is walked character
+# by character, blinking another LED. Once UART/print exists,
+# these same strings can be sent over serial.
 from machine import Pin
 import time
 
 led = Pin("RB0", Pin.OUT)
-piloto = Pin("RB1", Pin.OUT)
+pilot = Pin("RB1", Pin.OUT)
 
-comando = "on "           # simula un comando recibido
-                          # (con espacio: mismo tamaño que "off")
-mensaje = "ho" + "la"     # concatenación al compilar: "hola"
-saludo = mensaje + "!"    # string nuevo, de otro tamaño: "hola!"
+command = "on "           # simulates a received command
+                          # (with a space: same size as "off")
+message = "hel" + "lo"    # compile-time concatenation: "hello"
+greeting = message + "!"  # a new string, another size: "hello!"
 
 while True:
-    if comando == "on ":
+    if command == "on ":
         led.on()
-    elif comando == "off":
+    elif command == "off":
         led.off()
 
-    # Recorre los códigos de "hola!": un parpadeo por carácter,
-    # más largo si el carácter es una vocal (código de 'a'/'o').
-    for c in saludo:
-        piloto.on()
-        if c == ord("a") or c == ord("o"):
+    # Walk the codes of "hello!": one blink per character, longer
+    # if the character is a vowel (the code of 'e'/'o').
+    for c in greeting:
+        pilot.on()
+        if c == ord("e") or c == ord("o"):
             time.sleep_ms(400)
         else:
             time.sleep_ms(150)
-        piloto.off()
+        pilot.off()
         time.sleep_ms(150)
 
-    # Alterna el comando reasignando el string entero del mismo
-    # tamaño ("on " lleva un espacio para medir igual que "off").
-    if comando == "on ":
-        comando = "off"
+    # Toggle the command by reassigning the whole string at the
+    # same size ("on " carries a space to match "off").
+    if command == "on ":
+        command = "off"
     else:
-        comando = "on "
+        command = "on "

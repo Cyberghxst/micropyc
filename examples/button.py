@@ -1,13 +1,13 @@
-# Botón en RB1 enciende el LED de RB0
-# (RB1 necesita resistencia pull-down: lee 1 al presionar)
+# Button on RB1 turns on the LED on RB0
+# (RB1 needs a pull-down resistor: it reads 1 when pressed)
 from machine import Pin
 import time
 
 led = Pin("RB0", Pin.OUT)
-boton = Pin("RB1", Pin.IN)
+button = Pin("RB1", Pin.IN)
 
 while True:
-    if boton.value():
+    if button.value():
         led.on()
     else:
         led.off()

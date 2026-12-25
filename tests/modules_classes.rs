@@ -63,18 +63,18 @@ fn import_local_module_function_const_and_var() {
     let project = Project::new(&[
         (
             "main.py",
-            "import utilidades\nfrom utilidades import ESPERA\n\
-             x = utilidades.doble(ESPERA)\ny = utilidades.cuenta\n\
-             utilidades.cuenta = 3\n",
+            "import utilities\nfrom utilities import WAIT\n\
+             x = utilities.double(WAIT)\ny = utilities.count\n\
+             utilities.count = 3\n",
         ),
         (
-            "utilidades.py",
-            "ESPERA = 21\ncuenta = 7\n\ndef doble(n):\n    return n + n\n",
+            "utilities.py",
+            "WAIT = 21\ncount = 7\n\ndef double(n):\n    return n + n\n",
         ),
     ]);
     let compiled = project.ok("main.py");
-    assert!(compiled.asm.contains("__mod_utilidades__doble"));
-    assert!(compiled.asm.contains("__mod_utilidades__cuenta"));
+    assert!(compiled.asm.contains("__mod_utilities__double"));
+    assert!(compiled.asm.contains("__mod_utilities__count"));
 }
 
 #[test]
@@ -82,10 +82,10 @@ fn import_aliases_and_from_import() {
     let project = Project::new(&[
         (
             "main.py",
-            "import utilidades as u\nfrom utilidades import doble as d\n\
-             x = u.doble(2)\ny = d(3)\n",
+            "import utilities as u\nfrom utilities import double as d\n\
+             x = u.double(2)\ny = d(3)\n",
         ),
-        ("utilidades.py", "def doble(n):\n    return n + n\n"),
+        ("utilities.py", "def double(n):\n    return n + n\n"),
     ]);
     project.ok("main.py");
 }
@@ -95,19 +95,19 @@ fn import_package_module_forms() {
     let project = Project::new(&[
         (
             "main.py",
-            "import paquete.modulo\nfrom paquete import modulo as m\n\
-             from paquete.modulo import doble\n\
-             x = paquete.modulo.doble(1)\ny = m.doble(2)\nz = doble(3)\n",
+            "import package.module\nfrom package import module as m\n\
+             from package.module import double\n\
+             x = package.module.double(1)\ny = m.double(2)\nz = double(3)\n",
         ),
         // No __init__.py: namespace package.
-        ("paquete/modulo.py", "def doble(n):\n    return n + n\n"),
+        ("package/module.py", "def double(n):\n    return n + n\n"),
     ]);
     project.ok("main.py");
 
-    // With __init__.py defining a name, from paquete import nombre.
+    // With __init__.py defining a name, from package import name.
     let project = Project::new(&[
-        ("main.py", "from paquete import VALOR\nx = VALOR\n"),
-        ("paquete/__init__.py", "VALOR = 9\n"),
+        ("main.py", "from package import VALUE\nx = VALUE\n"),
+        ("package/__init__.py", "VALUE = 9\n"),
     ]);
     project.ok("main.py");
 }
@@ -117,11 +117,11 @@ fn import_star_and_ambiguity() {
     let project = Project::new(&[
         (
             "main.py",
-            "from utilidades import *\nx = doble(4)\ny = ESPERA\n",
+            "from utilities import *\nx = double(4)\ny = WAIT\n",
         ),
         (
-            "utilidades.py",
-            "ESPERA = 5\ndef doble(n):\n    return n + n\n",
+            "utilities.py",
+            "WAIT = 5\ndef double(n):\n    return n + n\n",
         ),
     ]);
     project.ok("main.py");
@@ -129,9 +129,9 @@ fn import_star_and_ambiguity() {
     let project = Project::new(&[
         (
             "main.py",
-            "from utilidades import *\ndoble = 1\n",
+            "from utilities import *\ndouble = 1\n",
         ),
-        ("utilidades.py", "def doble(n):\n    return n + n\n"),
+        ("utilities.py", "def double(n):\n    return n + n\n"),
     ]);
     let e = project.err("main.py");
     assert!(e.contains("conflicts"), "{e}");
@@ -140,9 +140,9 @@ fn import_star_and_ambiguity() {
 #[test]
 fn import_cycle_is_a_clear_error() {
     let project = Project::new(&[
-        ("main.py", "import a\nx = a.valor\n"),
-        ("a.py", "import b\nvalor = 1\n"),
-        ("b.py", "import a\nvalor = 2\n"),
+        ("main.py", "import a\nx = a.value\n"),
+        ("a.py", "import b\nvalue = 1\n"),
+        ("b.py", "import a\nvalue = 2\n"),
     ]);
     let e = project.err("main.py");
     assert!(e.contains("import cycle"), "{e}");
@@ -157,37 +157,37 @@ fn import_not_found_and_name_not_found() {
     assert!(e.contains("main.py: line 1"), "{e}");
 
     let project = Project::new(&[
-        ("main.py", "from utilidades import fantasma\n"),
-        ("utilidades.py", "def doble(n):\n    return n + n\n"),
+        ("main.py", "from utilities import ghost\n"),
+        ("utilities.py", "def double(n):\n    return n + n\n"),
     ]);
     let e = project.err("main.py");
-    assert!(e.contains("has no name 'fantasma'"), "{e}");
-    assert!(e.contains("doble"), "{e}");
+    assert!(e.contains("has no name 'ghost'"), "{e}");
+    assert!(e.contains("double"), "{e}");
 }
 
 #[test]
 fn unused_library_code_costs_no_flash() {
     let project = Project::new(&[
-        ("main.py", "import utilidades\nx = utilidades.doble(2)\n"),
+        ("main.py", "import utilities\nx = utilities.double(2)\n"),
         (
-            "utilidades.py",
-            "def doble(n):\n    return n + n\n\n\
-             def nunca():\n    return 200\n",
+            "utilities.py",
+            "def double(n):\n    return n + n\n\n\
+             def never_used():\n    return 200\n",
         ),
     ]);
     let compiled = project.ok("main.py");
-    assert!(!compiled.asm.contains("nunca"), "{}", compiled.asm);
+    assert!(!compiled.asm.contains("never_used"), "{}", compiled.asm);
 }
 
 #[test]
 fn module_init_runs_and_module_pin_works() {
     let project = Project::new(&[
-        ("main.py", "import aviso\naviso.parpadear()\n"),
+        ("main.py", "import notice\nnotice.blink()\n"),
         (
-            "aviso.py",
+            "notice.py",
             "from machine import Pin\nimport time\n\
              led = Pin(\"RD0\", Pin.OUT)\nled.on()\n\n\
-             def parpadear():\n    led.off()\n    time.sleep_ms(100)\n    led.on()\n",
+             def blink():\n    led.off()\n    time.sleep_ms(100)\n    led.on()\n",
         ),
     ]);
     let compiled = project.ok("main.py");
@@ -199,23 +199,23 @@ fn module_init_runs_and_module_pin_works() {
 #[test]
 fn error_in_library_names_file_and_line() {
     let project = Project::new(&[
-        ("main.py", "import utilidades\nx = utilidades.doble(2)\n"),
+        ("main.py", "import utilities\nx = utilities.double(2)\n"),
         (
-            "utilidades.py",
-            "def doble(n):\n    return n + fantasma\n",
+            "utilities.py",
+            "def double(n):\n    return n + ghost\n",
         ),
     ]);
     let e = project.err("main.py");
-    assert!(e.contains("utilidades.py: line 2"), "{e}");
+    assert!(e.contains("utilities.py: line 2"), "{e}");
 }
 
 #[test]
 fn builtin_library_leds_works_from_source() {
     // The IDE path: no files, lib/leds.py is embedded.
-    let compiled = ok("import leds\nleds.parpadear(2)\n");
-    assert!(compiled.asm.contains("__mod_leds__parpadear"));
+    let compiled = ok("import leds\nleds.blink(2)\n");
+    assert!(compiled.asm.contains("__mod_leds__blink"));
     // Unused library functions are pruned here too.
-    assert!(!compiled.asm.contains("alternar"), "{}", compiled.asm);
+    assert!(!compiled.asm.contains("toggle"), "{}", compiled.asm);
 }
 
 #[test]
@@ -223,12 +223,12 @@ fn class_defined_in_a_library() {
     let project = Project::new(&[
         (
             "main.py",
-            "from cosas import Led\nfrom machine import Pin\n\
-             rojo = Led(Pin(\"RB0\", Pin.OUT))\nrojo.alternar()\n",
+            "from things import Led\nfrom machine import Pin\n\
+             red = Led(Pin(\"RB0\", Pin.OUT))\nred.toggle()\n",
         ),
         (
-            "cosas.py",
-            "class Led:\n    def __init__(self, pin):\n        self.pin = pin\n        self.estado = 0\n\n    def alternar(self):\n        self.estado = 1 - self.estado\n        self.pin.value(self.estado)\n",
+            "things.py",
+            "class Led:\n    def __init__(self, pin):\n        self.pin = pin\n        self.state = 0\n\n    def toggle(self):\n        self.state = 1 - self.state\n        self.pin.value(self.state)\n",
         ),
     ]);
     project.ok("main.py");
@@ -237,49 +237,49 @@ fn class_defined_in_a_library() {
 // -- classes ---------------------------------------------------------------
 
 const LED_CLASS: &str = "from machine import Pin\nimport time\n\n\
-    class Led:\n    def __init__(self, pin):\n        self.pin = pin\n        self.estado = 0\n        self.veces = 0\n\n    def alternar(self):\n        if self.estado:\n            self.pin.off()\n            self.estado = 0\n        else:\n            self.pin.on()\n            self.estado = 1\n        self.veces += 1\n\n";
+    class Led:\n    def __init__(self, pin):\n        self.pin = pin\n        self.state = 0\n        self.times = 0\n\n    def toggle(self):\n        if self.state:\n            self.pin.off()\n            self.state = 0\n        else:\n            self.pin.on()\n            self.state = 1\n        self.times += 1\n\n";
 
 #[test]
 fn class_with_pin_field_and_two_instances() {
     let compiled = ok(&format!(
-        "{LED_CLASS}rojo = Led(Pin(\"RB0\", Pin.OUT))\n\
-         verde = Led(Pin(\"RB1\", Pin.OUT))\n\
-         rojo.alternar()\nverde.alternar()\nx = rojo.veces\ny = verde.estado\n"
+        "{LED_CLASS}red = Led(Pin(\"RB0\", Pin.OUT))\n\
+         green = Led(Pin(\"RB1\", Pin.OUT))\n\
+         red.toggle()\ngreen.toggle()\nx = red.times\ny = green.state\n"
     ));
     // Independent field slots per instance.
-    assert!(compiled.asm.contains("rojo__veces"));
-    assert!(compiled.asm.contains("verde__veces"));
-    assert!(compiled.asm.contains("rojo__estado"));
-    assert!(compiled.asm.contains("verde__estado"));
+    assert!(compiled.asm.contains("red__times"));
+    assert!(compiled.asm.contains("green__times"));
+    assert!(compiled.asm.contains("red__state"));
+    assert!(compiled.asm.contains("green__state"));
 }
 
 #[test]
 fn class_u8_fields_methods_and_return() {
     let compiled = ok(
-        "class Contador:\n    def __init__(self, limite):\n        self.limite = limite\n        self.valor = 0\n\n    def avanzar(self):\n        self.valor += 1\n        if self.valor >= self.limite:\n            self.valor = 0\n            return 1\n        return 0\n\n\
-         cuenta = Contador(3)\ncuenta.valor = 2\nx = cuenta.avanzar()\ny = cuenta.valor\n",
+        "class Counter:\n    def __init__(self, limit):\n        self.limit = limit\n        self.value = 0\n\n    def advance(self):\n        self.value += 1\n        if self.value >= self.limit:\n            self.value = 0\n            return 1\n        return 0\n\n\
+         counter = Counter(3)\ncounter.value = 2\nx = counter.advance()\ny = counter.value\n",
     );
-    assert!(compiled.asm.contains("cuenta__valor"));
+    assert!(compiled.asm.contains("counter__value"));
 }
 
 #[test]
 fn class_method_calling_method_and_alias() {
     ok(&format!(
-        "{LED_CLASS}rojo = Led(Pin(\"RB0\", Pin.OUT))\n\
-         mismo = rojo\nmismo.alternar()\n"
+        "{LED_CLASS}red = Led(Pin(\"RB0\", Pin.OUT))\n\
+         same = red\nsame.toggle()\n"
     ));
 }
 
 #[test]
-fn clases_example_compiles() {
-    let compiled = ok(include_str!("../examples/clases.py"));
+fn classes_example_compiles() {
+    let compiled = ok(include_str!("../examples/classes.py"));
     assert_eq!(compiled.word_count(), 132);
 }
 
 #[test]
 fn class_errors_are_clear() {
     // Inheritance and nested classes.
-    assert!(err("class Led(Otro):\n    pass\n").contains("inheritance"));
+    assert!(err("class Led(Other):\n    pass\n").contains("inheritance"));
     let e = err("class A:\n    class B:\n        pass\n");
     assert!(e.contains("nested"), "{e}");
     // Class attributes.
@@ -287,26 +287,26 @@ fn class_errors_are_clear() {
     assert!(e.contains("class attributes"), "{e}");
     // Unknown method / field.
     let e = err(&format!(
-        "{LED_CLASS}rojo = Led(Pin(\"RB0\", Pin.OUT))\nrojo.brillar()\n"
+        "{LED_CLASS}red = Led(Pin(\"RB0\", Pin.OUT))\nred.shine()\n"
     ));
-    assert!(e.contains("no method 'brillar'"), "{e}");
+    assert!(e.contains("no method 'shine'"), "{e}");
     let e = err(&format!(
-        "{LED_CLASS}rojo = Led(Pin(\"RB0\", Pin.OUT))\nx = rojo.color\n"
+        "{LED_CLASS}red = Led(Pin(\"RB0\", Pin.OUT))\nx = red.color\n"
     ));
     assert!(e.contains("no field 'color'"), "{e}");
     // Objects as parameters / values.
     let e = err(&format!(
         "{LED_CLASS}def usar(obj):\n    return obj\n\n\
-         rojo = Led(Pin(\"RB0\", Pin.OUT))\nx = usar(rojo)\n"
+         red = Led(Pin(\"RB0\", Pin.OUT))\nx = usar(red)\n"
     ));
     assert!(e.contains("cannot be used as a value"), "{e}");
     // Instance inside a function.
     let e = err(&format!(
-        "{LED_CLASS}def crear():\n    otro = Led(Pin(\"RB1\", Pin.OUT))\n"
+        "{LED_CLASS}def crear():\n    other = Led(Pin(\"RB1\", Pin.OUT))\n"
     ));
     assert!(e.contains("top level"), "{e}");
     // Wrong __init__ argument count.
-    let e = err(&format!("{LED_CLASS}rojo = Led()\n"));
+    let e = err(&format!("{LED_CLASS}red = Led()\n"));
     assert!(e.contains("expects 1 argument"), "{e}");
 }
 
@@ -338,30 +338,30 @@ from machine import Pin
 class Led:
     def __init__(self, pin):
         self.pin = pin
-        self.estado = 0
-    def alternar(self):
-        self.estado = 1 - self.estado
-        self.pin.value(self.estado)
-    def apagar(self):
-        self.estado = 0
+        self.state = 0
+    def toggle(self):
+        self.state = 1 - self.state
+        self.pin.value(self.state)
+    def turn_off(self):
+        self.state = 0
         self.pin.off()
 
-class Contador:
-    def __init__(self, limite):
-        self.limite = limite
-        self.cuenta = 0
-    def avanzar(self):
-        self.cuenta += 1
-        if self.cuenta >= self.limite:
-            self.cuenta = 0
+class Counter:
+    def __init__(self, limit):
+        self.limit = limit
+        self.count = 0
+    def advance(self):
+        self.count += 1
+        if self.count >= self.limit:
+            self.count = 0
 
-rojo = Led(Pin(\"RB0\", Pin.OUT))
-verde = Led(Pin(\"RB1\", Pin.OUT))
-contador = Contador(10)
+red = Led(Pin(\"RB0\", Pin.OUT))
+green = Led(Pin(\"RB1\", Pin.OUT))
+counter = Counter(10)
 while True:
-    rojo.alternar()
-    verde.alternar()
-    contador.avanzar()
+    red.toggle()
+    green.toggle()
+    counter.advance()
 ";
     let first = ok(source);
     for _ in 0..20 {

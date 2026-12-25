@@ -8,203 +8,211 @@
 0005  1086                   BCF TRISB,1
 0006  1283                   BCF STATUS,RP0
 0007  306F                   MOVLW 111
-0008  00A0                   MOVWF comando[0]
+0008  00A0                   MOVWF command[0]
 0009  306E                   MOVLW 110
-000A  00A1                   MOVWF comando[1]
+000A  00A1                   MOVWF command[1]
 000B  3020                   MOVLW 32
-000C  00A2                   MOVWF comando[2]
+000C  00A2                   MOVWF command[2]
 000D  3068                   MOVLW 104
-000E  00A3                   MOVWF mensaje[0]
-000F  306F                   MOVLW 111
-0010  00A4                   MOVWF mensaje[1]
+000E  00A3                   MOVWF message[0]
+000F  3065                   MOVLW 101
+0010  00A4                   MOVWF message[1]
 0011  306C                   MOVLW 108
-0012  00A5                   MOVWF mensaje[2]
-0013  3061                   MOVLW 97
-0014  00A6                   MOVWF mensaje[3]
-0015  3000                   MOVLW 0
-0016  3E23                   ADDLW 35 ; mensaje base address
-0017  0084                   MOVWF FSR ; &mensaje[index]
-0018  1383                   BCF STATUS,IRP ; indirect access in bank 0
-0019  0800                   MOVF INDF,W ; mensaje[index]
-001A  00A7                   MOVWF saludo[0]
-001B  3001                   MOVLW 1
-001C  3E23                   ADDLW 35 ; mensaje base address
-001D  0084                   MOVWF FSR ; &mensaje[index]
-001E  1383                   BCF STATUS,IRP ; indirect access in bank 0
-001F  0800                   MOVF INDF,W ; mensaje[index]
-0020  00A8                   MOVWF saludo[1]
-0021  3002                   MOVLW 2
-0022  3E23                   ADDLW 35 ; mensaje base address
-0023  0084                   MOVWF FSR ; &mensaje[index]
-0024  1383                   BCF STATUS,IRP ; indirect access in bank 0
-0025  0800                   MOVF INDF,W ; mensaje[index]
-0026  00A9                   MOVWF saludo[2]
-0027  3003                   MOVLW 3
-0028  3E23                   ADDLW 35 ; mensaje base address
-0029  0084                   MOVWF FSR ; &mensaje[index]
-002A  1383                   BCF STATUS,IRP ; indirect access in bank 0
-002B  0800                   MOVF INDF,W ; mensaje[index]
-002C  00AA                   MOVWF saludo[3]
-002D  3021                   MOVLW 33
-002E  00AB                   MOVWF saludo[4]
-002F  3000  __while_1:       MOVLW 0
-0030  3E20                   ADDLW 32 ; comando base address
-0031  0084                   MOVWF FSR ; &comando[index]
+0012  00A5                   MOVWF message[2]
+0013  306C                   MOVLW 108
+0014  00A6                   MOVWF message[3]
+0015  306F                   MOVLW 111
+0016  00A7                   MOVWF message[4]
+0017  3000                   MOVLW 0
+0018  3E23                   ADDLW 35 ; message base address
+0019  0084                   MOVWF FSR ; &message[index]
+001A  1383                   BCF STATUS,IRP ; indirect access in bank 0
+001B  0800                   MOVF INDF,W ; message[index]
+001C  00A8                   MOVWF greeting[0]
+001D  3001                   MOVLW 1
+001E  3E23                   ADDLW 35 ; message base address
+001F  0084                   MOVWF FSR ; &message[index]
+0020  1383                   BCF STATUS,IRP ; indirect access in bank 0
+0021  0800                   MOVF INDF,W ; message[index]
+0022  00A9                   MOVWF greeting[1]
+0023  3002                   MOVLW 2
+0024  3E23                   ADDLW 35 ; message base address
+0025  0084                   MOVWF FSR ; &message[index]
+0026  1383                   BCF STATUS,IRP ; indirect access in bank 0
+0027  0800                   MOVF INDF,W ; message[index]
+0028  00AA                   MOVWF greeting[2]
+0029  3003                   MOVLW 3
+002A  3E23                   ADDLW 35 ; message base address
+002B  0084                   MOVWF FSR ; &message[index]
+002C  1383                   BCF STATUS,IRP ; indirect access in bank 0
+002D  0800                   MOVF INDF,W ; message[index]
+002E  00AB                   MOVWF greeting[3]
+002F  3004                   MOVLW 4
+0030  3E23                   ADDLW 35 ; message base address
+0031  0084                   MOVWF FSR ; &message[index]
 0032  1383                   BCF STATUS,IRP ; indirect access in bank 0
-0033  0800                   MOVF INDF,W ; comando[index]
-0034  00EF                   MOVWF __cmp
-0035  306F                   MOVLW 111
-0036  026F                   SUBWF __cmp,W
-0037  1D03                   BTFSS STATUS,Z
-0038  284F                   GOTO __else_3
-0039  3001                   MOVLW 1
-003A  3E20                   ADDLW 32 ; comando base address
-003B  0084                   MOVWF FSR ; &comando[index]
-003C  1383                   BCF STATUS,IRP ; indirect access in bank 0
-003D  0800                   MOVF INDF,W ; comando[index]
-003E  00EF                   MOVWF __cmp
-003F  306E                   MOVLW 110
-0040  026F                   SUBWF __cmp,W
-0041  1D03                   BTFSS STATUS,Z
-0042  284F                   GOTO __else_3
-0043  3002                   MOVLW 2
-0044  3E20                   ADDLW 32 ; comando base address
-0045  0084                   MOVWF FSR ; &comando[index]
-0046  1383                   BCF STATUS,IRP ; indirect access in bank 0
-0047  0800                   MOVF INDF,W ; comando[index]
-0048  00EF                   MOVWF __cmp
-0049  3020                   MOVLW 32
-004A  026F                   SUBWF __cmp,W
-004B  1D03                   BTFSS STATUS,Z
-004C  284F                   GOTO __else_3
-004D  1406                   BSF PORTB,0
-004E  286E                   GOTO __endif_4
-004F  3000  __else_3:        MOVLW 0
-0050  3E20                   ADDLW 32 ; comando base address
-0051  0084                   MOVWF FSR ; &comando[index]
-0052  1383                   BCF STATUS,IRP ; indirect access in bank 0
-0053  0800                   MOVF INDF,W ; comando[index]
-0054  00EF                   MOVWF __cmp
-0055  306F                   MOVLW 111
-0056  026F                   SUBWF __cmp,W
-0057  1D03                   BTFSS STATUS,Z
-0058  286E                   GOTO __else_5
-0059  3001                   MOVLW 1
-005A  3E20                   ADDLW 32 ; comando base address
-005B  0084                   MOVWF FSR ; &comando[index]
-005C  1383                   BCF STATUS,IRP ; indirect access in bank 0
-005D  0800                   MOVF INDF,W ; comando[index]
-005E  00EF                   MOVWF __cmp
-005F  3066                   MOVLW 102
-0060  026F                   SUBWF __cmp,W
-0061  1D03                   BTFSS STATUS,Z
-0062  286E                   GOTO __else_5
-0063  3002                   MOVLW 2
-0064  3E20                   ADDLW 32 ; comando base address
-0065  0084                   MOVWF FSR ; &comando[index]
-0066  1383                   BCF STATUS,IRP ; indirect access in bank 0
-0067  0800                   MOVF INDF,W ; comando[index]
-0068  00EF                   MOVWF __cmp
-0069  3066                   MOVLW 102
-006A  026F                   SUBWF __cmp,W
-006B  1D03                   BTFSS STATUS,Z
-006C  286E                   GOTO __else_5
-006D  1006                   BCF PORTB,0
-006E  01AC  __else_5: __endif_4: CLRF c
-006F  3005                   MOVLW 5
-0070  00F2                   MOVWF __for_limit0 ; for bound, evaluated once
-0071  3000                   MOVLW 0
-0072  00AD                   MOVWF __py_for_main_1 ; for start
-0073  082D  __for_7:         MOVF __py_for_main_1,W
-0074  00EF                   MOVWF __cmp
-0075  0872                   MOVF __for_limit0,W
-0076  026F                   SUBWF __cmp,W
-0077  1803                   BTFSC STATUS,C
-0078  2899                   GOTO __endfor_8
-0079  082D                   MOVF __py_for_main_1,W
-007A  3E27                   ADDLW 39 ; saludo base address
-007B  0084                   MOVWF FSR ; &saludo[index]
-007C  1383                   BCF STATUS,IRP ; indirect access in bank 0
-007D  0800                   MOVF INDF,W ; saludo[index]
-007E  00AC                   MOVWF c
-007F  1486                   BSF PORTB,1
-0080  082C                   MOVF c,W
-0081  00EF                   MOVWF __cmp
-0082  3061                   MOVLW 97
-0083  026F                   SUBWF __cmp,W
-0084  1903                   BTFSC STATUS,Z
-0085  288C                   GOTO __or_true_12
-0086  082C                   MOVF c,W
-0087  00EF                   MOVWF __cmp
-0088  306F                   MOVLW 111
-0089  026F                   SUBWF __cmp,W
-008A  1D03                   BTFSS STATUS,Z
-008B  2892                   GOTO __else_10
-008C  0000  __or_true_12:    NOP ; or short-circuit
-008D  30FF                   MOVLW 255 ; delay chunk
-008E  20C6                   CALL __delay_ms
-008F  3091                   MOVLW 145 ; delay chunk
-0090  20C6                   CALL __delay_ms
-0091  2894                   GOTO __endif_11
-0092  3096  __else_10:       MOVLW 150 ; delay chunk
-0093  20C6                   CALL __delay_ms
-0094  1086  __endif_11:      BCF PORTB,1
-0095  3096                   MOVLW 150 ; delay chunk
-0096  20C6                   CALL __delay_ms
-0097  0AAD                   INCF __py_for_main_1,F
-0098  2873                   GOTO __for_7
-0099  3000  __endfor_8:      MOVLW 0
-009A  3E20                   ADDLW 32 ; comando base address
-009B  0084                   MOVWF FSR ; &comando[index]
-009C  1383                   BCF STATUS,IRP ; indirect access in bank 0
-009D  0800                   MOVF INDF,W ; comando[index]
-009E  00EF                   MOVWF __cmp
-009F  306F                   MOVLW 111
-00A0  026F                   SUBWF __cmp,W
-00A1  1D03                   BTFSS STATUS,Z
-00A2  28BE                   GOTO __else_13
-00A3  3001                   MOVLW 1
-00A4  3E20                   ADDLW 32 ; comando base address
-00A5  0084                   MOVWF FSR ; &comando[index]
-00A6  1383                   BCF STATUS,IRP ; indirect access in bank 0
-00A7  0800                   MOVF INDF,W ; comando[index]
-00A8  00EF                   MOVWF __cmp
-00A9  306E                   MOVLW 110
-00AA  026F                   SUBWF __cmp,W
-00AB  1D03                   BTFSS STATUS,Z
-00AC  28BE                   GOTO __else_13
-00AD  3002                   MOVLW 2
-00AE  3E20                   ADDLW 32 ; comando base address
-00AF  0084                   MOVWF FSR ; &comando[index]
-00B0  1383                   BCF STATUS,IRP ; indirect access in bank 0
-00B1  0800                   MOVF INDF,W ; comando[index]
-00B2  00EF                   MOVWF __cmp
-00B3  3020                   MOVLW 32
-00B4  026F                   SUBWF __cmp,W
-00B5  1D03                   BTFSS STATUS,Z
-00B6  28BE                   GOTO __else_13
-00B7  306F                   MOVLW 111
-00B8  00A0                   MOVWF comando[0]
-00B9  3066                   MOVLW 102
-00BA  00A1                   MOVWF comando[1]
-00BB  3066                   MOVLW 102
-00BC  00A2                   MOVWF comando[2]
-00BD  28C4                   GOTO __endif_14
-00BE  306F  __else_13:       MOVLW 111
-00BF  00A0                   MOVWF comando[0]
-00C0  306E                   MOVLW 110
-00C1  00A1                   MOVWF comando[1]
-00C2  3020                   MOVLW 32
-00C3  00A2                   MOVWF comando[2]
-00C4  282F  __endif_14:      GOTO __while_1
-00C5  28C5  __endwhile_2: __halt: GOTO __halt
-00C6  00F1  __delay_ms:      MOVWF __delay_ms_cnt
-00C7  30FA  __delay_outer:   MOVLW 250
-00C8  00F0                   MOVWF __delay_inner_cnt
-00C9  0000  __delay_inner:   NOP
-00CA  0BF0                   DECFSZ __delay_inner_cnt,F
-00CB  28C9                   GOTO __delay_inner
-00CC  0BF1                   DECFSZ __delay_ms_cnt,F
-00CD  28C7                   GOTO __delay_outer
-00CE  0008                   RETURN
+0033  0800                   MOVF INDF,W ; message[index]
+0034  00AC                   MOVWF greeting[4]
+0035  3021                   MOVLW 33
+0036  00AD                   MOVWF greeting[5]
+0037  3000  __while_1:       MOVLW 0
+0038  3E20                   ADDLW 32 ; command base address
+0039  0084                   MOVWF FSR ; &command[index]
+003A  1383                   BCF STATUS,IRP ; indirect access in bank 0
+003B  0800                   MOVF INDF,W ; command[index]
+003C  00EF                   MOVWF __cmp
+003D  306F                   MOVLW 111
+003E  026F                   SUBWF __cmp,W
+003F  1D03                   BTFSS STATUS,Z
+0040  2857                   GOTO __else_3
+0041  3001                   MOVLW 1
+0042  3E20                   ADDLW 32 ; command base address
+0043  0084                   MOVWF FSR ; &command[index]
+0044  1383                   BCF STATUS,IRP ; indirect access in bank 0
+0045  0800                   MOVF INDF,W ; command[index]
+0046  00EF                   MOVWF __cmp
+0047  306E                   MOVLW 110
+0048  026F                   SUBWF __cmp,W
+0049  1D03                   BTFSS STATUS,Z
+004A  2857                   GOTO __else_3
+004B  3002                   MOVLW 2
+004C  3E20                   ADDLW 32 ; command base address
+004D  0084                   MOVWF FSR ; &command[index]
+004E  1383                   BCF STATUS,IRP ; indirect access in bank 0
+004F  0800                   MOVF INDF,W ; command[index]
+0050  00EF                   MOVWF __cmp
+0051  3020                   MOVLW 32
+0052  026F                   SUBWF __cmp,W
+0053  1D03                   BTFSS STATUS,Z
+0054  2857                   GOTO __else_3
+0055  1406                   BSF PORTB,0
+0056  2876                   GOTO __endif_4
+0057  3000  __else_3:        MOVLW 0
+0058  3E20                   ADDLW 32 ; command base address
+0059  0084                   MOVWF FSR ; &command[index]
+005A  1383                   BCF STATUS,IRP ; indirect access in bank 0
+005B  0800                   MOVF INDF,W ; command[index]
+005C  00EF                   MOVWF __cmp
+005D  306F                   MOVLW 111
+005E  026F                   SUBWF __cmp,W
+005F  1D03                   BTFSS STATUS,Z
+0060  2876                   GOTO __else_5
+0061  3001                   MOVLW 1
+0062  3E20                   ADDLW 32 ; command base address
+0063  0084                   MOVWF FSR ; &command[index]
+0064  1383                   BCF STATUS,IRP ; indirect access in bank 0
+0065  0800                   MOVF INDF,W ; command[index]
+0066  00EF                   MOVWF __cmp
+0067  3066                   MOVLW 102
+0068  026F                   SUBWF __cmp,W
+0069  1D03                   BTFSS STATUS,Z
+006A  2876                   GOTO __else_5
+006B  3002                   MOVLW 2
+006C  3E20                   ADDLW 32 ; command base address
+006D  0084                   MOVWF FSR ; &command[index]
+006E  1383                   BCF STATUS,IRP ; indirect access in bank 0
+006F  0800                   MOVF INDF,W ; command[index]
+0070  00EF                   MOVWF __cmp
+0071  3066                   MOVLW 102
+0072  026F                   SUBWF __cmp,W
+0073  1D03                   BTFSS STATUS,Z
+0074  2876                   GOTO __else_5
+0075  1006                   BCF PORTB,0
+0076  01AE  __else_5: __endif_4: CLRF c
+0077  3006                   MOVLW 6
+0078  00F2                   MOVWF __for_limit0 ; for bound, evaluated once
+0079  3000                   MOVLW 0
+007A  00AF                   MOVWF __py_for_main_1 ; for start
+007B  082F  __for_7:         MOVF __py_for_main_1,W
+007C  00EF                   MOVWF __cmp
+007D  0872                   MOVF __for_limit0,W
+007E  026F                   SUBWF __cmp,W
+007F  1803                   BTFSC STATUS,C
+0080  28A1                   GOTO __endfor_8
+0081  082F                   MOVF __py_for_main_1,W
+0082  3E28                   ADDLW 40 ; greeting base address
+0083  0084                   MOVWF FSR ; &greeting[index]
+0084  1383                   BCF STATUS,IRP ; indirect access in bank 0
+0085  0800                   MOVF INDF,W ; greeting[index]
+0086  00AE                   MOVWF c
+0087  1486                   BSF PORTB,1
+0088  082E                   MOVF c,W
+0089  00EF                   MOVWF __cmp
+008A  3065                   MOVLW 101
+008B  026F                   SUBWF __cmp,W
+008C  1903                   BTFSC STATUS,Z
+008D  2894                   GOTO __or_true_12
+008E  082E                   MOVF c,W
+008F  00EF                   MOVWF __cmp
+0090  306F                   MOVLW 111
+0091  026F                   SUBWF __cmp,W
+0092  1D03                   BTFSS STATUS,Z
+0093  289A                   GOTO __else_10
+0094  0000  __or_true_12:    NOP ; or short-circuit
+0095  30FF                   MOVLW 255 ; delay chunk
+0096  20CE                   CALL __delay_ms
+0097  3091                   MOVLW 145 ; delay chunk
+0098  20CE                   CALL __delay_ms
+0099  289C                   GOTO __endif_11
+009A  3096  __else_10:       MOVLW 150 ; delay chunk
+009B  20CE                   CALL __delay_ms
+009C  1086  __endif_11:      BCF PORTB,1
+009D  3096                   MOVLW 150 ; delay chunk
+009E  20CE                   CALL __delay_ms
+009F  0AAF                   INCF __py_for_main_1,F
+00A0  287B                   GOTO __for_7
+00A1  3000  __endfor_8:      MOVLW 0
+00A2  3E20                   ADDLW 32 ; command base address
+00A3  0084                   MOVWF FSR ; &command[index]
+00A4  1383                   BCF STATUS,IRP ; indirect access in bank 0
+00A5  0800                   MOVF INDF,W ; command[index]
+00A6  00EF                   MOVWF __cmp
+00A7  306F                   MOVLW 111
+00A8  026F                   SUBWF __cmp,W
+00A9  1D03                   BTFSS STATUS,Z
+00AA  28C6                   GOTO __else_13
+00AB  3001                   MOVLW 1
+00AC  3E20                   ADDLW 32 ; command base address
+00AD  0084                   MOVWF FSR ; &command[index]
+00AE  1383                   BCF STATUS,IRP ; indirect access in bank 0
+00AF  0800                   MOVF INDF,W ; command[index]
+00B0  00EF                   MOVWF __cmp
+00B1  306E                   MOVLW 110
+00B2  026F                   SUBWF __cmp,W
+00B3  1D03                   BTFSS STATUS,Z
+00B4  28C6                   GOTO __else_13
+00B5  3002                   MOVLW 2
+00B6  3E20                   ADDLW 32 ; command base address
+00B7  0084                   MOVWF FSR ; &command[index]
+00B8  1383                   BCF STATUS,IRP ; indirect access in bank 0
+00B9  0800                   MOVF INDF,W ; command[index]
+00BA  00EF                   MOVWF __cmp
+00BB  3020                   MOVLW 32
+00BC  026F                   SUBWF __cmp,W
+00BD  1D03                   BTFSS STATUS,Z
+00BE  28C6                   GOTO __else_13
+00BF  306F                   MOVLW 111
+00C0  00A0                   MOVWF command[0]
+00C1  3066                   MOVLW 102
+00C2  00A1                   MOVWF command[1]
+00C3  3066                   MOVLW 102
+00C4  00A2                   MOVWF command[2]
+00C5  28CC                   GOTO __endif_14
+00C6  306F  __else_13:       MOVLW 111
+00C7  00A0                   MOVWF command[0]
+00C8  306E                   MOVLW 110
+00C9  00A1                   MOVWF command[1]
+00CA  3020                   MOVLW 32
+00CB  00A2                   MOVWF command[2]
+00CC  2837  __endif_14:      GOTO __while_1
+00CD  28CD  __endwhile_2: __halt: GOTO __halt
+00CE  00F1  __delay_ms:      MOVWF __delay_ms_cnt
+00CF  30FA  __delay_outer:   MOVLW 250
+00D0  00F0                   MOVWF __delay_inner_cnt
+00D1  0000  __delay_inner:   NOP
+00D2  0BF0                   DECFSZ __delay_inner_cnt,F
+00D3  28D1                   GOTO __delay_inner
+00D4  0BF1                   DECFSZ __delay_ms_cnt,F
+00D5  28CF                   GOTO __delay_outer
+00D6  0008                   RETURN
 ; config word at 0x2007: 0x3E32 (HS osc, WDT off, LVP off, code protection off)

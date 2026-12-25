@@ -10,12 +10,12 @@
 //!   POST /compile       -> body is raw Python/MicroPython-style
 //!                          source; JSON reply with
 //!                          {ok, asm, hex, words} or {ok:false, error}
-//!   GET  /files         -> JSON {files:[...]} listing ./proyectos/*.py
-//!   GET  /file?name=x   -> contents of ./proyectos/x (text/plain)
-//!   POST /file?name=x   -> body is source; writes ./proyectos/x
+//!   GET  /files         -> JSON {files:[...]} listing ./projects/*.py
+//!   GET  /file?name=x   -> contents of ./projects/x (text/plain)
+//!   POST /file?name=x   -> body is source; writes ./projects/x
 //!   anything else       -> 404
 //!
-//! User programs live in `./proyectos/` relative to the server's
+//! User programs live in `./projects/` relative to the server's
 //! working directory (created on startup). Filenames are validated
 //! strictly (see `valid_filename`) so a request can never escape that
 //! folder.
@@ -30,7 +30,7 @@ use std::time::Duration;
 
 const ADDR: &str = "127.0.0.1:7878";
 /// User programs, relative to the server's working directory.
-const PROJECTS_DIR: &str = "proyectos";
+const PROJECTS_DIR: &str = "projects";
 /// Refuse absurd bodies; a program is a few KB at most.
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_HEADER: usize = 64 * 1024;
@@ -39,22 +39,22 @@ const IDE_HTML: &str = include_str!("../../assets/ide.html");
 const EXAMPLE_BLINK_PY: &str = include_str!("../../examples/blink.py");
 const EXAMPLE_BUTTON_PY: &str = include_str!("../../examples/button.py");
 const EXAMPLE_COUNTER_PY: &str = include_str!("../../examples/counter.py");
-const EXAMPLE_FUNCIONES_PY: &str = include_str!("../../examples/funciones.py");
+const EXAMPLE_FUNCTIONS_PY: &str = include_str!("../../examples/functions.py");
 const EXAMPLE_SEQUENCE_PY: &str = include_str!("../../examples/sequence.py");
 const EXAMPLE_FOR_PY: &str = include_str!("../../examples/for.py");
-const EXAMPLE_BUSQUEDA_PY: &str = include_str!("../../examples/busqueda.py");
+const EXAMPLE_SEARCH_PY: &str = include_str!("../../examples/search.py");
 const EXAMPLE_SENSOR_PY: &str = include_str!("../../examples/sensor.py");
 const EXAMPLE_MOTOR_PY: &str = include_str!("../../examples/motor.py");
-const EXAMPLE_CLASES_PY: &str = include_str!("../../examples/clases.py");
-const EXAMPLE_LISTAS_PY: &str = include_str!("../../examples/listas.py");
+const EXAMPLE_CLASSES_PY: &str = include_str!("../../examples/classes.py");
+const EXAMPLE_LISTS_PY: &str = include_str!("../../examples/lists.py");
 const EXAMPLE_STRINGS_PY: &str = include_str!("../../examples/strings.py");
 const EXAMPLE_U16_PY: &str = include_str!("../../examples/u16.py");
 
 fn main() {
     if let Err(err) = std::fs::create_dir_all(PROJECTS_DIR) {
         eprintln!(
-            "Error: no se pudo crear la carpeta ./{PROJECTS_DIR}/ ({err}). \
-             Revisa los permisos de la carpeta actual."
+            "Error: could not create the ./{PROJECTS_DIR}/ folder ({err}). \
+             Check the permissions of the current folder."
         );
         std::process::exit(1);
     }
@@ -62,23 +62,23 @@ fn main() {
         Ok(listener) => listener,
         Err(err) => {
             eprintln!(
-                "Error: no se pudo escuchar en http://{ADDR} ({err}). \
-                 ¿Ya hay otro IDE corriendo en ese puerto?"
+                "Error: could not listen on http://{ADDR} ({err}). \
+                 Is another IDE already running on that port?"
             );
             std::process::exit(1);
         }
     };
-    println!("micropyc IDE listo en http://{ADDR}");
+    println!("micropyc IDE ready at http://{ADDR}");
     let _ = std::io::stdout().flush();
 
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
                 if let Err(err) = handle(stream) {
-                    eprintln!("aviso: conexión fallida: {err}");
+                    eprintln!("warning: connection failed: {err}");
                 }
             }
-            Err(err) => eprintln!("aviso: no se pudo aceptar una conexión: {err}"),
+            Err(err) => eprintln!("warning: could not accept a connection: {err}"),
         }
     }
 }
@@ -87,21 +87,21 @@ fn main() {
 fn ide_page() -> String {
     let examples = format!(
         "{{\"blink.py\":{},\"button.py\":{},\"counter.py\":{},\
-         \"sequence.py\":{},\"for.py\":{},\"funciones.py\":{},\
-         \"busqueda.py\":{},\"sensor.py\":{},\"motor.py\":{},\
-         \"clases.py\":{},\"listas.py\":{},\"strings.py\":{},\
+         \"sequence.py\":{},\"for.py\":{},\"functions.py\":{},\
+         \"search.py\":{},\"sensor.py\":{},\"motor.py\":{},\
+         \"classes.py\":{},\"lists.py\":{},\"strings.py\":{},\
          \"u16.py\":{}}}",
         json_string(EXAMPLE_BLINK_PY),
         json_string(EXAMPLE_BUTTON_PY),
         json_string(EXAMPLE_COUNTER_PY),
         json_string(EXAMPLE_SEQUENCE_PY),
         json_string(EXAMPLE_FOR_PY),
-        json_string(EXAMPLE_FUNCIONES_PY),
-        json_string(EXAMPLE_BUSQUEDA_PY),
+        json_string(EXAMPLE_FUNCTIONS_PY),
+        json_string(EXAMPLE_SEARCH_PY),
         json_string(EXAMPLE_SENSOR_PY),
         json_string(EXAMPLE_MOTOR_PY),
-        json_string(EXAMPLE_CLASES_PY),
-        json_string(EXAMPLE_LISTAS_PY),
+        json_string(EXAMPLE_CLASSES_PY),
+        json_string(EXAMPLE_LISTS_PY),
         json_string(EXAMPLE_STRINGS_PY),
         json_string(EXAMPLE_U16_PY),
     );
@@ -127,12 +127,12 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// A JSON error body in Spanish, the shape the page expects.
+/// A JSON error body, the shape the page expects.
 fn json_error(message: &str) -> String {
     format!("{{\"ok\":false,\"error\":{}}}", json_string(message))
 }
 
-/// Strict filename check for ./proyectos/: only [A-Za-z0-9._-]+ ending
+/// Strict filename check for ./projects/: only [A-Za-z0-9._-]+ ending
 /// in `.py`, no path separators, no leading dot, no `..` anywhere.
 /// Anything else is rejected, so a name can never escape the folder.
 fn valid_filename(name: &str) -> bool {
@@ -184,7 +184,7 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<String> {
     })
 }
 
-/// Sorted names of the *.py files in ./proyectos/ (empty if the
+/// Sorted names of the *.py files in ./projects/ (empty if the
 /// folder is missing or unreadable).
 fn list_project_files() -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -300,7 +300,7 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
                 &mut stream,
                 "413 Payload Too Large",
                 "application/json; charset=utf-8",
-                json_error("programa demasiado grande").as_bytes(),
+                json_error("program too large").as_bytes(),
             );
         }
         Request::Drop => return Ok(()), // empty connection: just drop it
@@ -338,7 +338,7 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
                     &mut stream,
                     "400 Bad Request",
                     "application/json; charset=utf-8",
-                    json_error("nombre de archivo no válido").as_bytes(),
+                    json_error("invalid file name").as_bytes(),
                 );
             };
             match std::fs::read(Path::new(PROJECTS_DIR).join(&name)) {
@@ -352,13 +352,13 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
                     &mut stream,
                     "404 Not Found",
                     "application/json; charset=utf-8",
-                    json_error("archivo no encontrado").as_bytes(),
+                    json_error("file not found").as_bytes(),
                 ),
                 Err(_) => respond(
                     &mut stream,
                     "500 Internal Server Error",
                     "application/json; charset=utf-8",
-                    json_error("no se pudo leer el archivo").as_bytes(),
+                    json_error("could not read the file").as_bytes(),
                 ),
             }
         }
@@ -368,7 +368,7 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
                     &mut stream,
                     "400 Bad Request",
                     "application/json; charset=utf-8",
-                    json_error("nombre de archivo no válido").as_bytes(),
+                    json_error("invalid file name").as_bytes(),
                 );
             };
             // The folder is created at startup; recreate it in case it
@@ -392,7 +392,7 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
                     &mut stream,
                     "500 Internal Server Error",
                     "application/json; charset=utf-8",
-                    json_error("no se pudo guardar el archivo").as_bytes(),
+                    json_error("could not save the file").as_bytes(),
                 ),
             }
         }
@@ -400,7 +400,7 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
             &mut stream,
             "404 Not Found",
             "text/plain; charset=utf-8",
-            "404: no encontrado\n".as_bytes(),
+            "404: not found\n".as_bytes(),
         ),
     }
 }
@@ -411,17 +411,17 @@ mod tests {
 
     #[test]
     fn json_string_escapes() {
-        assert_eq!(json_string("hola"), "\"hola\"");
+        assert_eq!(json_string("hello"), "\"hello\"");
         assert_eq!(json_string("a\"b\\c"), "\"a\\\"b\\\\c\"");
-        assert_eq!(json_string("línea1\nlínea2\t"), "\"línea1\\nlínea2\\t\"");
+        assert_eq!(json_string("line1\nline2\t"), "\"line1\\nline2\\t\"");
         assert_eq!(json_string("\u{1}\u{1f}"), "\"\\u0001\\u001f\"");
         // Non-ASCII text passes through untouched (valid UTF-8 JSON).
-        assert_eq!(json_string("áéí"), "\"áéí\"");
+        assert_eq!(json_string("\u{e1}\u{e9}\u{ed}"), "\"\u{e1}\u{e9}\u{ed}\"");
     }
 
     #[test]
     fn valid_filename_accepts_plain_program_names() {
-        for name in ["a.py", "blink.py", "mi-programa_2.py", "A1.B2.py"] {
+        for name in ["a.py", "blink.py", "my-program_2.py", "A1.B2.py"] {
             assert!(valid_filename(name), "{name} should be valid");
         }
     }
@@ -437,13 +437,13 @@ mod tests {
             "a..py",
             "a/b.py",
             "a\\b.py",
-            "sin-extension",
-            "programa.txt",
-            "programa.pic",
-            "programa.PY",
-            "con espacios.py",
-            "con%20espacios.py",
-            "ñandú.py",
+            "no-extension",
+            "program.txt",
+            "program.pic",
+            "program.PY",
+            "with spaces.py",
+            "with%20spaces.py",
+            "caf\u{e9}.py",
         ] {
             assert!(!valid_filename(name), "{name:?} should be rejected");
         }
@@ -451,14 +451,14 @@ mod tests {
 
     #[test]
     fn url_decode_and_query_param() {
-        assert_eq!(url_decode("prueba.py").as_deref(), Some("prueba.py"));
+        assert_eq!(url_decode("test.py").as_deref(), Some("test.py"));
         assert_eq!(url_decode("..%2Fevil.py").as_deref(), Some("../evil.py"));
         assert_eq!(url_decode("a+b.py").as_deref(), Some("a b.py"));
         assert_eq!(url_decode("%zz"), None);
         assert_eq!(url_decode("%"), None);
         assert_eq!(
-            query_param("name=prueba.py&x=1", "name").as_deref(),
-            Some("prueba.py")
+            query_param("name=test.py&x=1", "name").as_deref(),
+            Some("test.py")
         );
         assert_eq!(query_param("x=1", "name"), None);
         // A traversal attempt decodes first, then fails validation.
@@ -471,15 +471,15 @@ mod tests {
         let page = ide_page();
         assert!(!page.contains("__EXAMPLES_JSON__"));
         assert!(page.contains("from machine import Pin")); // blink.py
-        assert!(page.contains("def parpadeo(veces):")); // funciones.py
+        assert!(page.contains("def blink(times):")); // functions.py
         assert!(page.contains("while x < 10:")); // counter.py
-        assert!(page.contains("if boton.value():")); // button.py
+        assert!(page.contains("if button.value():")); // button.py
         assert!(page.contains("for i in range(5):")); // for.py
         assert!(page.contains("led1 = Pin")); // sequence.py
-        assert!(page.contains("encontrado = 1")); // busqueda.py
+        assert!(page.contains("found = 1")); // search.py
         assert!(page.contains("sensor = ADC")); // sensor.py
         assert!(page.contains("motor = PWM")); // motor.py
         assert!(page.contains("read_u16")); // u16.py
-        assert!(page.contains("Compilar"));
+        assert!(page.contains("Compile"));
     }
 }

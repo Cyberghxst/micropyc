@@ -1,4 +1,4 @@
-# Dos LEDs alternando: RB0 y RB1 se turnan cada 300 ms
+# Two LEDs alternating: RB0 and RB1 take turns every 300 ms
 from machine import Pin
 import time
 

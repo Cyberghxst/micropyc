@@ -38,8 +38,8 @@
 0023  191F  __adc_wait_4:    BTFSC ADCON0,GO/DONE ; still converting?
 0024  2823                   GOTO __adc_wait_4
 0025  081E                   MOVF ADRESH,W ; 0..=255
-0026  00A0                   MOVWF valor
-0027  0820                   MOVF valor,W
+0026  00A0                   MOVWF value
+0027  0820                   MOVF value,W
 0028  203C                   CALL __pwm_scale_u8
 0029  0095                   MOVWF CCPR1L ; scaled duty 0..=255 -> CCPRxL
 002A  300C                   MOVLW 0x0C ; CCP1CON: PWM mode, duty low bits 00
