@@ -129,6 +129,11 @@ pub enum PwmDuty {
     /// `round(value * (PR2 + 1) / 255)` in CCPRxL with the two
     /// low duty bits zero, so 0 is off and 255 is fully on.
     ScaledU8(Expr),
+    /// A runtime u16 duty (0..=65535): scaled by its high byte
+    /// (rounded to the nearest 256) through the same subroutine,
+    /// so it has 256 levels like `duty_u8`; only a literal
+    /// `duty_u16(...)` uses the full 10-bit hardware duty.
+    ScaledU16(Expr16),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,7 +159,49 @@ pub enum Expr {
     /// value the function leaves in W.
     Call {
         name: String,
-        args: Vec<Expr>,
+        args: Vec<CallArg>,
+        line: usize,
+    },
+    /// `u8(contador)`: the low byte of a u16 value (explicit
+    /// truncation; the frontend never narrows silently).
+    LowByte(Box<Expr16>),
+}
+
+/// One argument of a user-function call: u8 parameters take a
+/// plain expression, u16 parameters (annotated `x: u16`) take a
+/// 16-bit expression. The frontend matches each argument to the
+/// parameter width, promoting u8 values into u16 parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallArg {
+    U8(Expr),
+    U16(Expr16),
+}
+
+/// A 16-bit unsigned expression (0..=65535). Codegen evaluates
+/// it into a temporary pair of bank-0 bytes (low, high) carved
+/// from the same scratch area the u8 temporaries use, two bytes
+/// per nesting level. Arithmetic wraps modulo 65536, like the
+/// hardware: 65535 + 1 = 0 and 0 - 1 = 65535.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr16 {
+    Lit(u16),
+    /// A u16 variable/parameter: two contiguous bank-0 bytes,
+    /// low first.
+    Var(String),
+    /// A u8 value promoted to u16 (high byte zero).
+    FromU8(Box<Expr>),
+    /// `sensor.read_u16()` — one ADC conversion, the full
+    /// 10-bit result 0..=1023.
+    AdcRead(AnalogPin),
+    Bin(Box<Expr16>, BinOp, Box<Expr16>),
+    /// `contador * 3`: a small constant factor (0..=16) as
+    /// repeated 16-bit addition of the operand, evaluated once.
+    MulConst(Box<Expr16>, u16),
+    /// A call to a function declared/inferred `-> u16`: the low
+    /// byte returns in W, the high byte in a dedicated slot.
+    Call {
+        name: String,
+        args: Vec<CallArg>,
         line: usize,
     },
 }
@@ -170,6 +217,9 @@ pub enum Cond {
     True,
     False,
     Cmp(Expr, CmpOp, Expr),
+    /// A 16-bit comparison: either side is u16 (the other side
+    /// is promoted), compared high byte first, then low.
+    Cmp16(Expr16, CmpOp, Expr16),
     /// `a and b` in a condition. Codegen short-circuits: when the
     /// left side is false it jumps straight out, so the right side
     /// (a pin read, a call) is never evaluated.
@@ -196,6 +246,12 @@ pub enum Stmt {
     Let { name: String, init: Option<Expr> },
     /// `x = expr` assigning an existing variable
     Assign { name: String, expr: Expr },
+    /// `contador = 1000` declaring a u16 variable: two
+    /// contiguous bank-0 bytes (low, high).
+    Let16 { name: String, init: Option<Expr16> },
+    /// `contador = expr` assigning an existing u16 variable or
+    /// u16 parameter.
+    Assign16 { name: String, expr: Expr16 },
     /// `datos = [1, 2, 3]` / `mensaje = "hola"` declaring a
     /// fixed-size list/tuple/string: one bank-0 byte per
     /// element/character, allocated contiguously in declaration
@@ -258,6 +314,8 @@ pub enum Stmt {
     /// An expression evaluated for its side effect, value thrown
     /// away (`sensor.read()` on its own line).
     Discard(Expr),
+    /// The u16 twin (`sensor.read_u16()` on its own line).
+    Discard16(Expr16),
     If {
         cond: Cond,
         then: Vec<Stmt>,
@@ -273,16 +331,29 @@ pub enum Stmt {
         end: Expr,
         body: Vec<Stmt>,
     },
+    /// `for i in range(1000):` — the u16 twin: the counter is a
+    /// u16 variable (declared by the loop when the name is new),
+    /// the bound is evaluated once into a pair of limit slots,
+    /// and the increment is a 16-bit increment with carry.
+    For16 {
+        var: String,
+        start: Expr16,
+        end: Expr16,
+        body: Vec<Stmt>,
+    },
     /// `parpadeo(3)` as a statement: the return value in W is
     /// discarded.
     Call {
         name: String,
-        args: Vec<Expr>,
+        args: Vec<CallArg>,
         line: usize,
     },
     /// `return expr` inside a `def` body. `None` is a bare `return`,
     /// which returns 0.
     Return { expr: Option<Expr>, line: usize },
+    /// `return expr` in a `-> u16` function: low byte in W,
+    /// high byte in the dedicated return slot. `None` returns 0.
+    Return16 { expr: Option<Expr16>, line: usize },
     /// `break` — leave the innermost enclosing loop. The frontend
     /// rejects it outside a loop (a `def` body starts fresh, so a
     /// break there never reaches the caller's loop).
@@ -295,13 +366,20 @@ pub enum Stmt {
 
 /// A user function: `def nombre(param1, param2):`. Definitions
 /// live at the top level only, but may appear anywhere there —
-/// before or after the code that calls them. Parameters are u8
-/// slots private to each function; variables assigned inside
-/// inside the body are global, like everywhere else (flat scope).
+/// before or after the code that calls them. Parameters are
+/// slots private to each function (u8, or two bytes when
+/// annotated `x: u16`); variables assigned inside the body are
+/// global, like everywhere else (flat scope). The return value
+/// travels in W, plus a dedicated high-byte slot when the
+/// function is `-> u16` (annotated or inferred from a u16
+/// `return`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub name: String,
     pub params: Vec<String>,
+    /// Per-parameter width: true = u16 (two slots).
+    pub param16: Vec<bool>,
+    pub return16: bool,
     pub body: Vec<Stmt>,
     pub line: usize,
 }

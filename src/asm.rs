@@ -32,6 +32,11 @@ pub fn addlw(k: u8) -> u16 {
     0x3E00 | k as u16
 }
 
+/// SUBLW k: W = k - W. Sets Z if W == k, C if k >= W.
+pub fn sublw(k: u8) -> u16 {
+    0x3C00 | k as u16
+}
+
 /// MOVWF f: store W into file register f.
 pub fn movwf(f: u8) -> u16 {
     0x0080 | (f as u16 & 0x7F)
@@ -66,6 +71,12 @@ pub fn subwf_w(f: u8) -> u16 {
 /// SUBWF f,F: f = f - W, with the same Z/C flag rules as SUBWF f,W.
 pub fn subwf_f(f: u8) -> u16 {
     0x0280 | (f as u16 & 0x7F)
+}
+
+/// IORWF f,F: f = f OR W. Used to merge the ADC low bits
+/// (ADRESL) into a read_u16() result.
+pub fn iorwf_f(f: u8) -> u16 {
+    0x0480 | (f as u16 & 0x7F)
 }
 
 /// INCF f,F: f = f + 1.

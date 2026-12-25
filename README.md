@@ -120,8 +120,13 @@ while True:
   255** (0 = 0 V, 255 = VDD): son los 8 bits altos del ADC de
   10 bits, justificado a la izquierda en `ADRESH`. Se usa como
   cualquier valor: en asignaciones, expresiones y condiciones
-  (`if sensor.read() > 128:`). No hay `read_u16()`: las variables
-  son `u8`. También se vale `ADC("RA0")` sin el `Pin(...)` de
+  (`if sensor.read() > 128:`). Y `sensor.read_u16()` regresa la
+  conversión completa de **10 bits, 0 a 1023**, como `u16`
+  (ver la sección de enteros de 16 bits): `valor =
+  sensor.read_u16()`, `if sensor.read_u16() > 512:`. Usarlo
+  donde se espera un `u8` es error que sugiere asignarlo a una
+  variable `u16` o convertir con `u8(...)`. También se vale
+  `ADC("RA0")` sin el `Pin(...)` de
   adentro, aliasar (`otro = sensor`) y crear varios ADC en canales
   distintos: cada `read()` selecciona su canal.
 - Los 8 canales del 16F877A:
@@ -203,6 +208,11 @@ while True:
   - `motor.duty_u16(x)`: `x` literal de **0 a 65535** se escala a
     los **10 bits** completos del hardware (0 = siempre apagado,
     65535 = siempre encendido, sin glitches en los extremos).
+    Con una **variable `u16`** (`motor.duty_u16(nivel)`) también
+    funciona: se redondea al paso de 1/256 más cercano y se
+    escala con la misma subrutina de `duty_u8`, así que en
+    tiempo de ejecución la resolución es de 256 niveles
+    (0 y 65535 exactos en los extremos).
   - `motor.duty_u8(x)`: `x` de **0 a 255**, pensado para
     variables y para el ADC: el valor de un sensor va directo,
     `motor.duty_u8(sensor.read())`. Con variable, una subrutina
@@ -210,16 +220,18 @@ while True:
     ni divide: es multiplicación por sumas y desplazamientos más
     división entre 255 por restas, hasta ~2.5 ms en el peor caso;
     tenlo en cuenta en lazos muy apretados). 0 apaga y 255 es
-    encendido total, exactos. `duty_u16(variable)` escala igual,
-    porque la variable es `u8`: es una fracción de 0 a 255 del
-    total. Un literal `duty_u8` usa el mismo mapeo que la
+    encendido total, exactos. `duty_u16(variable_u8)` escala
+    igual: la variable es una fracción de 0 a 255 del total.
+    `duty_u8` con un valor `u16` es error que apunta a
+    `duty_u16(...)`. Un literal `duty_u8` usa el mismo mapeo que la
     variable, para que un valor signifique lo mismo de las dos
     formas.
   - Duty inicial en el constructor: `duty_u16=` o `duty_u8=`
     (uno solo). Sin duty inicial, arranca en 0 %.
-- `motor.freq()` lee la frecuencia real, pero solo cabe en una
-  variable `u8` si es de 255 Hz o menos; arriba de eso es error
-  que te dice cuántos Hz son (ya los sabes al compilar).
+- `motor.freq()` lee la frecuencia real: cabe en una variable
+  `u8` solo si es de 255 Hz o menos; arriba de eso asígnala a
+  una `u16` (`f = u16(motor.freq())`) o es error que te dice
+  cuántos Hz son (ya los sabes al compilar).
   Cambiar la frecuencia después no se vale: es fija desde el
   constructor, porque Timer2 es compartido.
 - `motor.deinit()` apaga el módulo CCP y deja el pin como
@@ -241,7 +253,9 @@ time.sleep_us(5000)          # microsegundos, mínimo 1000 (resolución 1 ms)
 
 Con variable también funciona: `time.sleep_ms(x)` espera `x`
 milisegundos y `time.sleep(x)` espera `x` segundos (por dentro es un
-lazo con un contador oculto). El delay es **aproximado**: asume cristal
+lazo con un contador oculto). Si `x` es `u16`, el lazo cuenta en
+16 bits: `time.sleep_ms(espera)` con `espera = 1500` espera
+segundo y medio. El delay es **aproximado**: asume cristal
 de 4 MHz y un lazo `DECFSZ` calibrado a ojo (~1.004 ms por cada ms
 pedido). Con otro cristal el tiempo escala en proporción. Un sleep
 literal de más de 60 segundos es error: usa un lazo.
@@ -249,15 +263,19 @@ literal de más de 60 segundos es error: usa un lazo.
 ### Variables y expresiones
 
 - Asignación normal: `x = 5`, `x += 1`, `x -= 1`, `x *= 3`. La
-  primera asignación declara la variable. Todo es **`u8`** (0–255) en
-  la RAM del banco 0 desde `0x20`, y desborda en silencio como el
-  hardware (255 + 1 = 0).
+  primera asignación declara la variable. Por defecto es **`u8`**
+  (0–255), un byte en la RAM del banco 0 desde `0x20`, y desborda
+  en silencio como el hardware (255 + 1 = 0). Un literal mayor
+  que 255 declara una variable **`u16`** (0–65535, dos bytes);
+  ver la sección siguiente.
 - Operadores `+` y `-` entre expresiones, con paréntesis y la
   precedencia de Python. Literales en decimal, `0x` hex, `0b`
   binario, `0o` octal y con `_` (`1_000`).
 - Las expresiones de puros literales se pliegan exactas al compilar:
-  `x = 10 // 3` vale 3 y `x = 200 + 100 - 100` vale 200, pero
-  `x = 300` y `x = 200 + 100` son error porque no caben en `u8`.
+  `x = 10 // 3` vale 3 y `x = 200 + 100 - 100` vale 200. Si el
+  resultado pasa de 255, la variable nace `u16`: `x = 300` y
+  `x = 200 + 100` declaran un `u16` que vale 300. Pasado 65535
+  (`x = 65536`) sí es error.
 - **Multiplicación**: el PIC16 no tiene instrucción de multiplicar.
   `x * 3` (variable por constante chica, 0–16) se convierte en sumas
   repetidas; `x * y` es error claro. **División/módulo** de variables
@@ -274,10 +292,105 @@ literal de más de 60 segundos es error: usa un lazo.
   un booleano; asigna dentro de un `if`). Sin comparaciones
   encadenadas (`0 < x < 5`).
 - Los floats solo existen dentro de `time.sleep(...)`. Sin dicts:
-  cada variable es un solo `u8`, salvo listas, tuplas y strings
-  de tamaño fijo (ver abajo). Sin `print()` todavía: el PIC no
+  cada variable es un `u8` o un `u16`, salvo listas, tuplas y
+  strings de tamaño fijo (ver abajo). Sin `print()` todavía: el PIC no
   tiene consola (mira un LED); los strings quedan listos para
   cuando exista UART.
+
+### Enteros de 16 bits: `u16`
+
+```python
+contador = 1000          # literal > 255: nace u16 (0..65535)
+total = u16(0)           # forzar el ancho desde el inicio
+espera: u16 = 1500       # anotación, también se vale
+
+contador += 1
+if contador >= 1000:
+    contador = 0
+
+valor = sensor.read_u16()   # ADC completo: 0..1023
+bajo = u8(contador)         # conversión explícita: byte bajo
+```
+
+- **Declaración.** Una variable es `u16` si su primera asignación
+  es un literal (o expresión de literales) mayor que 255,
+  `u16(valor)`, una anotación `x: u16 = 0` / `x: u16` (empieza
+  en 0), el resultado de `sensor.read_u16()`, otra variable
+  `u16`, una función que regresa `u16` o una constante de módulo
+  mayor que 255. Ocupa **dos bytes contiguos** del banco 0
+  (bajo primero); si no caben junto a las demás variables, el
+  error lo dice. El rango es **0 a 65535**: un literal fuera de
+  rango (`x = 65536`, `u16(-1)`) es error claro. No hay signo:
+  la resta envuelve, `0 - 1` es 65535 y `65535 + 1` es 0, igual
+  que el `u8` envuelve en 255.
+- **Operaciones.** `+`, `-`, `+=`, `-=`, `*=` y multiplicación
+  por constante chica (`contador * 3`, 0–16, sumas repetidas con
+  acarreo) funcionan en 16 bits, mezclando `u8` y literales con
+  **promoción**: `contador + x` con `x` `u8` calcula en `u16`.
+  Multiplicar dos variables y dividir siguen sin existir, con
+  el mismo error claro de siempre. Las comparaciones
+  `== != < > <= >=` comparan primero el byte alto y luego el
+  bajo, también con promoción (`contador > 255`, `255 <
+  contador`), y la condición pelona funciona (`if contador:`,
+  `if not contador:`). En `and`/`or` se combina igual que un
+  `u8`, con cortocircuito.
+- **Conversión.** Un valor `u8` se asigna a una variable `u16`
+  promoviendo solo (`total = x`). Al revés **nunca en silencio**:
+  asignar un `u16` a una variable `u8` ya declarada, pasarlo a
+  un parámetro `u8`, guardarlo en una lista o usarlo donde va
+  un `u8` es error que sugiere la salida: convertir con
+  `u8(contador)` (se queda el byte bajo, 1000 → 232) o declarar
+  la variable `u16` desde el inicio. `u8(300)` también envuelve
+  al compilar: vale 44.
+- **`for` grande.** `for i in range(1000):` hace la variable del
+  lazo `u16` y cuenta hasta 999; `range(900, 1000)` también, y
+  el límite puede ser una variable `u16`. Una variable `u8` ya
+  declarada no puede ser el contador de un rango `u16` (error
+  claro; usa un nombre nuevo). `range(256)` sigue siendo el
+  lazo `u8` de siempre que sale al envolver, y `range(65536)`
+  es error: el fin exclusivo no cabe, cuenta con un `while`.
+  Los lazos `u16` anidados guardan su límite en dos ranuras, así
+  que en el código principal caben 4 niveles `u16` anidados
+  (2 dentro de una función), mezclables con lazos `u8`.
+- **Funciones.** Un parámetro `u16` se anota:
+  `def doble(n: u16) -> u16:`. El retorno se puede anotar
+  (`-> u16`) o se **infiere**: si un `return` devuelve algo
+  obviamente `u16` (literal grande, `u16(...)`,
+  `sensor.read_u16()`, una global/parámetro/local `u16` o la
+  llamada a otra función `u16`), la función regresa `u16` sin
+  anotar. Un argumento `u8` promueve al parámetro `u16`; un
+  argumento `u16` a un parámetro `u8` es error. El retorno
+  `u16` viaja con el byte bajo en W y el alto en una ranura
+  dedicada (`__ret_hi`).
+- **Clases y librerías.** Un campo puede ser `u16`:
+  `self.total = 5000`, `self.total = u16(0)`,
+  `self.total = inicio` con `inicio: u16`, o pasar un valor
+  `u16` al constructor. Cada instancia reserva sus dos bytes y
+  los métodos lo leen, incrementan y regresan como cualquier
+  `u16`. En una librería, una constante en MAYÚSCULAS mayor que
+  255 (`LIMITE = 1000`) se sustituye como literal y declara
+  `u16` donde se asigna; una variable de módulo en minúsculas
+  (`limites.contador = u16(0)`) reserva sus dos bytes.
+- **Hardware.** `sensor.read_u16()` regresa los **10 bits** del
+  ADC (0–1023): reconstruye el valor desde `ADRESH`/`ADRESL`
+  sin cambiar la configuración de `.read()`, así que mezclar
+  ambas lecturas en un programa es seguro.
+  `motor.duty_u16(nivel)` con variable `u16` escala el rango
+  completo con resolución de 256 niveles en ejecución (el
+  literal sí usa los 10 bits). `time.sleep_ms(espera)` con
+  `espera` `u16` espera hasta 65535 ms.
+- **Límites.** Las listas y tuplas siguen guardando elementos
+  `u8`: **no hay listas de `u16`** (guardar un `u16` en una
+  lista es error; usa dos listas, byte bajo y alto, o una
+  variable `u16`). El índice de una lista es `u8`
+  (`datos[u8(i)]` si `i` es `u16`). El desempaquetado
+  (`a, b = ...`) mueve valores `u8`; asigna el `u16` en su
+  propia línea. Sin `u32`, sin signo y sin floats: 16 bits es
+  el techo por ahora.
+
+Ejemplo en `examples/u16.py` (potenciómetro en RA0 con
+`read_u16()` y umbral 512, contador de muestras hasta 1000,
+163 palabras), también en el selector del IDE.
 
 ### Control de flujo y funciones
 
@@ -301,13 +414,15 @@ for i in range(1, 5):     # 1, 2, 3, 4
 - `for` acepta `range(n)`, `range(a, b)`, una lista/tupla
   (`for v in datos:`) o un string (`for c in mensaje:`, códigos),
   contando de 1 en 1
-  (el `range` con paso distinto de 1 es error). El único fin que
-  pasa de `u8` es `range(256)` (o `range(a, 256)`): recorre
-  0..255 y sale cuando el contador envuelve a 0, justo para
-  rampas de duty o brillo. El límite se evalúa
+  (el `range` con paso distinto de 1 es error). `range(256)`
+  (o `range(a, 256)`) es el lazo `u8` que recorre 0..255 y sale
+  cuando el contador envuelve a 0, justo para rampas de duty o
+  brillo; un fin mayor (`range(1000)`) hace el contador `u16`
+  (ver la sección de 16 bits). El límite se evalúa
   **una sola vez** antes del lazo. Se pueden anidar `for` con
-  variables distintas (hasta 8 niveles en el código principal, 4
-  dentro de una función); reusar la variable del lazo que envuelve
+  variables distintas (hasta 8 niveles `u8` en el código
+  principal, 4 dentro de una función; cada nivel `u16` ocupa
+  dos de esas ranuras); reusar la variable del lazo que envuelve
   es error.
 - **`break`** sale del lazo más interno y **`continue`** salta a la
   siguiente vuelta: en `while` reevalúa la condición y en `for`
@@ -319,9 +434,12 @@ for i in range(1, 5):     # 1, 2, 3, 4
   (devuelve 0, igual que llegar al final del cuerpo). Las definiciones
   van solo en el nivel superior, pero pueden estar antes o después
   del código que las llama. Sin valores por defecto ni `*args`.
-  Los parámetros son ranuras `u8` privadas de cada función (un
-  parámetro puede llamarse igual que una global: dentro gana el
-  parámetro). El valor de retorno viaja en el registro W y se puede
+  Los parámetros son ranuras privadas de cada función, `u8` por
+  defecto o `u16` con anotación (`def doble(n: u16) -> u16:`; el
+  retorno `u16` también se infiere, ver la sección de 16 bits).
+  Un parámetro puede llamarse igual que una global: dentro gana
+  el parámetro. El valor de retorno `u8` viaja en el registro W
+  (el `u16` lleva además el byte alto en `__ret_hi`) y se puede
   usar en expresiones: `parpadeo(doble(2))`.
 - **Sin recursión**, directa ni mutua: los parámetros viven en
   ranuras estáticas, así que una función no puede estar activa dos
@@ -339,8 +457,8 @@ for i in range(1, 5):     # 1, 2, 3, 4
 
 Los errores de compilación traen archivo y número de línea y dicen qué hacer:
 indentación que no cuadra, pin inválido, método desconocido, variable
-no definida, escribir un pin de entrada, literal que no cabe en `u8`,
-import que no existe, etc.
+no definida, escribir un pin de entrada, literal que no cabe en
+`u16`, un `u16` donde va un `u8`, import que no existe, etc.
 
 ### Imports, librerías y paquetes
 
@@ -482,8 +600,8 @@ while True:
   atributos de clase (los campos van en `__init__`), sin objetos
   como parámetros ni como valor de retorno, y las instancias se
   crean solo en el nivel superior. Cada campo `u8` de cada
-  instancia ocupa un byte de los 64 del banco 0: si no caben, el
-  error lo dice.
+  instancia ocupa un byte de los 64 del banco 0 (un campo `u16`,
+  dos): si no caben, el error lo dice.
 
 Ejemplo en `examples/clases.py` (clases `Led` y `Contador`, dos
 instancias de Led independientes, 132 palabras), también en el
@@ -659,19 +777,26 @@ carácter, 207 palabras), también en el selector del IDE.
 | `boton.value()` | `MOVLW 0` / `BTFSC PORTB,1` / `MOVLW 1` |
 | `sensor = ADC(Pin("RA0"))` | setup único al inicio: `ADCON1` (PCFG) + `TRISA,0` entrada + `ADON=1` |
 | `sensor.read()` | `ADCON0` con canal + espera ~20 µs + `GO/DONE` + polling + `MOVF ADRESH,W` |
+| `sensor.read_u16()` | igual + reconstruir 10 bits: `(ADRESH << 2) \| (ADRESL >> 6)`, byte alto `ADRESH >> 6` |
 | `motor = PWM(Pin("RC2"), freq=1000)` | setup único: `PR2` + prescaler de Timer2, `CCP1CON` modo PWM, `TRISC,2` salida |
 | `motor.duty_u16(32768)` | literal escalado a 10 bits: `CCPR1L` + bits bajos en `CCP1CON<5:4>` |
 | `motor.duty_u8(i)` | `CALL __pwm_scale_u8` (escala 0..255 a `CCPR1L`) + `MOVWF CCPR1L` |
+| `motor.duty_u16(nivel)` | redondear el `u16` al paso de 1/256 + `CALL __pwm_scale_u8` |
 | `motor.deinit()` | `CLRF CCP1CON` + `TRISC,2` como entrada |
 | `led.value(x)` | comparación + `BSF`/`BCF` |
 | `time.sleep(0.5)` | `MOVLW 250` + `CALL __delay_ms`, dos veces |
 | `time.sleep_ms(x)` | lazo `for` oculto con delay de 1 ms por vuelta |
 | `x = 5` / `x += 1` | `MOVLW`/`ADDWF` + `MOVWF x` |
+| `contador = 1000` | par temporal + `MOVWF contador` / `MOVWF contador+1` (2 bytes) |
+| `contador += 1` | suma del byte bajo + `BTFSC STATUS,C` acarreo al byte alto |
+| `if contador > 512:` | comparación del byte alto, luego el bajo, con banderas Z/C |
 | `if x < 10:` | resta `SUBWF` + revisar banderas Z/C |
 | `if a and b:` / `if a or b:` | saltos que se brincan el lado derecho (cortocircuito) |
 | `for i in range(5):` | contador + límite guardado, prueba `i < fin` |
+| `for i in range(1000):` | contador `u16` + límite en dos ranuras, prueba de 16 bits |
 | `break` / `continue` | `GOTO` al fin del lazo / a la siguiente vuelta (en `for`, al `INCF`) |
 | `def f(n): return n * 2` | subrutina tras el main, retorno en W |
+| `def f(n: u16) -> u16:` | parámetro en dos ranuras, retorno bajo en W y alto en `__ret_hi` |
 | `import utilidades` + `utilidades.pulso()` | init del módulo antes del main + `CALL` a su función calificada; lo no usado no se emite |
 | `rojo = Led(Pin("RB0", Pin.OUT))` | campos `rojo__estado`/`rojo__veces` en RAM + `PinMode` + `CALL` a su `__init__` |
 | `rojo.alternar()` | `CALL` a la función de método de esa instancia |
@@ -717,6 +842,9 @@ carácter, 207 palabras), también en el selector del IDE.
 - `examples/strings.py` — strings de tamaño fijo: comando
   simulado `"on "`/`"off"` comparado completo y recorrido de
   `"hola!"` carácter por carácter (207 palabras).
+- `examples/u16.py` — enteros de 16 bits: potenciómetro en RA0
+  con `read_u16()` y umbral 512, contador de muestras hasta
+  1000 con latido en RB1 (163 palabras).
 - `examples/librerias/main.py` — imports: librería local
   `utilidades.py` junto al main más la estándar `lib/leds.py`,
   constantes de módulo y función no usada excluida (100 palabras).
@@ -744,8 +872,8 @@ CDN):
   comentarios `#`, números y pines `RB0`–`RD7`. `Tab` inserta 4
   espacios.
 - Selector de ejemplos: blink, button, counter, sequence, for,
-  funciones, busqueda, sensor, motor, clases, listas y strings,
-  todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
+  funciones, busqueda, sensor, motor, clases, listas, strings
+  y u16, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
   cargarlos el archivo queda como «blink.py (ejemplo)» y **Guardar**
   te pide un nombre, para guardar tu copia sin tocar el ejemplo.
 - **Compilar** (o `Ctrl+Enter`) compila el código Python. Muestra el
@@ -828,12 +956,15 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
   parámetro ni se regresan, y el índice variable no se revisa en
   tiempo de ejecución. Los strings no tienen métodos de runtime
   ni f-strings; `upper`/`lower` solo se pliegan en literales.
-- Solo `u8`; digital solo en puertos B, C y D (A/E son las entradas
-  ADC, con la salvedad del PCFG de arriba) y sin interrupciones.
-  El ADC regresa 0–255 (sin `read_u16`) y su referencia es siempre
-  VDD/VSS, sin voltaje de referencia externo.
-  Los `for` se anidan hasta 8 niveles en el código principal y 4
-  dentro de una función.
+- Enteros `u8` y `u16` sin signo (sin `u32` ni floats); digital
+  solo en puertos B, C y D (A/E son las entradas ADC, con la
+  salvedad del PCFG de arriba) y sin interrupciones.
+  El ADC regresa 0–255 con `read()` y 0–1023 con `read_u16()`;
+  su referencia es siempre VDD/VSS, sin voltaje de referencia
+  externo. Las listas/tuplas guardan elementos `u8`, no `u16`.
+  Los `for` se anidan hasta 8 niveles `u8` en el código
+  principal y 4 dentro de una función (cada nivel `u16` ocupa
+  dos ranuras de límite).
 - Multiplicación solo por constante chica (0–16) sobre una variable;
   división/módulo de variables no hay. `and`/`or` solo en
   condiciones, no como valor. Sin recursión.
@@ -887,3 +1018,11 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
     de largo conocido, `ord`/`chr`, `upper`/`lower` de literales,
     campos de clase y constantes de módulo; ejemplo
     `strings.py`. Listos para UART/`print` cuando exista.
+11. ~~**Enteros de 16 bits (`u16`)**~~ — hecho el 2026-12-25:
+    declaración por literal mayor que 255, `u16(...)` y
+    anotaciones, aritmética con acarreo/préstamo y envoltura,
+    comparaciones con promoción, conversión explícita
+    `u8(...)`, `range(1000)`, parámetros/retorno y campos de
+    clase `u16`, constantes de módulo, `read_u16()` de 10 bits,
+    `duty_u16` con variable y `sleep_ms` con `u16`; ejemplo
+    `u16.py`. Sin listas de `u16` por ahora.

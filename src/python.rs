@@ -29,8 +29,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::ast::{
-    AnalogPin, BinOp, CmpOp, Cond, Expr, Function, Pin, Port, Program, PwmChannel,
-    PwmDuty, Stmt,
+    AnalogPin, BinOp, CallArg, CmpOp, Cond, Expr, Expr16, Function, Pin, Port, Program,
+    PwmChannel, PwmDuty, Stmt,
 };
 
 /// Parse Python-style source into the shared AST. Imports of user
@@ -395,6 +395,7 @@ fn tokenize_line(
                     "/=" => Some("/="),
                     "%=" => Some("%="),
                     "**" => Some("**"),
+                    "->" => Some("->"),
                     _ => None,
                 };
                 if let Some(op) = op {
@@ -583,7 +584,16 @@ enum PyStmtKind {
     If { branches: Vec<(PyExpr, Vec<PyStmt>)>, els: Vec<PyStmt> },
     While { cond: PyExpr, body: Vec<PyStmt> },
     For { var: String, iter: PyExpr, body: Vec<PyStmt> },
-    Def { name: String, params: Vec<String>, body: Vec<PyStmt> },
+    Def {
+        name: String,
+        params: Vec<String>,
+        /// Per-parameter width annotation (`x: u16` = true).
+        param16: Vec<bool>,
+        /// Return annotation (`-> u16`); a u16 return value is
+        /// also inferred during translation when unannotated.
+        return16: bool,
+        body: Vec<PyStmt>,
+    },
     /// `class Nombre:` with only `def` methods inside (checked
     /// during desugaring; inheritance is rejected by the parser).
     Class { name: String, body: Vec<PyStmt> },
@@ -859,12 +869,18 @@ impl Parser {
         let name = self.expect_name("a function name")?;
         self.expect_op("(")?;
         let mut params = Vec::new();
+        let mut param16 = Vec::new();
         if self.peek() != &Tok::Op(")") {
             loop {
                 if self.peek() == &Tok::Op("*") {
                     return Err(err(line, "*args/**kwargs are not supported"));
                 }
                 let param = self.expect_name("a parameter name")?;
+                // Optional width annotation: def f(x: u16):
+                let mut is16 = false;
+                if self.accept_op(":") {
+                    is16 = self.parse_width_annotation(line)?;
+                }
                 if self.peek() == &Tok::Op("=") {
                     return Err(err(
                         line,
@@ -878,6 +894,7 @@ impl Parser {
                     ));
                 }
                 params.push(param);
+                param16.push(is16);
                 if !self.accept_op(",") {
                     break;
                 }
@@ -887,9 +904,36 @@ impl Parser {
             }
         }
         self.expect_op(")")?;
+        // Optional return annotation: def f(x) -> u16:
+        let mut return16 = false;
+        if self.accept_op("->") {
+            return16 = self.parse_width_annotation(line)?;
+        }
         self.expect_op(":")?;
         let body = self.parse_suite(line)?;
-        Ok(PyStmt { kind: PyStmtKind::Def { name, params, body }, line, file: self.file.clone() })
+        Ok(PyStmt {
+            kind: PyStmtKind::Def { name, params, param16, return16, body },
+            line,
+            file: self.file.clone(),
+        })
+    }
+
+    /// A width annotation after `:` or `->`: only `u8` / `u16`
+    /// exist here. Returns true for u16.
+    fn parse_width_annotation(&mut self, line: usize) -> Result<bool, String> {
+        let name = self.expect_name("a width annotation (u8 or u16)")?;
+        match name.as_str() {
+            "u8" => Ok(false),
+            "u16" => Ok(true),
+            other => Err(err(
+                line,
+                format!(
+                    "annotation '{other}' is not supported; widths here \
+                     are u8 (0..=255) and u16 (0..=65535): \
+                     def f(x: u16) -> u16:"
+                ),
+            )),
+        }
     }
 
     fn parse_class(&mut self) -> Result<PyStmt, String> {
@@ -1005,6 +1049,41 @@ impl Parser {
                 }]);
             }
             return Err(err(line, "invalid unpacking target"));
+        }
+        // Annotated assignment: `x: u16 = 0`, `x: u16` (starts
+        // at 0), `self.total: u16 = 0`. Desugars to the explicit
+        // conversion call, so width rules live in one place.
+        if self.peek() == &Tok::Op(":")
+            && matches!(lhs.kind, PyExprKind::Name(_) | PyExprKind::Attr(..))
+        {
+            self.bump(); // :
+            let is16 = self.parse_width_annotation(line)?;
+            let value = if self.accept_op("=") {
+                self.parse_expr()?
+            } else {
+                PyExpr { kind: PyExprKind::Int(0), line }
+            };
+            let expr = PyExpr {
+                kind: PyExprKind::Call {
+                    func: Box::new(PyExpr {
+                        kind: PyExprKind::Name(
+                            if is16 { "u16" } else { "u8" }.to_string(),
+                        ),
+                        line,
+                    }),
+                    args: vec![value],
+                    kwargs: Vec::new(),
+                },
+                line,
+            };
+            let kind = match lhs.kind {
+                PyExprKind::Name(name) => PyStmtKind::Assign { name, expr },
+                PyExprKind::Attr(obj, attr) => {
+                    PyStmtKind::AssignAttr { obj: *obj, attr, expr }
+                }
+                _ => unreachable!("checked above"),
+            };
+            return Ok(vec![PyStmt { kind, line, file: self.file.clone() }]);
         }
         // Assignment / augmented assignment to a plain name.
         let aug_op = match self.peek() {
@@ -1527,7 +1606,7 @@ impl Parser {
 /// declare variables or functions with them.
 const RESERVED: &[&str] = &[
     "Pin", "ADC", "PWM", "machine", "time", "print", "range", "sleep", "sleep_ms",
-    "sleep_us",
+    "sleep_us", "u8", "u16",
 ];
 
 /// Longest literal sleep accepted, in milliseconds. The backend
@@ -1538,6 +1617,7 @@ const MAX_LITERAL_SLEEP_MS: u32 = 60_000;
 /// Hidden loop counter for `time.sleep_ms(variable)`. User names
 /// starting with `__py_` are rejected, so it can never collide.
 const SLEEP_COUNTER: &str = "__py_sleep_i";
+const SLEEP_COUNTER16: &str = "__py_sleep_i16";
 
 #[derive(Debug, Clone, Default)]
 struct Imports {
@@ -1645,6 +1725,10 @@ struct Scope {
     /// temporaries that must not collide across a call.
     function_name: Option<String>,
     params: HashSet<String>,
+    /// Parameters annotated `x: u16` in the enclosing function.
+    params16: HashSet<String>,
+    /// The enclosing function returns u16 (`-> u16` or inferred).
+    return16: bool,
     /// Names readable right now (assigned earlier, parameters,
     /// top-level globals inside a function, loop counters).
     available: HashSet<String>,
@@ -1726,8 +1810,20 @@ struct ArrayInfo {
     kind: ArrayKind,
 }
 
+/// A user function's signature: parameter names and widths,
+/// and whether it returns u16.
+#[derive(Debug, Clone)]
+struct FnSig {
+    params: Vec<String>,
+    param16: Vec<bool>,
+    return16: bool,
+}
+
 struct Translator {
-    functions: HashMap<String, Vec<String>>, // name -> params
+    functions: HashMap<String, FnSig>,
+    /// Global variables declared u16 (two bank-0 bytes). A name
+    /// is in `declared` too; this set is the width record.
+    vars16: HashSet<String>,
     /// Fixed-size lists/tuples by source name (aliases included).
     arrays: HashMap<String, ArrayInfo>,
     /// Counter for hidden names (literal iterables in for loops).
@@ -2485,17 +2581,294 @@ impl Translator {
     }
 
 
+
+    /// Is this expression u16-typed in this scope? Pure check,
+    /// no translation side effects: a literal past 255, a u16
+    /// variable/parameter, `u16(...)`, `sensor.read_u16()`, a
+    /// `-> u16` call, or arithmetic over any of those. Everything
+    /// else (u8 variables, pins, lists elements, len/ord/chr,
+    /// comparisons) is u8 here; invalid shapes still error when
+    /// actually translated.
+    fn is_u16_expr(&self, expr: &PyExpr, scope: &Scope) -> bool {
+        if let Some(value) = const_eval(expr) {
+            return value > 255;
+        }
+        match &expr.kind {
+            PyExprKind::Name(name) => {
+                scope.params16.contains(name)
+                    || (!scope.params.contains(name)
+                        && scope.available.contains(name)
+                        && self.vars16.contains(name))
+            }
+            PyExprKind::Call { func, .. } => match &func.kind {
+                PyExprKind::Name(name) => {
+                    name == "u16"
+                        || self
+                            .functions
+                            .get(name)
+                            .is_some_and(|sig| sig.return16)
+                }
+                PyExprKind::Attr(obj, method) => {
+                    method == "read_u16"
+                        && matches!(&obj.kind, PyExprKind::Name(name)
+                            if self.adcs.contains_key(name))
+                }
+                _ => false,
+            },
+            PyExprKind::Bin(left, _, right) => {
+                self.is_u16_expr(left, scope) || self.is_u16_expr(right, scope)
+            }
+            PyExprKind::Neg(inner) => self.is_u16_expr(inner, scope),
+            _ => false,
+        }
+    }
+
+    /// Translate an expression in a u16 context: u16 values stay
+    /// u16, u8 values promote (high byte zero), literals must
+    /// fit 0..=65535. Arithmetic wraps modulo 65536.
+    fn expr16(&mut self, expr: &PyExpr, scope: &Scope) -> Result<Expr16, String> {
+        if let Some(value) = const_eval(expr) {
+            if !(0..=65535).contains(&value) {
+                return Err(err(
+                    expr.line,
+                    format!("value {value} does not fit in u16 (0..=65535)"),
+                ));
+            }
+            return Ok(Expr16::Lit(value as u16));
+        }
+        match &expr.kind {
+            PyExprKind::Name(name)
+                if scope.params16.contains(name)
+                    || (!scope.params.contains(name)
+                        && scope.available.contains(name)
+                        && self.vars16.contains(name)) =>
+            {
+                Ok(Expr16::Var(name.clone()))
+            }
+            PyExprKind::Call { func, args, kwargs } => {
+                // u16(x): explicit widening / forcing the width.
+                if matches!(&func.kind, PyExprKind::Name(name) if name == "u16") {
+                    self.reject_kwargs(kwargs, expr.line, "u16")?;
+                    if args.len() != 1 {
+                        return Err(err(
+                            expr.line,
+                            "u16() takes exactly one argument: u16(0) or u16(valor)",
+                        ));
+                    }
+                    return self.expr16(&args[0], scope);
+                }
+                // A -> u16 user function.
+                if let PyExprKind::Name(name) = &func.kind {
+                    if let Some(sig) = self.functions.get(name).cloned() {
+                        if sig.return16 {
+                            self.reject_kwargs(kwargs, expr.line, "a user function")?;
+                            let args =
+                                self.translate_call_args(name, &sig, args, expr.line, scope)?;
+                            return Ok(Expr16::Call {
+                                name: name.clone(),
+                                args,
+                                line: expr.line,
+                            });
+                        }
+                    }
+                }
+                // sensor.read_u16(): the full 10-bit conversion.
+                if let PyExprKind::Attr(obj, method) = &func.kind {
+                    if method == "read_u16" {
+                        self.reject_kwargs(kwargs, expr.line, "a method call")?;
+                        if let Some(analog) = self.adc_target(obj, expr.line)? {
+                            if !args.is_empty() {
+                                return Err(err(
+                                    expr.line,
+                                    ".read_u16() takes no arguments",
+                                ));
+                            }
+                            self.register_adc_channel(analog);
+                            return Ok(Expr16::AdcRead(analog));
+                        }
+                    }
+                    // motor.freq() past 255 Hz fits in u16.
+                    if method == "freq" {
+                        if let Some(info) = self.pwm_target(obj, expr.line)? {
+                            if !args.is_empty() {
+                                return Err(err(
+                                    expr.line,
+                                    "the PWM frequency is fixed at construction \
+                                     (both channels share Timer2); .freq() only \
+                                     reads it back",
+                                ));
+                            }
+                            let actual_hz =
+                                (info.config.freq_actual_millihz + 500) / 1000;
+                            return Ok(Expr16::Lit(actual_hz as u16));
+                        }
+                    }
+                }
+                // Anything else is a u8 value promoted: pin reads,
+                // sensor.read(), len(), u8(...) truncation, a u8
+                // function's return, ...
+                Ok(Expr16::FromU8(Box::new(self.expr(expr, scope)?)))
+            }
+            PyExprKind::Bin(left, op, right) => {
+                if self.str_operand(left, scope)?.is_some()
+                    || self.str_operand(right, scope)?.is_some()
+                {
+                    return Err(err(
+                        expr.line,
+                        "a string cannot be used as a number here; \
+                         assign the string first (mensaje = \"ho\" + \"la\"), \
+                         compare it (comando == \"on\"), or use a character \
+                         code: mensaje[0] / ord(\"A\")",
+                    ));
+                }
+                match op {
+                    PyBinOp::Add | PyBinOp::Sub => Ok(Expr16::Bin(
+                        Box::new(self.expr16(left, scope)?),
+                        if *op == PyBinOp::Add {
+                            BinOp::Add
+                        } else {
+                            BinOp::Sub
+                        },
+                        Box::new(self.expr16(right, scope)?),
+                    )),
+                    PyBinOp::Mul => {
+                        // Small constant factor, repeated 16-bit
+                        // addition of the operand evaluated once.
+                        let (factor, var_side) =
+                            match (const_eval(left), const_eval(right)) {
+                                (Some(k), _) => (k, right),
+                                (_, Some(k)) => (k, left),
+                                _ => {
+                                    return Err(err(
+                                        expr.line,
+                                        "multiplication of two variables is not \
+                                         supported (the PIC16 has no multiply \
+                                         instruction); multiply by a small \
+                                         constant or add in a loop",
+                                    ));
+                                }
+                            };
+                        if !(0..=16).contains(&factor) {
+                            return Err(err(
+                                expr.line,
+                                format!(
+                                    "multiplication by {factor} is not supported; \
+                                     only small constants (0..=16) become \
+                                     repeated addition"
+                                ),
+                            ));
+                        }
+                        let operand = self.expr16(var_side, scope)?;
+                        if factor == 1 {
+                            return Ok(operand);
+                        }
+                        Ok(Expr16::MulConst(Box::new(operand), factor as u16))
+                    }
+                    PyBinOp::Div | PyBinOp::FloorDiv | PyBinOp::Mod => Err(err(
+                        expr.line,
+                        "division/modulo of variables is not supported \
+                         (the PIC16 has no divide instruction); \
+                         constant expressions like 1000 // 3 do fold",
+                    )),
+                }
+            }
+            PyExprKind::Neg(inner) => Ok(Expr16::Bin(
+                Box::new(Expr16::Lit(0)),
+                BinOp::Sub,
+                Box::new(self.expr16(inner, scope)?),
+            )),
+            // Plain u8 shapes promote; invalid shapes (strings,
+            // lists, comparisons, floats) error inside expr().
+            _ => Ok(Expr16::FromU8(Box::new(self.expr(expr, scope)?))),
+        }
+    }
+
+    /// Translate call arguments against a signature: u16
+    /// parameters take u16 expressions (u8 values promote), u8
+    /// parameters reject u16 values with the conversion hint.
+    fn translate_call_args(
+        &mut self,
+        name: &str,
+        sig: &FnSig,
+        args: &[PyExpr],
+        line: usize,
+        scope: &Scope,
+    ) -> Result<Vec<CallArg>, String> {
+        if sig.params.len() != args.len() {
+            return Err(err(
+                line,
+                format!(
+                    "function '{name}' expects {} argument(s), got {}",
+                    sig.params.len(),
+                    args.len()
+                ),
+            ));
+        }
+        for arg in args {
+            self.reject_list_argument(arg, name, scope)?;
+        }
+        let mut out = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let param16 = sig.param16.get(index).copied().unwrap_or(false);
+            if param16 {
+                out.push(CallArg::U16(self.expr16(arg, scope)?));
+            } else if self.is_u16_expr(arg, scope) {
+                return Err(err(
+                    arg.line,
+                    format!(
+                        "argument {} ('{}') of '{name}' is u8 but the value \
+                         is u16; convert it with u8(...) (low byte) or \
+                         annotate the parameter: def {name}({}: u16, ...):",
+                        index + 1,
+                        sig.params[index],
+                        sig.params[index]
+                    ),
+                ));
+            } else {
+                out.push(CallArg::U8(self.expr(arg, scope)?));
+            }
+        }
+        Ok(out)
+    }
+
     fn expr(&mut self, expr: &PyExpr, scope: &Scope) -> Result<Expr, String> {
-        // Pure literal arithmetic folds exactly, then must fit u8:
-        // `x = 200 + 100` is an error, `x = 200 + 100 - 100` is 200.
+        // Pure literal arithmetic folds exactly, then must fit u8
+        // in this context: `x = 200 + 100` declares a u16 (the
+        // assignment path routes it to expr16 before reaching
+        // here), so a big literal here means a u8 slot was
+        // expected: a list element, a pin value, ...
         if let Some(value) = const_eval(expr) {
             if !(0..=255).contains(&value) {
                 return Err(err(
                     expr.line,
-                    format!("value {value} does not fit in u8 (0..=255)"),
+                    if value < 0 {
+                        format!(
+                            "value {value} does not fit in u8 (0..=255) \
+                             or u16 (0..=65535): variables are unsigned; \
+                             subtraction wraps instead (0 - 1 is 255 in \
+                             u8, 65535 in u16)"
+                        )
+                    } else {
+                        format!(
+                            "value {value} does not fit in u8 (0..=255); \
+                             it is a u16 value: assign it to a u16 \
+                             variable (contador = {value}) or convert \
+                             it with u8(...) (low byte)"
+                        )
+                    },
                 ));
             }
             return Ok(Expr::Lit(value as u32));
+        }
+        // A u16 value in a u8 context never narrows silently.
+        if self.is_u16_expr(expr, scope) {
+            return Err(err(
+                expr.line,
+                "this is a u16 value and cannot be used as u8; \
+                 assign it to a u16 variable, use it in a u16 \
+                 expression/comparison, or convert it explicitly \
+                 with u8(...) (keeps the low byte)",
+            ));
         }
         match &expr.kind {
             PyExprKind::Int(_) | PyExprKind::Bool(_) => {
@@ -2601,6 +2974,20 @@ impl Translator {
                     } else {
                         ""
                     }
+                ),
+            ));
+        }
+        if scope.params16.contains(name)
+            || (!scope.params.contains(name)
+                && scope.available.contains(name)
+                && self.vars16.contains(name))
+        {
+            return Err(err(
+                line,
+                format!(
+                    "'{name}' is a u16 variable (0..=65535) and cannot \
+                     be used as u8; convert it with u8({name}) (low \
+                     byte) or use it in a u16 expression/comparison"
                 ),
             ));
         }
@@ -2843,25 +3230,41 @@ impl Translator {
                     }
                     return self.expr(&args[0], scope);
                 }
-                if let Some(params) = self.functions.get(name).cloned() {
+                if name == "u8" {
+                    // u8(x): explicit truncation to the low byte.
+                    // A u8 argument passes through; a constant
+                    // wraps modulo 256.
+                    self.reject_kwargs(kwargs, line, "u8")?;
+                    if args.len() != 1 {
+                        return Err(err(
+                            line,
+                            "u8() takes exactly one argument: u8(contador)",
+                        ));
+                    }
+                    if let Some(value) = const_eval(&args[0]) {
+                        return Ok(Expr::Lit(value.rem_euclid(256) as u32));
+                    }
+                    if self.is_u16_expr(&args[0], scope) {
+                        return Ok(Expr::LowByte(Box::new(
+                            self.expr16(&args[0], scope)?,
+                        )));
+                    }
+                    return self.expr(&args[0], scope);
+                }
+                if let Some(sig) = self.functions.get(name).cloned() {
                     self.reject_kwargs(kwargs, line, "a user function")?;
-                    if params.len() != args.len() {
+                    if sig.return16 {
                         return Err(err(
                             line,
                             format!(
-                                "function '{name}' expects {} argument(s), got {}",
-                                params.len(),
-                                args.len()
+                                "'{name}' returns u16 and cannot be used \
+                                 as u8; assign it to a u16 variable or \
+                                 convert it with u8({name}(...))"
                             ),
                         ));
                     }
-                    for arg in args {
-                        self.reject_list_argument(arg, name, scope)?;
-                    }
-                    let args = args
-                        .iter()
-                        .map(|arg| self.expr(arg, scope))
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let args =
+                        self.translate_call_args(name, &sig, args, line, scope)?;
                     return Ok(Expr::Call { name: name.clone(), args, line });
                 }
                 Err(self.builtin_call_error(name, line, true))
@@ -3021,14 +3424,16 @@ impl Translator {
         if method == "read_u16" {
             return err(
                 line,
-                "read_u16() is not supported: variables are u8 here, \
-                 so use .read() (0..=255)",
+                "read_u16() returns a u16 (0..=1023) and cannot be \
+                 used as u8; assign it to a u16 variable \
+                 (valor = sensor.read_u16()) or use .read() (0..=255)",
             );
         }
         err(
             line,
             format!(
-                "unknown ADC method '.{method}()'; supported: .read() (0..=255)"
+                "unknown ADC method '.{method}()'; supported: .read() \
+                 (0..=255) and .read_u16() (0..=1023)"
             ),
         )
     }
@@ -3224,6 +3629,14 @@ impl Translator {
                 {
                     return Ok(cond);
                 }
+                // Either side u16: compare in 16 bits, the
+                // other side promotes (contador > 255, x < 1000).
+                if self.is_u16_expr(left, scope) || self.is_u16_expr(right, scope)
+                {
+                    let left = self.expr16(left, scope)?;
+                    let right = self.expr16(right, scope)?;
+                    return Ok(Cond::Cmp16(left, op, right));
+                }
                 let left = self.expr(left, scope)?;
                 let right = self.expr(right, scope)?;
                 Ok(Cond::Cmp(left, op, right))
@@ -3240,9 +3653,14 @@ impl Translator {
                     });
                 }
                 // Bare value: `if boton.value():` / `if x:` means
-                // != 0 (and `if not x:` means == 0).
-                let value = self.expr(expr, scope)?;
+                // != 0 (and `if not x:` means == 0). A bare u16
+                // compares both bytes against 0.
                 let op = if negated { CmpOp::Eq } else { CmpOp::Ne };
+                if self.is_u16_expr(expr, scope) {
+                    let value = self.expr16(expr, scope)?;
+                    return Ok(Cond::Cmp16(value, op, Expr16::Lit(0)));
+                }
+                let value = self.expr(expr, scope)?;
                 Ok(Cond::Cmp(value, op, Expr::Lit(0)))
             }
         }
@@ -3744,8 +4162,27 @@ impl Translator {
                 duty: PwmDuty::Literal(duty10),
             });
         }
-        // Runtime value: a u8 expression (variable, ADC reading,
-        // call...). duty_u16(variable) scales the same way: the
+        // Runtime u16 value: duty_u16(contador) scales the
+        // 0..=65535 range (codegen rounds to the nearest 1/256
+        // step). duty_u8 of a u16 is a width error.
+        if self.is_u16_expr(expr, scope) {
+            if !is_u16 {
+                return Err(err(
+                    expr.line,
+                    "duty_u8() takes a u8 (0..=255) but this value \
+                     is u16; use duty_u16(...) for the full \
+                     0..=65535 range, or duty_u8(u8(...)) for the \
+                     low byte",
+                ));
+            }
+            let value = self.expr16(expr, scope)?;
+            return Ok(Stmt::PwmDuty {
+                channel: info.channel,
+                duty: PwmDuty::ScaledU16(value),
+            });
+        }
+        // Runtime u8 value (variable, ADC reading, call...).
+        // duty_u16(u8_variable) scales the same way: the
         // variable is a u8 fraction of full scale.
         let value = self.expr(expr, scope)?;
         Ok(Stmt::PwmDuty {
@@ -3781,8 +4218,9 @@ impl Translator {
                         line,
                         format!(
                             ".freq() is {} Hz, which does not fit in a u8 \
-                             variable; it is known at compile time from \
-                             freq={}",
+                             variable; assign it to a u16 variable \
+                             (f = u16(motor.freq())) or note it is known \
+                             at compile time from freq={}",
                             format_millihz(info.config.freq_actual_millihz),
                             info.config.freq_requested
                         ),
@@ -4054,21 +4492,44 @@ impl Translator {
                 let expr = match expr {
                     None => None,
                     Some(expr) if matches!(expr.kind, PyExprKind::NoneLit) => None,
-                    Some(expr) => {
-                        if matches!(expr.kind, PyExprKind::List(_) | PyExprKind::Tuple(_))
-                            || matches!(&expr.kind, PyExprKind::Name(name)
-                                if self.array_info(name, scope).is_some())
-                            || self.str_operand(expr, scope)?.is_some()
-                        {
-                            return Err(err(
-                                line,
-                                "lists/tuples/strings cannot be returned; \
-                                 keep it at the top level and return one \
-                                 element/character code or a computed u8",
-                            ));
-                        }
-                        Some(self.expr(expr, scope)?)
+                    Some(expr) => Some(expr),
+                };
+                if let Some(expr) = expr {
+                    if matches!(expr.kind, PyExprKind::List(_) | PyExprKind::Tuple(_))
+                        || matches!(&expr.kind, PyExprKind::Name(name)
+                            if self.array_info(name, scope).is_some())
+                        || self.str_operand(expr, scope)?.is_some()
+                    {
+                        return Err(err(
+                            line,
+                            "lists/tuples/strings cannot be returned; \
+                             keep it at the top level and return one \
+                             element/character code or a computed value",
+                        ));
                     }
+                }
+                if scope.return16 {
+                    // u8 values promote into the u16 return.
+                    let expr = match expr {
+                        Some(expr) => Some(self.expr16(expr, scope)?),
+                        None => None,
+                    };
+                    return Ok(vec![Stmt::Return16 { expr, line }]);
+                }
+                if let Some(expr) = expr {
+                    if self.is_u16_expr(expr, scope) {
+                        return Err(err(
+                            line,
+                            "this function returns u8 but the return \
+                             value is u16; annotate it: \
+                             def nombre(...) -> u16: or convert the \
+                             value with u8(...)",
+                        ));
+                    }
+                }
+                let expr = match expr {
+                    Some(expr) => Some(self.expr(expr, scope)?),
+                    None => None,
                 };
                 Ok(vec![Stmt::Return { expr, line }])
             }
@@ -4240,7 +4701,9 @@ impl Translator {
                     return Err(err(
                         line,
                         format!(
-                            "'{name}' is already a u8 variable; use another                              name for the {}", info.kind.name()
+                            "'{name}' is already a {} variable; use another name for the {}",
+                            if self.vars16.contains(name) { "u16" } else { "u8" },
+                            info.kind.name()
                         ),
                     ));
                 }
@@ -4475,10 +4938,51 @@ impl Translator {
             ));
         }
 
-        // Translate the value before marking the name available, so
-        // `x = x + 1` as a first assignment is an undefined error.
+        // Width of the target and the value decide the path:
+        // a u16 value (literal past 255, u16(...), read_u16(),
+        // a u16 variable/function) declares or assigns a u16;
+        // a u8 value promotes into an existing u16; a u16 value
+        // into an existing u8 is an error (convert with u8()).
+        // Translate the value before marking the name available,
+        // so `x = x + 1` as a first assignment is undefined.
+        let target16 = scope.params16.contains(name)
+            || (!scope.params.contains(name) && self.vars16.contains(name));
+        let target_exists =
+            scope.params.contains(name) || self.declared.contains(name);
+        if self.is_u16_expr(expr, scope) {
+            if target_exists && !target16 {
+                return Err(err(
+                    line,
+                    format!(
+                        "'{name}' is a u8 variable and cannot hold a \
+                         u16 value; convert it with u8(...) (low \
+                         byte) or declare it u16 from the start: \
+                         {name} = u16(0)"
+                    ),
+                ));
+            }
+            let value = self.expr16(expr, scope)?;
+            let stmt = if target_exists {
+                Stmt::Assign16 { name: name.to_string(), expr: value }
+            } else {
+                self.declared.insert(name.to_string());
+                self.vars16.insert(name.to_string());
+                Stmt::Let16 { name: name.to_string(), init: Some(value) }
+            };
+            scope.available.insert(name.to_string());
+            return Ok(vec![stmt]);
+        }
+        if target16 {
+            // u8 value promoting into the u16 target.
+            let value = self.expr16(expr, scope)?;
+            scope.available.insert(name.to_string());
+            return Ok(vec![Stmt::Assign16 {
+                name: name.to_string(),
+                expr: value,
+            }]);
+        }
         let value = self.expr(expr, scope)?;
-        let stmt = if scope.params.contains(name) || self.declared.contains(name) {
+        let stmt = if target_exists {
             Stmt::Assign { name: name.to_string(), expr: value }
         } else {
             self.declared.insert(name.to_string());
@@ -4521,6 +5025,15 @@ impl Translator {
                     item.line,
                     "nested lists/tuples are not supported: elements \
                      are single u8 values",
+                ));
+            }
+            if self.is_u16_expr(item, scope) {
+                return Err(err(
+                    item.line,
+                    "list/tuple elements are u8 (0..=255); lists of \
+                     u16 are not supported: store the value in a \
+                     u16 variable, or keep two u8 lists (low/high \
+                     bytes) and combine them",
                 ));
             }
             inits.push(self.expr(item, scope)?);
@@ -4634,8 +5147,9 @@ impl Translator {
             return Err(err(
                 line,
                 format!(
-                    "'{name}' is already a u8 variable; use another \
+                    "'{name}' is already a {} variable; use another \
                      name for the {}",
+                    if self.vars16.contains(name) { "u16" } else { "u8" },
                     kind.name()
                 ),
             ));
@@ -4690,7 +5204,8 @@ impl Translator {
                 return Err(err(
                     line,
                     format!(
-                        "'{name}' is a single u8 variable, not a list"
+                        "'{name}' is a single {} variable, not a list",
+                        if self.vars16.contains(name) { "u16" } else { "u8" }
                     ),
                 ));
             }
@@ -4718,6 +5233,14 @@ impl Translator {
             ));
         }
         let index = self.index_expr(name, info.len, index, scope)?;
+        if self.is_u16_expr(expr, scope) {
+            return Err(err(
+                line,
+                "list elements are u8 (0..=255); lists of u16 are \
+                 not supported: convert with u8(...) (low byte) or \
+                 keep the value in a u16 variable",
+            ));
+        }
         let value = self.expr(expr, scope)?;
         match aug_op {
             None => Ok(vec![Stmt::AssignIndex {
@@ -4832,6 +5355,27 @@ impl Translator {
                 ));
             }
         }
+        for element in &elements {
+            if self.is_u16_expr(element, scope) {
+                return Err(err(
+                    element.line,
+                    "unpacking moves u8 values; assign the u16 value \
+                     on its own line instead: contador = 1000",
+                ));
+            }
+        }
+        for name in names {
+            if scope.params16.contains(name) || self.vars16.contains(name) {
+                return Err(err(
+                    line,
+                    format!(
+                        "'{name}' is u16; unpacking moves u8 values: \
+                         unpack into u8 variables and assign {name} \
+                         separately"
+                    ),
+                ));
+            }
+        }
         // Hidden temporaries, per enclosing function so a call on
         // the right side cannot clobber an earlier element.
         let owner = scope
@@ -4932,6 +5476,21 @@ impl Translator {
         }
         // x += e  ==  x = x + e, built as a synthetic expression so
         // multiplication-by-constant etc. share one code path.
+        // A u16 target computes in 16 bits (u8 values promote);
+        // a u8 target rejects a u16 value.
+        let target16 = scope.params16.contains(name)
+            || (!scope.params.contains(name) && self.vars16.contains(name));
+        if !target16 && self.is_u16_expr(expr, scope) {
+            return Err(err(
+                line,
+                format!(
+                    "'{name}' is a u8 variable and cannot be updated \
+                     with a u16 value; convert it with u8(...) (low \
+                     byte) or declare {name} u16 from the start: \
+                     {name} = u16(0)"
+                ),
+            ));
+        }
         let synthetic = PyExpr {
             kind: PyExprKind::Bin(
                 Box::new(PyExpr {
@@ -4943,6 +5502,13 @@ impl Translator {
             ),
             line,
         };
+        if target16 {
+            let value = self.expr16(&synthetic, scope)?;
+            return Ok(vec![Stmt::Assign16 {
+                name: name.to_string(),
+                expr: value,
+            }]);
+        }
         let value = self.expr(&synthetic, scope)?;
         Ok(vec![Stmt::Assign { name: name.to_string(), expr: value }])
     }
@@ -5085,15 +5651,25 @@ impl Translator {
             // An empty string has no allocation to index; the
             // loop runs zero times, body still translated above
             // so its errors are reported.
+            let element = Expr::Index {
+                name: array_name,
+                index: Box::new(Expr::Var(counter.clone())),
+            };
+            // An existing u16 loop variable receives the u8
+            // element promoted; a fresh one is declared u8 above.
+            let var16 = scope.params16.contains(var)
+                || (!scope.params.contains(var) && self.vars16.contains(var));
             let mut loop_body = if len == 0 {
                 Vec::new()
+            } else if var16 {
+                vec![Stmt::Assign16 {
+                    name: var.to_string(),
+                    expr: Expr16::FromU8(Box::new(element)),
+                }]
             } else {
                 vec![Stmt::Assign {
                     name: var.to_string(),
-                    expr: Expr::Index {
-                        name: array_name,
-                        index: Box::new(Expr::Var(counter.clone())),
-                    },
+                    expr: element,
                 }]
             };
             loop_body.extend(inner_body?);
@@ -5131,9 +5707,79 @@ impl Translator {
                 ));
             }
         };
+        if !(1..=3).contains(&args.len()) {
+            return Err(err(
+                line,
+                "range() takes 1 or 2 arguments: range(5) or range(1, 5)",
+            ));
+        }
+        if args.len() == 3 && const_eval(&args[2]) != Some(1) {
+            return Err(err(
+                args[2].line,
+                "range() step must be 1 (the counter only counts up by 1)",
+            ));
+        }
+        let (start_arg, end_arg) = if args.len() == 1 {
+            (None, &args[0])
+        } else {
+            (Some(&args[0]), &args[1])
+        };
+        // Width: a u16 bound (range(1000), range(contador)) or
+        // an existing u16 loop variable makes a u16 loop. The
+        // one exception is range(256) / range(a, 256) with a
+        // fresh/u8 counter: the u8 ramp that exits on the wrap,
+        // kept byte-identical.
+        let var16 = scope.params16.contains(var)
+            || (!scope.params.contains(var) && self.vars16.contains(var));
+        let var_exists =
+            scope.params.contains(var) || self.declared.contains(var);
+        let end_is_256 = const_eval(end_arg) == Some(256);
+        let bound16 = start_arg.is_some_and(|arg| self.is_u16_expr(arg, scope))
+            || (self.is_u16_expr(end_arg, scope) && !end_is_256);
+        if bound16 || var16 {
+            if var_exists && !var16 {
+                return Err(err(
+                    line,
+                    format!(
+                        "'{var}' is a u8 variable but the range bound \
+                         is u16; use a new loop variable (it becomes \
+                         u16) or convert the bound with u8(...)"
+                    ),
+                ));
+            }
+            if const_eval(end_arg) == Some(65536) {
+                return Err(err(
+                    end_arg.line,
+                    "range(65536) does not fit the u16 bound; count \
+                     with a while instead: while contador < 65535: \
+                     ... contador += 1 (plus the last pass)",
+                ));
+            }
+            let start = match start_arg {
+                Some(arg) => self.expr16(arg, scope)?,
+                None => Expr16::Lit(0),
+            };
+            let end = self.expr16(end_arg, scope)?;
+            if !scope.params.contains(var) {
+                self.declared.insert(var.to_string());
+                self.vars16.insert(var.to_string());
+            }
+            scope.available.insert(var.to_string());
+            scope.active_for.push(var.to_string());
+            scope.loop_depth += 1;
+            let body = self.block(body, scope, false);
+            scope.loop_depth -= 1;
+            scope.active_for.pop();
+            return Ok(vec![Stmt::For16 {
+                var: var.to_string(),
+                start,
+                end,
+                body: body?,
+            }]);
+        }
         // range(256) / range(a, 256): the one bound past u8, for
         // ramps over the whole 0..=255 range. Codegen exits when
-        // the counter wraps; any other 256 is still an error.
+        // the counter wraps.
         let end_expr = |translator: &mut Self, arg: &PyExpr| {
             if const_eval(arg) == Some(256) {
                 Ok(Expr::Lit(256))
@@ -5141,23 +5787,10 @@ impl Translator {
                 translator.expr(arg, scope)
             }
         };
-        let (start, end) = match args.len() {
-            1 => (Expr::Lit(0), end_expr(self, &args[0])?),
-            2 => (self.expr(&args[0], scope)?, end_expr(self, &args[1])?),
-            3 => {
-                if const_eval(&args[2]) != Some(1) {
-                    return Err(err(
-                        args[2].line,
-                        "range() step must be 1 (the counter only counts up by 1)",
-                    ));
-                }
-                (self.expr(&args[0], scope)?, end_expr(self, &args[1])?)
-            }
-            _ => {
-                return Err(err(
-                    line,
-                    "range() takes 1 or 2 arguments: range(5) or range(1, 5)",
-                ));
+        let (start, end) = match start_arg {
+            None => (Expr::Lit(0), end_expr(self, end_arg)?),
+            Some(start_arg) => {
+                (self.expr(start_arg, scope)?, end_expr(self, end_arg)?)
             }
         };
         // The backend auto-declares a fresh counter; a parameter or
@@ -5202,24 +5835,9 @@ impl Translator {
             PyExprKind::Name(name) => {
                 if self.functions.contains_key(name) {
                     self.reject_kwargs(kwargs, line, "a user function")?;
-                    let params = self.functions[name].clone();
-                    for arg in args {
-                        self.reject_list_argument(arg, name, scope)?;
-                    }
-                    if params.len() != args.len() {
-                        return Err(err(
-                            line,
-                            format!(
-                                "function '{name}' expects {} argument(s), got {}",
-                                params.len(),
-                                args.len()
-                            ),
-                        ));
-                    }
-                    let args = args
-                        .iter()
-                        .map(|arg| self.expr(arg, scope))
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let sig = self.functions[name].clone();
+                    let args =
+                        self.translate_call_args(name, &sig, args, line, scope)?;
                     return Ok(vec![Stmt::Call { name: name.clone(), args, line }]);
                 }
                 if matches!(name.as_str(), "sleep" | "sleep_ms" | "sleep_us") {
@@ -5234,7 +5852,7 @@ impl Translator {
                     self.reject_kwargs(kwargs, line, "sleep")?;
                     return self.sleep_stmt(name, args, line, scope);
                 }
-                if matches!(name.as_str(), "len" | "ord" | "chr") {
+                if matches!(name.as_str(), "len" | "ord" | "chr" | "u8" | "u16") {
                     return Err(err(
                         line,
                         format!(
@@ -5294,6 +5912,18 @@ impl Translator {
                 }
                 // ADC read as a statement: convert and discard.
                 if let Some(analog) = self.adc_target(obj, line)? {
+                    if method == "read_u16" {
+                        if !args.is_empty() {
+                            return Err(err(
+                                line,
+                                ".read_u16() takes no arguments",
+                            ));
+                        }
+                        self.register_adc_channel(analog);
+                        return Ok(vec![Stmt::Discard16(Expr16::AdcRead(
+                            analog,
+                        ))]);
+                    }
                     let read = self.adc_read_expr(analog, method, args, line)?;
                     return Ok(vec![Stmt::Discard(read)]);
                 }
@@ -5494,6 +6124,21 @@ impl Translator {
                 line,
                 "sleep_us() only accepts a literal; use sleep_ms(variable)",
             ));
+        }
+        // A u16 duration loops on a hidden u16 counter:
+        // sleep_ms(espera) with espera up to 65535 ms.
+        if self.is_u16_expr(arg, scope) {
+            let end = self.expr16(arg, scope)?;
+            self.declared.insert(SLEEP_COUNTER16.to_string());
+            self.vars16.insert(SLEEP_COUNTER16.to_string());
+            return Ok(vec![Stmt::For16 {
+                var: SLEEP_COUNTER16.to_string(),
+                start: Expr16::Lit(0),
+                end,
+                body: vec![Stmt::Delay {
+                    ms: if kind == "sleep" { 1000 } else { 1 },
+                }],
+            }]);
         }
         let end = self.expr(arg, scope)?;
         self.declared.insert(SLEEP_COUNTER.to_string());
@@ -6246,7 +6891,10 @@ fn collect_own_symbols(module: &mut ModuleData) -> Result<(), String> {
                     && assign_counts.get(name).copied().unwrap_or(0) == 1
                 {
                     if let Some(value) = const_eval(expr) {
-                        if (0..=255).contains(&value) {
+                        // Past 255 it is a u16 constant: substituted
+                        // as a literal, so width rules apply at
+                        // every use (x = LIMITE declares u16).
+                        if (0..=65535).contains(&value) {
                             symbols.insert(name.clone(), Binding::Const(value));
                         }
                     } else if let Some(bytes) = const_string(expr) {
@@ -6591,7 +7239,7 @@ impl<'a> Rewriter<'a> {
                 }
                 Ok(out)
             }
-            PyStmtKind::Def { name, params, body } => {
+            PyStmtKind::Def { name, params, param16, return16, body } => {
                 let mut inner = RwScope {
                     params: params.iter().cloned().collect(),
                     locals: assigned_names(body),
@@ -6612,6 +7260,8 @@ impl<'a> Rewriter<'a> {
                 Ok(vec![make(PyStmtKind::Def {
                     name: new_name,
                     params: params.clone(),
+                    param16: param16.clone(),
+                    return16: *return16,
                     body: self.rewrite_stmts(body, &inner)?,
                 })])
             }
@@ -6631,7 +7281,7 @@ impl<'a> Rewriter<'a> {
                 let mut new_body = Vec::new();
                 for item in body {
                     match &item.kind {
-                        PyStmtKind::Def { name: method, params, body } => {
+                        PyStmtKind::Def { name: method, params, param16, return16, body } => {
                             let mut inner = RwScope {
                                 params: params.iter().cloned().collect(),
                                 locals: assigned_names(body),
@@ -6645,6 +7295,8 @@ impl<'a> Rewriter<'a> {
                                 kind: PyStmtKind::Def {
                                     name: method.clone(),
                                     params: params.clone(),
+                                    param16: param16.clone(),
+                                    return16: *return16,
                                     body: self.rewrite_stmts(body, &inner)?,
                                 },
                                 line: item.line,
@@ -7281,6 +7933,9 @@ fn prune_unreachable(stmts: Vec<PyStmt>) -> Vec<PyStmt> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FieldKind {
     U8,
+    /// `self.total = 1000` / `u16(0)` / `sensor.read_u16()`:
+    /// a u16 field, two bank-0 bytes per instance.
+    U16,
     Pin,
     Adc,
     Pwm,
@@ -7297,6 +7952,8 @@ enum FieldKind {
 #[derive(Clone)]
 struct MethodInfo {
     params: Vec<String>,
+    param16: Vec<bool>,
+    return16: bool,
     body: Vec<PyStmt>,
     line: usize,
     file: String,
@@ -7340,6 +7997,29 @@ struct InstanceInfo {
     canonical: String,
     /// Resolved kind per field name.
     field_kinds: HashMap<String, FieldKind>,
+}
+
+/// Does this expression obviously produce a u16 value, without
+/// a scope? A literal past 255, `u16(...)`, `sensor.read_u16()`,
+/// or arithmetic over those. Used where widths must be decided
+/// before translation (class fields, return inference); the
+/// translator's own width check is the precise one.
+fn expr_is_u16_shape(expr: &PyExpr) -> bool {
+    if let Some(value) = const_eval(expr) {
+        return value > 255;
+    }
+    match &expr.kind {
+        PyExprKind::Call { func, .. } => match &func.kind {
+            PyExprKind::Name(name) => name == "u16",
+            PyExprKind::Attr(_, method) => method == "read_u16",
+            _ => false,
+        },
+        PyExprKind::Bin(left, _, right) => {
+            expr_is_u16_shape(left) || expr_is_u16_shape(right)
+        }
+        PyExprKind::Neg(inner) => expr_is_u16_shape(inner),
+        _ => false,
+    }
 }
 
 fn constructor_kind(expr: &PyExpr) -> Option<FieldKind> {
@@ -7386,7 +8066,7 @@ fn collect_classes(
         let mut methods: Vec<(String, MethodInfo)> = Vec::new();
         for item in body {
             match &item.kind {
-                PyStmtKind::Def { name: method, params, body } => {
+                PyStmtKind::Def { name: method, params, param16, return16, body } => {
                     set_current_file(&item.file);
                     if params.is_empty() {
                         return Err(err(
@@ -7411,6 +8091,8 @@ fn collect_classes(
                         method.clone(),
                         MethodInfo {
                             params: params.clone(),
+                            param16: param16.clone(),
+                            return16: *return16,
                             body: body.clone(),
                             line: item.line,
                             file: item.file.clone(),
@@ -7528,6 +8210,10 @@ fn collect_classes(
                                         ));
                                     }
                                     (kind, None)
+                                } else if expr_is_u16_shape(expr) {
+                                    // self.total = 1000 / u16(0) /
+                                    // sensor.read_u16(): a u16 field.
+                                    (FieldKind::U16, None)
                                 } else if method_name == "__init__"
                                     && matches!(&expr.kind, PyExprKind::Name(name)
                                         if method.params[1..].contains(name))
@@ -7535,7 +8221,23 @@ fn collect_classes(
                                     let PyExprKind::Name(param) = &expr.kind else {
                                         unreachable!()
                                     };
-                                    (FieldKind::Param, Some(param.clone()))
+                                    // An annotated u16 parameter
+                                    // makes a u16 field directly.
+                                    let param_index = method
+                                        .params
+                                        .iter()
+                                        .position(|p| p == param)
+                                        .unwrap_or(0);
+                                    if method
+                                        .param16
+                                        .get(param_index)
+                                        .copied()
+                                        .unwrap_or(false)
+                                    {
+                                        (FieldKind::U16, Some(param.clone()))
+                                    } else {
+                                        (FieldKind::Param, Some(param.clone()))
+                                    }
                                 } else {
                                     (FieldKind::U8, None)
                                 };
@@ -7544,9 +8246,21 @@ fn collect_classes(
                                         let existing = &fields[idx];
                                         let compatible = existing.kind == kind
                                             || (existing.kind == FieldKind::Param
-                                                && kind == FieldKind::U8)
+                                                && matches!(
+                                                    kind,
+                                                    FieldKind::U8 | FieldKind::U16
+                                                ))
+                                            || (matches!(
+                                                existing.kind,
+                                                FieldKind::U8 | FieldKind::U16
+                                            ) && kind == FieldKind::Param)
+                                            // A u16 assignment upgrades
+                                            // a u8 field (and the
+                                            // reverse is promotion).
                                             || (existing.kind == FieldKind::U8
-                                                && kind == FieldKind::Param);
+                                                && kind == FieldKind::U16)
+                                            || (existing.kind == FieldKind::U16
+                                                && kind == FieldKind::U8);
                                         if !compatible {
                                             return Err(err(
                                                 stmt.line,
@@ -7561,7 +8275,18 @@ fn collect_classes(
                                             && kind == FieldKind::Param
                                         {
                                             fields[idx].kind = FieldKind::Param;
-                                            fields[idx].param = param;
+                                            fields[idx].param = param.clone();
+                                        }
+                                        if kind == FieldKind::U16
+                                            && matches!(
+                                                fields[idx].kind,
+                                                FieldKind::U8 | FieldKind::Param
+                                            )
+                                        {
+                                            fields[idx].kind = FieldKind::U16;
+                                            if param.is_some() {
+                                                fields[idx].param = param;
+                                            }
                                         }
                                     }
                                     None => {
@@ -7575,14 +8300,18 @@ fn collect_classes(
                                 }
                             }
                         }
-                        PyStmtKind::AugAssignAttr { obj, attr, .. } => {
+                        PyStmtKind::AugAssignAttr { obj, attr, expr, .. } => {
                             if matches!(&obj.kind, PyExprKind::Name(name) if name == self_name)
                                 && !field_index.contains_key(attr)
                             {
                                 field_index.insert(attr.clone(), fields.len());
                                 fields.push(FieldInfo {
                                     name: attr.clone(),
-                                    kind: FieldKind::U8,
+                                    kind: if expr_is_u16_shape(expr) {
+                                        FieldKind::U16
+                                    } else {
+                                        FieldKind::U8
+                                    },
                                     param: None,
                                 });
                             }
@@ -7746,7 +8475,8 @@ impl Desugar {
         // the instantiation site, not passed in).
         let instance_info = self.instances[&canonical].clone();
         let mut params: Vec<String> = Vec::new();
-        for param in &method_info.params[1..] {
+        let mut param16: Vec<bool> = Vec::new();
+        for (index, param) in method_info.params[1..].iter().enumerate() {
             let consumed = method == "__init__"
                 && class.fields.iter().any(|field| {
                     field.param.as_deref() == Some(param.as_str())
@@ -7765,8 +8495,24 @@ impl Desugar {
                 });
             if !consumed {
                 params.push(param.clone());
+                // Annotated width, or a u16 field fed by this
+                // __init__ parameter (self.total = total with a
+                // u16 argument at the instantiation site).
+                let field16 = method == "__init__"
+                    && class.fields.iter().any(|field| {
+                        field.param.as_deref() == Some(param.as_str())
+                            && matches!(
+                                instance_info.field_kinds.get(&field.name),
+                                Some(FieldKind::U16)
+                            )
+                    });
+                param16.push(
+                    method_info.param16.get(index + 1).copied().unwrap_or(false)
+                        || field16,
+                );
             }
         }
+        let method_return16 = method_info.return16;
         let body = method_info.body.clone();
         let method_line = method_info.line;
         let method_file = method_info.file.clone();
@@ -7782,6 +8528,8 @@ impl Desugar {
             kind: PyStmtKind::Def {
                 name: function_name.clone(),
                 params,
+                param16,
+                return16: method_return16,
                 body,
             },
             line: method_line,
@@ -7821,7 +8569,7 @@ impl Desugar {
                     "class {name} is only allowed at the top level of a file"
                 ),
             )),
-            PyStmtKind::Def { name, params, body } => {
+            PyStmtKind::Def { name, params, param16, return16, body } => {
                 let inner = DsScope {
                     params: params.iter().cloned().collect(),
                     self_instance: None,
@@ -7831,6 +8579,8 @@ impl Desugar {
                 Ok(vec![make(PyStmtKind::Def {
                     name: name.clone(),
                     params: params.clone(),
+                    param16: param16.clone(),
+                    return16: *return16,
                     body: self.desugar_stmts(body, &inner)?,
                 })])
             }
@@ -8122,7 +8872,7 @@ impl Desugar {
                 file: stmt.file.clone(),
             }]);
         }
-        if kind != FieldKind::U8 {
+        if kind != FieldKind::U8 && kind != FieldKind::U16 {
             // Hardware field assignment inside __init__ was
             // already emitted at the instantiation site.
             let in_init = scope.self_instance.as_deref() == Some(instance.as_str());
@@ -8275,7 +9025,18 @@ impl Desugar {
                     });
                 }
                 (Some(field), None) => {
-                    field_kinds.insert(field.name.clone(), FieldKind::U8);
+                    // A u16-shaped argument (literal past 255,
+                    // u16(...), read_u16()) makes the field u16
+                    // for this instance; the generated __init__
+                    // parameter follows (see ensure_method).
+                    let kind = if field.kind == FieldKind::U16
+                        || expr_is_u16_shape(arg)
+                    {
+                        FieldKind::U16
+                    } else {
+                        FieldKind::U8
+                    };
+                    field_kinds.insert(field.name.clone(), kind);
                     init_args.push(self.desugar_expr(arg, scope)?);
                 }
                 (None, Some(_)) => {
@@ -8337,6 +9098,32 @@ impl Desugar {
                         kind: PyStmtKind::Assign {
                             name: format!("{name}__{}", field.name),
                             expr: PyExpr { kind: PyExprKind::Int(0), line },
+                        },
+                        line,
+                        file: stmt.file.clone(),
+                    });
+                }
+                Some(FieldKind::U16) => {
+                    // u16 fields start at 0 too, declared with
+                    // the explicit conversion so the translator
+                    // reserves two bytes before __init__ runs.
+                    out.push(PyStmt {
+                        kind: PyStmtKind::Assign {
+                            name: format!("{name}__{}", field.name),
+                            expr: PyExpr {
+                                kind: PyExprKind::Call {
+                                    func: Box::new(PyExpr {
+                                        kind: PyExprKind::Name("u16".to_string()),
+                                        line,
+                                    }),
+                                    args: vec![PyExpr {
+                                        kind: PyExprKind::Int(0),
+                                        line,
+                                    }],
+                                    kwargs: Vec::new(),
+                                },
+                                line,
+                            },
                         },
                         line,
                         file: stmt.file.clone(),
@@ -8458,6 +9245,7 @@ impl Desugar {
                     let kind =
                         self.field_kind(&instance, attr).unwrap_or(field.kind);
                     if kind != FieldKind::U8
+                        && kind != FieldKind::U16
                         && !matches!(kind, FieldKind::List { .. })
                     {
                         return Err(err(
@@ -8498,7 +9286,7 @@ impl Desugar {
                             let kind = self
                                 .field_kind(&instance, method)
                                 .unwrap_or(field.kind);
-                            if kind != FieldKind::U8 {
+                            if kind != FieldKind::U8 && kind != FieldKind::U16 {
                                 return Err(err(
                                     line,
                                     format!(
@@ -8510,7 +9298,10 @@ impl Desugar {
                             }
                             return Err(err(
                                 line,
-                                format!("field '{method}' is a u8 value, not callable"),
+                                format!(
+                                    "field '{method}' is a {} value, not callable",
+                                    if kind == FieldKind::U16 { "u16" } else { "u8" }
+                                ),
                             ));
                         }
                         let expected = class
@@ -8791,6 +9582,113 @@ fn desugar_classes(stmts: Vec<PyStmt>) -> Result<Vec<PyStmt>, String> {
 }
 
 
+/// Is this expression obviously u16 given the names already
+/// known u16 and the functions known to return u16? Used only
+/// to infer a function's return width when it has no `-> u16`
+/// annotation: `return 1000`, `return contador + 1` and
+/// `return sensor.read_u16()` all make the function return u16.
+fn expr_u16_known(
+    expr: &PyExpr,
+    known: &HashSet<String>,
+    fn_return16: &HashSet<String>,
+) -> bool {
+    if expr_is_u16_shape(expr) {
+        return true;
+    }
+    match &expr.kind {
+        PyExprKind::Name(name) => known.contains(name),
+        PyExprKind::Bin(left, _, right) => {
+            expr_u16_known(left, known, fn_return16)
+                || expr_u16_known(right, known, fn_return16)
+        }
+        PyExprKind::Neg(inner) => expr_u16_known(inner, known, fn_return16),
+        PyExprKind::Call { func, .. } => match &func.kind {
+            PyExprKind::Name(name) => fn_return16.contains(name),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Collect names assigned an obviously-u16 value in a statement
+/// list (recursing into if/while/for, not into defs), until no
+/// new name appears: `x = 1000` then `y = x + 1` marks both.
+fn scan_u16_assignments(
+    stmts: &[PyStmt],
+    known: &mut HashSet<String>,
+    fn_return16: &HashSet<String>,
+) {
+    loop {
+        let before = known.len();
+        scan_u16_assignments_once(stmts, known, fn_return16);
+        if known.len() == before {
+            break;
+        }
+    }
+}
+
+fn scan_u16_assignments_once(
+    stmts: &[PyStmt],
+    known: &mut HashSet<String>,
+    fn_return16: &HashSet<String>,
+) {
+    for stmt in stmts {
+        match &stmt.kind {
+            PyStmtKind::Assign { name, expr } => {
+                if expr_u16_known(expr, known, fn_return16) {
+                    known.insert(name.clone());
+                }
+            }
+            PyStmtKind::For { var, iter, body } => {
+                if let PyExprKind::Call { func, args, .. } = &iter.kind {
+                    if matches!(&func.kind, PyExprKind::Name(n) if n == "range")
+                        && args.iter().any(|arg| {
+                            expr_u16_known(arg, known, fn_return16)
+                                && const_eval(arg) != Some(256)
+                        })
+                    {
+                        known.insert(var.clone());
+                    }
+                }
+                scan_u16_assignments_once(body, known, fn_return16);
+            }
+            PyStmtKind::If { branches, els } => {
+                for (_, body) in branches {
+                    scan_u16_assignments_once(body, known, fn_return16);
+                }
+                scan_u16_assignments_once(els, known, fn_return16);
+            }
+            PyStmtKind::While { body, .. } => {
+                scan_u16_assignments_once(body, known, fn_return16)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Does any return in this body obviously return a u16?
+fn body_returns_u16(
+    stmts: &[PyStmt],
+    known: &HashSet<String>,
+    fn_return16: &HashSet<String>,
+) -> bool {
+    stmts.iter().any(|stmt| match &stmt.kind {
+        PyStmtKind::Return(Some(expr)) => {
+            expr_u16_known(expr, known, fn_return16)
+        }
+        PyStmtKind::If { branches, els } => {
+            branches
+                .iter()
+                .any(|(_, body)| body_returns_u16(body, known, fn_return16))
+                || body_returns_u16(els, known, fn_return16)
+        }
+        PyStmtKind::While { body, .. } | PyStmtKind::For { body, .. } => {
+            body_returns_u16(body, known, fn_return16)
+        }
+        _ => false,
+    })
+}
+
 fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
     let mut translator = Translator {
         functions: HashMap::new(),
@@ -8803,6 +9701,7 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
         pwm_channels: Vec::new(),
         pwm_config: None,
         declared: HashSet::new(),
+        vars16: HashSet::new(),
         imports: Imports::default(),
     };
 
@@ -8814,7 +9713,13 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
     let mut final_imports = Imports::default();
     for stmt in stmts {
         match &stmt.kind {
-            PyStmtKind::Def { name, params, .. } => {
+            PyStmtKind::Def {
+                name,
+                params,
+                param16,
+                return16,
+                ..
+            } => {
                 // Generated names (imported modules, class
                 // methods) carry the reserved prefixes on purpose.
                 if !name.starts_with("__mod_") && !name.starts_with("__cls_") {
@@ -8829,7 +9734,14 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
                         format!("function '{name}' is already defined"),
                     ));
                 }
-                translator.functions.insert(name.clone(), params.clone());
+                translator.functions.insert(
+                    name.clone(),
+                    FnSig {
+                        params: params.clone(),
+                        param16: param16.clone(),
+                        return16: *return16,
+                    },
+                );
                 defs.push(stmt);
             }
             PyStmtKind::Import(import) => final_imports.apply(import, stmt.line)?,
@@ -8837,6 +9749,52 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
         }
     }
     check_recursion(&defs)?;
+
+    // Infer u16 returns for defs without a `-> u16` annotation:
+    // a return of an obviously-u16 value (literal past 255,
+    // u16(...), read_u16(), a u16 global/parameter/local, or a
+    // call to a u16-returning function) makes the function
+    // return u16. Passes repeat so chains of calls resolve.
+    let mut global16 = HashSet::new();
+    scan_u16_assignments(stmts, &mut global16, &HashSet::new());
+    loop {
+        let fn_return16: HashSet<String> = translator
+            .functions
+            .iter()
+            .filter(|(_, sig)| sig.return16)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut changed = false;
+        for stmt in &defs {
+            let PyStmtKind::Def {
+                name,
+                params,
+                param16,
+                body,
+                ..
+            } = &stmt.kind
+            else {
+                unreachable!("defs only holds Def statements")
+            };
+            if translator.functions[name].return16 {
+                continue;
+            }
+            let mut known = global16.clone();
+            for (param, is16) in params.iter().zip(param16) {
+                if *is16 {
+                    known.insert(param.clone());
+                }
+            }
+            scan_u16_assignments(body, &mut known, &fn_return16);
+            if body_returns_u16(body, &known, &fn_return16) {
+                translator.functions.get_mut(name).unwrap().return16 = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 
     let mut globals = HashSet::new();
     collect_globals(stmts, &mut globals);
@@ -8850,6 +9808,8 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
         in_function: false,
         function_name: None,
         params: HashSet::new(),
+        params16: HashSet::new(),
+        return16: false,
         available: HashSet::new(),
         active_for: Vec::new(),
         loop_depth: 0,
@@ -8875,9 +9835,17 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
     let main_pwms = translator.pwms.clone();
     let mut functions = Vec::new();
     for stmt in defs {
-        let PyStmtKind::Def { name, params, body } = &stmt.kind else {
+        let PyStmtKind::Def {
+            name,
+            params,
+            param16,
+            body,
+            ..
+        } = &stmt.kind
+        else {
             unreachable!("defs only holds Def statements")
         };
+        let sig = translator.functions[name].clone();
         translator.pins = main_pins.clone();
         translator.adcs = main_adcs.clone();
         translator.pwms = main_pwms.clone();
@@ -8886,6 +9854,13 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
             in_function: true,
             function_name: Some(name.clone()),
             params: params.iter().cloned().collect(),
+            params16: params
+                .iter()
+                .zip(param16)
+                .filter(|(_, is16)| **is16)
+                .map(|(param, _)| param.clone())
+                .collect(),
+            return16: sig.return16,
             available: globals.clone(),
             active_for: Vec::new(),
             loop_depth: 0,
@@ -8894,6 +9869,8 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
         functions.push(Function {
             name: name.clone(),
             params: params.clone(),
+            param16: param16.clone(),
+            return16: sig.return16,
             body,
             line: stmt.line,
         });

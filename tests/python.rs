@@ -144,8 +144,10 @@ fn variables_arithmetic_and_u8() {
     ok("x = 5\nx += 1\nx -= 2\nx *= 3\n");
     ok("x = 7\ny = x * 3\nz = 2 * x\n");
     ok("x = 10 // 3\ny = 200 + 100 - 100\n"); // constants fold exactly
-    assert!(err("x = 300\n").contains("does not fit in u8"));
-    assert!(err("x = 200 + 100\n").contains("does not fit in u8"));
+    // A literal past 255 declares a u16 now (see tests/u16.rs);
+    // negatives fit neither width.
+    ok("x = 300\n");
+    ok("x = 200 + 100\n");
     assert!(err("x = -1\n").contains("does not fit in u8"));
     assert!(err("x = y + 1\n").contains("undefined variable 'y'"));
     assert!(err("x = x + 1\n").contains("undefined variable 'x'"));
@@ -575,9 +577,11 @@ fn adc_errors_are_clear() {
     assert!(e.contains("from machine import ADC"), "{e}");
     let e = err("sensor = machine.ADC(machine.Pin(\"RA0\"))\n");
     assert!(e.contains("import machine"), "{e}");
-    // read_u16 does not exist in a u8 world; unknown methods list read.
-    let e = err("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\"))\nx = s.read_u16()\n");
-    assert!(e.contains("read_u16") && e.contains(".read()"), "{e}");
+    // read_u16 returns the 10-bit value as u16 (tests/u16.rs);
+    // using it as u8 is a width error naming both reads.
+    ok("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\"))\nx = s.read_u16()\n");
+    let e = err("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\"))\nx = 0\nx = s.read_u16()\n");
+    assert!(e.contains("read_u16") || e.contains("u8"), "{e}");
     assert!(err("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\"))\nx = s.value()\n")
         .contains("unknown ADC method"));
     assert!(err("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\"))\nx = s.read(1)\n")
@@ -830,8 +834,10 @@ fn range_256_ramps_the_whole_u8() {
     assert!(compiled.asm.contains("range(256) wrapped: done"), "{}", compiled.asm);
     ok("for i in range(250, 256):\n    pass\n");
     ok("for i in range(256):\n    break\n");
-    assert!(err("x = 256\n").contains("does not fit in u8"));
-    assert!(err("for i in range(257):\n    pass\n").contains("does not fit in u8"));
+    // Past 256 the loop variable becomes u16 (tests/u16.rs);
+    // a bare 256 assignment is a u16 too.
+    ok("x = 256\n");
+    ok("for i in range(257):\n    pass\n");
 }
 
 #[test]

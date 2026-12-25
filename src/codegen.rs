@@ -28,6 +28,12 @@
 //!   0x7A..=0x7F   PWM duty scaling scratch (shared like the delay:
 //!                 the scaling subroutine never re-enters)
 //!
+//! u16 variables take two contiguous bytes (low, high) in the
+//! variable space; u16 expressions evaluate into temporary pairs
+//! (__tmp0/__tmp1, __tmp2/__tmp3, ...) in the same scratch area,
+//! and a u16 return value travels as low byte in W plus a
+//! dedicated high-byte slot allocated after the scratch blocks.
+//!
 //! Expressions evaluate into W. For `a + b` / `a - b` the left side is
 //! parked in a temporary, the right side is evaluated into W, and one
 //! ADDWF/SUBWF finishes the job. Nested expressions use deeper
@@ -50,7 +56,10 @@
 use std::collections::HashMap;
 
 use crate::asm::{self, Assembler};
-use crate::ast::{BinOp, CmpOp, Cond, Expr, Function, Program, PwmChannel, PwmDuty, Stmt};
+use crate::ast::{
+    BinOp, CallArg, CmpOp, Cond, Expr, Expr16, Function, Program, PwmChannel, PwmDuty,
+    Stmt,
+};
 
 const STATUS: u8 = 0x03;
 const INDF: u8 = 0x00;
@@ -127,8 +136,10 @@ const FN_SCRATCH_SIZE: u8 = 8 + 1 + 4;
 /// Everything codegen needs to know about one user function.
 #[derive(Clone)]
 struct FnInfo {
-    /// (parameter name, slot address) in declaration order.
-    params: Vec<(String, u8)>,
+    /// (parameter name, slot address, is_u16) in declaration
+    /// order. A u16 parameter occupies the slot and the next
+    /// byte (low, high).
+    params: Vec<(String, u8, bool)>,
     level: usize,
     label: String,
 }
@@ -146,6 +157,7 @@ pub fn generate(program: &Program) -> Result<Assembler, String> {
         current_params: HashMap::new(),
         scratch: vec![MAIN_SCRATCH],
         current_level: 0,
+        ret_hi: None,
     };
 
     // Allocate every variable and parameter up front: a call in
@@ -158,9 +170,14 @@ pub fn generate(program: &Program) -> Result<Assembler, String> {
     let levels = call_levels(program);
     for function in &program.functions {
         let mut params = Vec::new();
-        for param in &function.params {
-            let address = gen.alloc_slot()?;
-            params.push((param.clone(), address));
+        for (index, param) in function.params.iter().enumerate() {
+            let is16 = function.param16.get(index).copied().unwrap_or(false);
+            let address = if is16 {
+                gen.alloc_pair(&format!("u16 parameter '{param}'"))?
+            } else {
+                gen.alloc_slot()?
+            };
+            params.push((param.clone(), address, is16));
         }
         gen.alloc_block(&function.body, &function.params)?;
         gen.functions.insert(
@@ -191,6 +208,15 @@ pub fn generate(program: &Program) -> Result<Assembler, String> {
             for_limit_base: base + 9,
             for_limit_count: 4,
         });
+    }
+    // One dedicated slot for the high byte of a u16 return value,
+    // allocated only when some function actually returns u16, so
+    // programs without one keep identical addresses.
+    if program.functions.iter().any(|f| f.return16) {
+        gen.ret_hi = Some(gen.alloc_slot().map_err(|_| {
+            "not enough RAM for the u16 return slot (bank 0 space exhausted)"
+                .to_string()
+        })?);
     }
 
     // Reset vector: jump over the interrupt vector at 0x0004.
@@ -311,10 +337,34 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
             Expr::Call { name, args, .. } => {
                 out.push(name);
                 for arg in args {
-                    in_expr(arg, out);
+                    in_arg(arg, out);
                 }
             }
             Expr::Index { index, .. } => in_expr(index, out),
+            Expr::LowByte(inner) => in_expr16(inner, out),
+            _ => {}
+        }
+    }
+    fn in_arg<'a>(arg: &'a CallArg, out: &mut Vec<&'a str>) {
+        match arg {
+            CallArg::U8(expr) => in_expr(expr, out),
+            CallArg::U16(expr) => in_expr16(expr, out),
+        }
+    }
+    fn in_expr16<'a>(expr: &'a Expr16, out: &mut Vec<&'a str>) {
+        match expr {
+            Expr16::FromU8(inner) => in_expr(inner, out),
+            Expr16::Bin(left, _, right) => {
+                in_expr16(left, out);
+                in_expr16(right, out);
+            }
+            Expr16::MulConst(inner, _) => in_expr16(inner, out),
+            Expr16::Call { name, args, .. } => {
+                out.push(name);
+                for arg in args {
+                    in_arg(arg, out);
+                }
+            }
             _ => {}
         }
     }
@@ -323,6 +373,10 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
             Cond::Cmp(left, _, right) => {
                 in_expr(left, out);
                 in_expr(right, out);
+            }
+            Cond::Cmp16(left, _, right) => {
+                in_expr16(left, out);
+                in_expr16(right, out);
             }
             Cond::And(left, right) | Cond::Or(left, right) => {
                 in_cond(left, out);
@@ -339,6 +393,12 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
                 }
             }
             Stmt::Assign { expr, .. } => in_expr(expr, out),
+            Stmt::Let16 { init, .. } => {
+                if let Some(expr) = init {
+                    in_expr16(expr, out);
+                }
+            }
+            Stmt::Assign16 { expr, .. } => in_expr16(expr, out),
             Stmt::LetArray { inits, .. } | Stmt::AssignArray { inits, .. } => {
                 for init in inits {
                     in_expr(init, out);
@@ -350,7 +410,11 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
                 in_expr(expr, out);
             }
             Stmt::Discard(expr) => in_expr(expr, out),
+            Stmt::Discard16(expr) => in_expr16(expr, out),
             Stmt::PwmDuty { duty: PwmDuty::ScaledU8(expr), .. } => in_expr(expr, out),
+            Stmt::PwmDuty { duty: PwmDuty::ScaledU16(expr), .. } => {
+                in_expr16(expr, out)
+            }
             Stmt::If { cond, then, els } => {
                 in_cond(cond, out);
                 collect_calls(then, out);
@@ -365,15 +429,25 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
                 in_expr(end, out);
                 collect_calls(body, out);
             }
+            Stmt::For16 { start, end, body, .. } => {
+                in_expr16(start, out);
+                in_expr16(end, out);
+                collect_calls(body, out);
+            }
             Stmt::Call { name, args, .. } => {
                 out.push(name);
                 for arg in args {
-                    in_expr(arg, out);
+                    in_arg(arg, out);
                 }
             }
             Stmt::Return { expr, .. } => {
                 if let Some(expr) = expr {
                     in_expr(expr, out);
+                }
+            }
+            Stmt::Return16 { expr, .. } => {
+                if let Some(expr) = expr {
+                    in_expr16(expr, out);
                 }
             }
             _ => {}
@@ -393,10 +467,10 @@ fn format_hz(millihz: u32) -> String {
 
 fn uses_scaled_duty(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|stmt| match stmt {
-        Stmt::PwmDuty { duty: PwmDuty::ScaledU8(_), .. } => true,
+        Stmt::PwmDuty { duty: PwmDuty::ScaledU8(_) | PwmDuty::ScaledU16(_), .. } => true,
         Stmt::If { then, els, .. } => uses_scaled_duty(then) || uses_scaled_duty(els),
         Stmt::While { body, .. } => uses_scaled_duty(body),
-        Stmt::For { body, .. } => uses_scaled_duty(body),
+        Stmt::For { body, .. } | Stmt::For16 { body, .. } => uses_scaled_duty(body),
         _ => false,
     })
 }
@@ -406,7 +480,7 @@ fn uses_delay(stmts: &[Stmt]) -> bool {
         Stmt::Delay { .. } => true,
         Stmt::If { then, els, .. } => uses_delay(then) || uses_delay(els),
         Stmt::While { body, .. } => uses_delay(body),
-        Stmt::For { body, .. } => uses_delay(body),
+        Stmt::For { body, .. } | Stmt::For16 { body, .. } => uses_delay(body),
         _ => false,
     })
 }
@@ -447,6 +521,10 @@ struct Codegen {
     /// Scratch block per call level; index 0 is main.
     scratch: Vec<Scratch>,
     current_level: usize,
+    /// Dedicated slot for the high byte of a u16 return value
+    /// (the low byte travels in W). Allocated only when some
+    /// function returns u16.
+    ret_hi: Option<u8>,
 }
 
 impl Codegen {
@@ -479,6 +557,26 @@ impl Codegen {
                      first, e.g. {name} = [0, 0] or {name} = \"hola\")"
                 )
             })
+    }
+
+    /// Store a u16 temporary pair (lo, hi) into the variable at
+    /// `address` (low byte there, high byte at address + 1).
+    fn store_pair(&mut self, name: &str, address: u8, lo: u8, hi: u8) {
+        let temp_base = self.scratch().temp_base;
+        self.asm.emit(
+            format!("MOVF __tmp{},W ; u16 low", lo - temp_base),
+            asm::movf_w(lo),
+        );
+        self.asm
+            .emit(format!("MOVWF {name} ; u16 low byte"), asm::movwf(address));
+        self.asm.emit(
+            format!("MOVF __tmp{},W ; u16 high", hi - temp_base),
+            asm::movf_w(hi),
+        );
+        self.asm.emit(
+            format!("MOVWF {name}+1 ; u16 high byte"),
+            asm::movwf(address + 1),
+        );
     }
 
     /// Point FSR at `name[index]`: evaluate the index into W at
@@ -517,6 +615,21 @@ impl Codegen {
         Ok(address)
     }
 
+    /// Take two contiguous bank-0 slots (low, high) for a u16
+    /// variable or parameter, with an error that says so.
+    fn alloc_pair(&mut self, what: &str) -> Result<u8, String> {
+        if self.next_var as usize + 1 > LAST_VAR as usize {
+            return Err(format!(
+                "not enough RAM for {what} (2 bytes, u16): bank 0 \
+                 variable space (0x20..=0x5F) is exhausted; use \
+                 fewer variables or shorter lists/strings"
+            ));
+        }
+        let address = self.next_var;
+        self.next_var += 2;
+        Ok(address)
+    }
+
     /// Pre-allocate the global variables a block declares (assignments
     /// and auto-declared for counters), in the preorder emission would
     /// have met them. `params` are the enclosing function's
@@ -529,6 +642,14 @@ impl Codegen {
                         return Err(format!("variable '{name}' is already declared"));
                     }
                     let address = self.alloc_slot()?;
+                    self.vars.insert(name.clone(), address);
+                }
+                Stmt::Let16 { name, .. } => {
+                    if self.vars.contains_key(name) || self.arrays.contains_key(name) {
+                        return Err(format!("variable '{name}' is already declared"));
+                    }
+                    let address =
+                        self.alloc_pair(&format!("u16 variable '{name}'"))?;
                     self.vars.insert(name.clone(), address);
                 }
                 Stmt::LetArray { name, inits } => {
@@ -564,6 +685,17 @@ impl Codegen {
                     }
                     self.alloc_block(body, params)?;
                 }
+                Stmt::For16 { var, body, .. } => {
+                    if !params.contains(var)
+                        && !self.vars.contains_key(var)
+                        && !self.arrays.contains_key(var)
+                    {
+                        let address =
+                            self.alloc_pair(&format!("u16 loop variable '{var}'"))?;
+                        self.vars.insert(var.clone(), address);
+                    }
+                    self.alloc_block(body, params)?;
+                }
                 _ => {}
             }
         }
@@ -575,7 +707,11 @@ impl Codegen {
     /// ends in return).
     fn function(&mut self, function: &Function) -> Result<(), String> {
         let info = self.functions[&function.name].clone();
-        self.current_params = info.params.iter().cloned().collect();
+        self.current_params = info
+            .params
+            .iter()
+            .map(|(name, address, _)| (name.clone(), *address))
+            .collect();
         self.current_level = info.level;
         self.for_depth = 0;
         let saved_loops = std::mem::take(&mut self.loops);
@@ -585,7 +721,19 @@ impl Codegen {
         self.current_params.clear();
         self.current_level = 0;
         result?;
-        if !matches!(function.body.last(), Some(Stmt::Return { .. })) {
+        if !matches!(
+            function.body.last(),
+            Some(Stmt::Return { .. } | Stmt::Return16 { .. })
+        ) {
+            if function.return16 {
+                if let Some(ret_hi) = self.ret_hi {
+                    self.asm.emit(
+                        "CLRF __ret_hi ; fall off the end: return 0 (high byte)"
+                            .to_string(),
+                        asm::clrf(ret_hi),
+                    );
+                }
+            }
             self.asm
                 .emit("MOVLW 0 ; fall off the end: return 0".to_string(), asm::movlw(0));
             self.asm.emit("RETURN".to_string(), asm::return_());
@@ -594,13 +742,17 @@ impl Codegen {
     }
 
     /// Emit a call: evaluate each argument and store it into the
-    /// callee's parameter slot, then CALL. Arguments are evaluated
-    /// left to right at the caller's expression `depth`; a nested
-    /// call inside an argument runs at a deeper call level with its
-    /// own scratch block, and parameter slots are distinct from
-    /// temporaries, so already-stored arguments cannot be clobbered.
-    /// The return value arrives in W.
-    fn call(&mut self, name: &str, args: &[Expr], depth: u8) -> Result<(), String> {
+    /// callee's parameter slot(s), then CALL. Arguments are
+    /// evaluated left to right; `base` is the first scratch
+    /// temporary index the argument evaluation may use (the
+    /// caller's parked operands live below it: u8 parks at
+    /// `__tmp0..base`, u16 parks as pairs below `base`). A nested
+    /// call inside an argument runs at a deeper call level with
+    /// its own scratch block, and parameter slots are distinct
+    /// from temporaries, so already-stored arguments cannot be
+    /// clobbered. The return value arrives in W (plus `__ret_hi`
+    /// for a u16 return).
+    fn call(&mut self, name: &str, args: &[CallArg], base: u8) -> Result<(), String> {
         let info = self
             .functions
             .get(name)
@@ -613,12 +765,43 @@ impl Codegen {
                 args.len()
             ));
         }
-        for (arg, (param, slot)) in args.iter().zip(&info.params) {
-            self.expr(arg, depth)?;
-            self.asm.emit(
-                format!("MOVWF {name}.{param} ; argument"),
-                asm::movwf(*slot),
-            );
+        for (arg, (param, slot, is16)) in args.iter().zip(&info.params) {
+            match arg {
+                CallArg::U8(expr) => {
+                    self.expr(expr, base)?;
+                    self.asm.emit(
+                        format!("MOVWF {name}.{param} ; argument"),
+                        asm::movwf(*slot),
+                    );
+                }
+                CallArg::U16(expr) => {
+                    // Pair depth whose two temporaries start at or
+                    // above `base`, clear of the caller's parks.
+                    let pair_depth = base.div_ceil(2);
+                    let (lo, hi) = self.expr16(expr, pair_depth)?;
+                    self.asm.emit(
+                        format!("MOVF __tmp{},W ; u16 argument low", lo - self.scratch().temp_base),
+                        asm::movf_w(lo),
+                    );
+                    self.asm.emit(
+                        format!("MOVWF {name}.{param} ; argument (low byte)"),
+                        asm::movwf(*slot),
+                    );
+                    if *is16 {
+                        self.asm.emit(
+                            format!(
+                                "MOVF __tmp{},W ; u16 argument high",
+                                hi - self.scratch().temp_base
+                            ),
+                            asm::movf_w(hi),
+                        );
+                        self.asm.emit(
+                            format!("MOVWF {name}.{param}+1 ; argument (high byte)"),
+                            asm::movwf(slot + 1),
+                        );
+                    }
+                }
+            }
         }
         self.asm.call(&info.label);
         Ok(())
@@ -654,6 +837,29 @@ impl Codegen {
                 let address = self.var_address(name)?;
                 self.expr(expr, 0)?;
                 self.asm.emit(format!("MOVWF {name}"), asm::movwf(address));
+                Ok(())
+            }
+            Stmt::Let16 { name, init } => {
+                let address = *self.vars.get(name).ok_or_else(|| {
+                    format!("undefined variable '{name}' (assign it first, e.g. {name} = 0)")
+                })?;
+                match init {
+                    Some(expr) => {
+                        let (lo, hi) = self.expr16(expr, 0)?;
+                        self.store_pair(name, address, lo, hi);
+                    }
+                    None => {
+                        self.asm.emit(format!("CLRF {name} ; u16 low"), asm::clrf(address));
+                        self.asm
+                            .emit(format!("CLRF {name}+1 ; u16 high"), asm::clrf(address + 1));
+                    }
+                }
+                Ok(())
+            }
+            Stmt::Assign16 { name, expr } => {
+                let address = self.var_address(name)?;
+                let (lo, hi) = self.expr16(expr, 0)?;
+                self.store_pair(name, address, lo, hi);
                 Ok(())
             }
             Stmt::LetArray { name, inits } | Stmt::AssignArray { name, inits } => {
@@ -978,6 +1184,68 @@ impl Codegen {
                             asm::movwf(channel.ccpcon_addr()),
                         );
                     }
+                    PwmDuty::ScaledU16(expr) => {
+                        // Scale by the high byte, rounded to the
+                        // nearest 256 (add 128 with carry, unless
+                        // already 0xFFxx), then the u8 scaling:
+                        // 256 duty levels, like duty_u8. A literal
+                        // duty_u16 keeps the full 10-bit duty.
+                        let (lo, hi) = self.expr16(expr, 0)?;
+                        let skip = self.fresh_label("duty_round");
+                        self.asm.emit(
+                            "MOVF __tmp1,W ; duty high byte".to_string(),
+                            asm::movf_w(hi),
+                        );
+                        self.asm.emit(
+                            "SUBLW 255 ; already full scale?".to_string(),
+                            asm::sublw(255),
+                        );
+                        self.asm.emit(
+                            "BTFSC STATUS,Z".to_string(),
+                            asm::btfsc(STATUS, Z_FLAG),
+                        );
+                        self.asm.goto(&skip);
+                        self.asm.emit(
+                            "MOVLW 128 ; round to nearest 256".to_string(),
+                            asm::movlw(128),
+                        );
+                        self.asm.emit(
+                            "ADDWF __tmp0,F".to_string(),
+                            asm::addwf_f(lo),
+                        );
+                        self.asm.emit(
+                            "BTFSC STATUS,C".to_string(),
+                            asm::btfsc(STATUS, C_FLAG),
+                        );
+                        self.asm.emit(
+                            "INCF __tmp1,F".to_string(),
+                            asm::incf_f(hi),
+                        );
+                        self.asm.label(&skip);
+                        self.asm.emit(
+                            "MOVF __tmp1,W ; scaled duty high byte".to_string(),
+                            asm::movf_w(hi),
+                        );
+                        self.asm.call("__pwm_scale_u8");
+                        self.asm.emit(
+                            format!(
+                                "MOVWF {} ; scaled duty 0..=65535 -> CCPRxL",
+                                channel.ccprl_name()
+                            ),
+                            asm::movwf(channel.ccprl_addr()),
+                        );
+                        self.asm.emit(
+                            format!(
+                                "MOVLW 0x{CCP_PWM_MODE:02X} ; {}: PWM mode, duty low bits 00",
+                                channel.ccpcon_name()
+                            ),
+                            asm::movlw(CCP_PWM_MODE),
+                        );
+                        self.asm.emit(
+                            format!("MOVWF {}", channel.ccpcon_name()),
+                            asm::movwf(channel.ccpcon_addr()),
+                        );
+                    }
                     PwmDuty::ScaledU8(expr) => {
                         self.expr(expr, 0)?;
                         self.asm.call("__pwm_scale_u8");
@@ -1029,6 +1297,10 @@ impl Codegen {
                 Ok(())
             }
             Stmt::Discard(expr) => self.expr(expr, 0),
+            Stmt::Discard16(expr) => {
+                self.expr16(expr, 0)?;
+                Ok(())
+            }
             Stmt::If { cond, then, els } => {
                 let else_label = self.fresh_label("else");
                 let end_label = self.fresh_label("endif");
@@ -1155,11 +1427,158 @@ impl Codegen {
                 self.asm.label(&end_label);
                 Ok(())
             }
+            Stmt::For16 { var, start, end, body } => {
+                let scratch = self.scratch();
+                // A u16 loop takes two limit slots (low, high);
+                // for_depth counts slots, so a u8 loop nested
+                // inside lands past both and vice versa.
+                if self.for_depth + 2 > scratch.for_limit_count {
+                    return Err(format!(
+                        "for loops nested too deeply (max {} limit slots{}; \
+                         a u16 for takes two)",
+                        scratch.for_limit_count,
+                        if self.current_level == 0 {
+                            ""
+                        } else {
+                            " inside a function"
+                        }
+                    ));
+                }
+                let address = self.var_address(var)?;
+                let depth = self.for_depth;
+                let limit_lo = scratch.for_limit_base + depth as u8;
+                let limit_hi = limit_lo + 1;
+                // Bound evaluated once, like the u8 for.
+                let (lo, hi) = self.expr16(end, 0)?;
+                self.asm.emit(
+                    "MOVF __tmp0,W ; u16 for bound low".to_string(),
+                    asm::movf_w(lo),
+                );
+                self.asm.emit(
+                    format!("MOVWF __for_limit{depth} ; for bound, evaluated once"),
+                    asm::movwf(limit_lo),
+                );
+                self.asm.emit(
+                    "MOVF __tmp1,W ; u16 for bound high".to_string(),
+                    asm::movf_w(hi),
+                );
+                self.asm.emit(
+                    format!("MOVWF __for_limit{} ; for bound high", depth + 1),
+                    asm::movwf(limit_hi),
+                );
+                let (lo, hi) = self.expr16(start, 0)?;
+                self.store_pair(var, address, lo, hi);
+
+                let start_label = self.fresh_label("for16");
+                let end_label = self.fresh_label("endfor16");
+                let body_label = self.fresh_label("for16_body");
+                let lo_label = self.fresh_label("for16_lo");
+                self.asm.label(&start_label);
+                // Test var < bound, high byte first.
+                self.asm.emit(
+                    format!("MOVF __for_limit{},W", depth + 1),
+                    asm::movf_w(limit_hi),
+                );
+                self.asm.emit(
+                    format!("SUBWF {var}+1,W ; var high - bound high"),
+                    asm::subwf_w(address + 1),
+                );
+                self.asm.emit(
+                    "BTFSS STATUS,C ; var high < bound high: run".to_string(),
+                    asm::btfss(STATUS, C_FLAG),
+                );
+                self.asm.goto(&body_label);
+                self.asm.emit(
+                    "BTFSC STATUS,Z ; high bytes equal: compare low".to_string(),
+                    asm::btfsc(STATUS, Z_FLAG),
+                );
+                self.asm.goto(&lo_label);
+                self.asm.goto(&end_label);
+                self.asm.label(&lo_label);
+                self.asm.emit(
+                    format!("MOVF __for_limit{depth},W"),
+                    asm::movf_w(limit_lo),
+                );
+                self.asm.emit(
+                    format!("SUBWF {var},W ; var low - bound low"),
+                    asm::subwf_w(address),
+                );
+                self.asm.emit(
+                    "BTFSS STATUS,C ; var low < bound low: run".to_string(),
+                    asm::btfss(STATUS, C_FLAG),
+                );
+                self.asm.goto(&body_label);
+                self.asm.goto(&end_label);
+                self.asm.label(&body_label);
+                self.asm.emit("NOP ; u16 for body".to_string(), asm::nop());
+
+                let continue_label = self.fresh_label("for16_next");
+                self.loops.push(LoopLabels {
+                    break_label: end_label.clone(),
+                    continue_label: continue_label.clone(),
+                    continue_used: false,
+                });
+                self.for_depth += 2;
+                let body_result = self.block(body);
+                self.for_depth -= 2;
+                let loop_labels = self.loops.pop().expect("loop just pushed");
+                body_result?;
+
+                if loop_labels.continue_used {
+                    self.asm.label(&continue_label);
+                }
+                // 16-bit increment: carry into the high byte when
+                // the low byte wraps 255 -> 0 (INCF sets Z then).
+                self.asm
+                    .emit(format!("INCF {var},F ; u16 counter low"), asm::incf_f(address));
+                self.asm.emit(
+                    "BTFSC STATUS,Z ; low byte wrapped?".to_string(),
+                    asm::btfsc(STATUS, Z_FLAG),
+                );
+                self.asm.emit(
+                    format!("INCF {var}+1,F ; u16 counter high"),
+                    asm::incf_f(address + 1),
+                );
+                self.asm.goto(&start_label);
+                self.asm.label(&end_label);
+                Ok(())
+            }
             Stmt::Call { name, args, .. } => self.call(name, args, 0),
             Stmt::Return { expr, .. } => {
                 match expr {
                     Some(expr) => self.expr(expr, 0)?,
                     None => {
+                        self.asm.emit("MOVLW 0".to_string(), asm::movlw(0));
+                    }
+                }
+                self.asm.emit("RETURN".to_string(), asm::return_());
+                Ok(())
+            }
+            Stmt::Return16 { expr, .. } => {
+                let ret_hi = self.ret_hi.ok_or_else(|| {
+                    "u16 return in a program with no u16 function".to_string()
+                })?;
+                match expr {
+                    Some(expr) => {
+                        let (lo, hi) = self.expr16(expr, 0)?;
+                        self.asm.emit(
+                            "MOVF __tmp1,W ; u16 return high".to_string(),
+                            asm::movf_w(hi),
+                        );
+                        self.asm.emit(
+                            "MOVWF __ret_hi".to_string(),
+                            asm::movwf(ret_hi),
+                        );
+                        self.asm.emit(
+                            "MOVF __tmp0,W ; u16 return low".to_string(),
+                            asm::movf_w(lo),
+                        );
+                    }
+                    None => {
+                        self.asm.emit(
+                            "CLRF __ret_hi ; return 0 (high byte)".to_string(),
+                            asm::clrf(ret_hi),
+                        );
                         self.asm.emit("MOVLW 0".to_string(), asm::movlw(0));
                     }
                 }
@@ -1304,12 +1723,288 @@ impl Codegen {
                 Ok(())
             }
             // The return value arrives in W, exactly where an
-            // expression result belongs. Arguments evaluate at this
-            // depth; the callee runs at a deeper call level with
-            // its own scratch, so a value parked in this level's
-            // temporaries or __cmp survives the call.
+            // expression result belongs. Arguments evaluate above
+            // this depth's parked temporaries; the callee runs at
+            // a deeper call level with its own scratch, so a value
+            // parked in this level's temporaries or __cmp survives
+            // the call.
             Expr::Call { name, args, .. } => self.call(name, args, depth),
+            Expr::LowByte(inner) => {
+                // u8(x): evaluate the u16 value into a pair clear
+                // of this depth's parked temporaries, keep low.
+                let (lo, _hi) = self.expr16(inner, depth.div_ceil(2))?;
+                self.asm.emit(
+                    format!(
+                        "MOVF __tmp{},W ; u8() low byte",
+                        lo - self.scratch().temp_base
+                    ),
+                    asm::movf_w(lo),
+                );
+                Ok(())
+            }
         }
+    }
+
+    /// Evaluate a u16 expression into the temporary pair at
+    /// `pair_depth` (two scratch bytes: low, high) and return
+    /// their addresses. Nested u16 operations use deeper pairs;
+    /// a u8 subexpression inside evaluates above the pair, so
+    /// parked pairs below are never clobbered. Addition and
+    /// subtraction propagate carry/borrow between the bytes and
+    /// wrap modulo 65536.
+    fn expr16(&mut self, expr: &Expr16, pair_depth: u8) -> Result<(u8, u8), String> {
+        let scratch = self.scratch();
+        if 2 * pair_depth + 1 >= scratch.temp_count {
+            return Err("u16 expression nested too deeply".to_string());
+        }
+        let lo = scratch.temp_base + 2 * pair_depth;
+        let hi = lo + 1;
+        let lo_name = format!("__tmp{}", 2 * pair_depth);
+        let hi_name = format!("__tmp{}", 2 * pair_depth + 1);
+        match expr {
+            Expr16::Lit(value) => {
+                self.asm.emit(
+                    format!("MOVLW {} ; u16 {value} low", value & 0xFF),
+                    asm::movlw((value & 0xFF) as u8),
+                );
+                self.asm.emit(format!("MOVWF {lo_name}"), asm::movwf(lo));
+                if value >> 8 == 0 {
+                    self.asm.emit(format!("CLRF {hi_name} ; u16 high"), asm::clrf(hi));
+                } else {
+                    self.asm.emit(
+                        format!("MOVLW {} ; u16 {value} high", value >> 8),
+                        asm::movlw((value >> 8) as u8),
+                    );
+                    self.asm.emit(format!("MOVWF {hi_name}"), asm::movwf(hi));
+                }
+                Ok((lo, hi))
+            }
+            Expr16::Var(name) => {
+                let address = self.var_address(name)?;
+                self.asm
+                    .emit(format!("MOVF {name},W ; u16 low"), asm::movf_w(address));
+                self.asm.emit(format!("MOVWF {lo_name}"), asm::movwf(lo));
+                self.asm.emit(
+                    format!("MOVF {name}+1,W ; u16 high"),
+                    asm::movf_w(address + 1),
+                );
+                self.asm.emit(format!("MOVWF {hi_name}"), asm::movwf(hi));
+                Ok((lo, hi))
+            }
+            Expr16::FromU8(inner) => {
+                // The u8 expression parks its own operands at
+                // temporaries from 2*pair_depth+2 up, above this
+                // pair and every enclosing pair.
+                self.expr(inner, 2 * pair_depth + 2)?;
+                self.asm.emit(
+                    format!("MOVWF {lo_name} ; promoted u8 low"),
+                    asm::movwf(lo),
+                );
+                self.asm
+                    .emit(format!("CLRF {hi_name} ; promoted u8 high"), asm::clrf(hi));
+                Ok((lo, hi))
+            }
+            Expr16::AdcRead(pin) => {
+                // Same conversion as the u8 read (ADFM = 0, left
+                // justified): ADRESH holds value bits 9..2 and
+                // ADRESL (bank 1) bits 7..6 hold value bits 1..0.
+                // Rebuild value = (ADRESH << 2) | (ADRESL >> 6).
+                let adcon0 = ADCON0_BASE | (pin.channel << 3);
+                self.asm.emit(
+                    format!(
+                        "MOVLW 0x{adcon0:02X} ; ADCON0: AN{} ({}), Fosc/8, ADON=1",
+                        pin.channel, pin.name
+                    ),
+                    asm::movlw(adcon0),
+                );
+                self.asm
+                    .emit("MOVWF ADCON0".to_string(), asm::movwf(ADCON0));
+                self.asm.emit(
+                    "MOVLW 7 ; acquisition ~20 us".to_string(),
+                    asm::movlw(7),
+                );
+                self.asm.emit(
+                    "MOVWF __adc_acq".to_string(),
+                    asm::movwf(DELAY_INNER),
+                );
+                let acq_label = self.fresh_label("adc_acq");
+                self.asm.label(&acq_label);
+                self.asm.emit(
+                    "DECFSZ __adc_acq,F".to_string(),
+                    asm::decfsz_f(DELAY_INNER),
+                );
+                self.asm.goto(&acq_label);
+                self.asm.emit(
+                    "BSF ADCON0,GO/DONE ; start conversion".to_string(),
+                    asm::bsf(ADCON0, GO_DONE),
+                );
+                let wait_label = self.fresh_label("adc_wait");
+                self.asm.label(&wait_label);
+                self.asm.emit(
+                    "BTFSC ADCON0,GO/DONE ; still converting?".to_string(),
+                    asm::btfsc(ADCON0, GO_DONE),
+                );
+                self.asm.goto(&wait_label);
+                // Low byte: ADRESH << 2 (bits 9..2 -> 7..0).
+                self.asm.emit(
+                    "MOVF ADRESH,W ; ADC bits 9..2".to_string(),
+                    asm::movf_w(ADRESH),
+                );
+                self.asm.emit(format!("MOVWF {lo_name}"), asm::movwf(lo));
+                for _ in 0..2 {
+                    self.asm
+                        .emit("BCF STATUS,C".to_string(), asm::bcf(STATUS, C_FLAG));
+                    self.asm.emit(
+                        format!("RLF {lo_name},F ; ADRESH << 2"),
+                        asm::rlf_f(lo),
+                    );
+                }
+                // Low two bits from ADRESL (bank 1, same f as
+                // ADRESH with RP0 = 1), shifted down into the
+                // scratch high byte, then OR-ed in.
+                self.asm
+                    .emit("BSF STATUS,RP0 ; ADRESL is in bank 1".to_string(), asm::bsf(STATUS, RP0));
+                self.asm.emit(
+                    "MOVF ADRESL,W ; ADC bits 1..0 in bits 7..6".to_string(),
+                    asm::movf_w(ADRESH),
+                );
+                self.asm
+                    .emit("BCF STATUS,RP0".to_string(), asm::bcf(STATUS, RP0));
+                self.asm.emit(format!("MOVWF {hi_name}"), asm::movwf(hi));
+                for _ in 0..6 {
+                    self.asm
+                        .emit("BCF STATUS,C".to_string(), asm::bcf(STATUS, C_FLAG));
+                    self.asm.emit(
+                        format!("RRF {hi_name},F ; ADRESL >> 6"),
+                        asm::rrf_f(hi),
+                    );
+                }
+                self.asm.emit(
+                    format!("MOVF {hi_name},W"),
+                    asm::movf_w(hi),
+                );
+                self.asm.emit(
+                    format!("IORWF {lo_name},F ; read_u16 low byte (0..=1023)"),
+                    asm::iorwf_f(lo),
+                );
+                // High byte: ADRESH >> 6 (bits 9..8).
+                self.asm.emit(
+                    "MOVF ADRESH,W".to_string(),
+                    asm::movf_w(ADRESH),
+                );
+                self.asm.emit(format!("MOVWF {hi_name}"), asm::movwf(hi));
+                for _ in 0..6 {
+                    self.asm
+                        .emit("BCF STATUS,C".to_string(), asm::bcf(STATUS, C_FLAG));
+                    self.asm.emit(
+                        format!("RRF {hi_name},F ; ADRESH >> 6"),
+                        asm::rrf_f(hi),
+                    );
+                }
+                Ok((lo, hi))
+            }
+            Expr16::Bin(left, op, right) => {
+                let (left_lo, left_hi) = self.expr16(left, pair_depth)?;
+                let (right_lo, right_hi) = self.expr16(right, pair_depth + 1)?;
+                match op {
+                    BinOp::Add => {
+                        self.add_pair(left_lo, left_hi, right_lo, right_hi);
+                    }
+                    BinOp::Sub => {
+                        // Low byte first; borrow (C = 0) decrements
+                        // the high byte before its subtraction.
+                        self.asm.emit(
+                            format!(
+                                "MOVF __tmp{},W",
+                                right_lo - scratch.temp_base
+                            ),
+                            asm::movf_w(right_lo),
+                        );
+                        self.asm.emit(
+                            format!("SUBWF {lo_name},F ; u16 low - low"),
+                            asm::subwf_f(left_lo),
+                        );
+                        self.asm.emit(
+                            "BTFSS STATUS,C ; borrow from high byte?".to_string(),
+                            asm::btfss(STATUS, C_FLAG),
+                        );
+                        self.asm.emit(
+                            format!("DECF {hi_name},F"),
+                            asm::decf_f(left_hi),
+                        );
+                        self.asm.emit(
+                            format!(
+                                "MOVF __tmp{},W",
+                                right_hi - scratch.temp_base
+                            ),
+                            asm::movf_w(right_hi),
+                        );
+                        self.asm.emit(
+                            format!("SUBWF {hi_name},F ; u16 high - high"),
+                            asm::subwf_f(left_hi),
+                        );
+                    }
+                }
+                Ok((lo, hi))
+            }
+            Expr16::MulConst(inner, factor) => {
+                // Operand evaluated once into the deeper pair;
+                // result accumulates it `factor` times.
+                let (src_lo, src_hi) = self.expr16(inner, pair_depth + 1)?;
+                self.asm.emit(format!("CLRF {lo_name} ; u16 product low"), asm::clrf(lo));
+                self.asm.emit(format!("CLRF {hi_name} ; u16 product high"), asm::clrf(hi));
+                for _ in 0..*factor {
+                    self.add_pair(lo, hi, src_lo, src_hi);
+                }
+                Ok((lo, hi))
+            }
+            Expr16::Call { name, args, .. } => {
+                self.call(name, args, 2 * pair_depth)?;
+                let ret_hi = self.ret_hi.ok_or_else(|| {
+                    "u16 call in a program with no u16 function".to_string()
+                })?;
+                self.asm.emit(
+                    format!("MOVWF {lo_name} ; u16 return low"),
+                    asm::movwf(lo),
+                );
+                self.asm.emit(
+                    "MOVF __ret_hi,W ; u16 return high".to_string(),
+                    asm::movf_w(ret_hi),
+                );
+                self.asm.emit(format!("MOVWF {hi_name}"), asm::movwf(hi));
+                Ok((lo, hi))
+            }
+        }
+    }
+
+    /// dst pair += src pair, with carry from low to high.
+    /// INCF does not touch C, so the carry test stays valid.
+    fn add_pair(&mut self, dst_lo: u8, dst_hi: u8, src_lo: u8, src_hi: u8) {
+        let temp_base = self.scratch().temp_base;
+        self.asm.emit(
+            format!("MOVF __tmp{},W", src_lo - temp_base),
+            asm::movf_w(src_lo),
+        );
+        self.asm.emit(
+            format!("ADDWF __tmp{},F ; u16 low + low", dst_lo - temp_base),
+            asm::addwf_f(dst_lo),
+        );
+        self.asm.emit(
+            "BTFSC STATUS,C ; carry into high byte".to_string(),
+            asm::btfsc(STATUS, C_FLAG),
+        );
+        self.asm.emit(
+            format!("INCF __tmp{},F", dst_hi - temp_base),
+            asm::incf_f(dst_hi),
+        );
+        self.asm.emit(
+            format!("MOVF __tmp{},W", src_hi - temp_base),
+            asm::movf_w(src_hi),
+        );
+        self.asm.emit(
+            format!("ADDWF __tmp{},F ; u16 high + high", dst_hi - temp_base),
+            asm::addwf_f(dst_hi),
+        );
     }
 
     /// Emit code that jumps to `false_label` when the condition is false
@@ -1352,6 +2047,9 @@ impl Codegen {
                 self.asm.emit("NOP ; or short-circuit".to_string(), asm::nop());
                 Ok(())
             }
+            Cond::Cmp16(left, op, right) => {
+                self.jump_if_false_cmp16(left, *op, right, false_label)
+            }
             Cond::Cmp(left, op, right) => {
                 let cmp = self.scratch().cmp;
                 self.expr(left, 0)?;
@@ -1391,6 +2089,118 @@ impl Codegen {
         }
     }
 
+    /// Jump to `false_label` when a 16-bit comparison is false.
+    /// High bytes decide first; only equal high bytes fall
+    /// through to the low-byte comparison. `>`/`<=` swap the
+    /// operands into `<`/`>=`. Each byte comparison is
+    /// `SUBWF` (left - right): Z = equal, C = left >= right.
+    fn jump_if_false_cmp16(
+        &mut self,
+        left: &Expr16,
+        op: CmpOp,
+        right: &Expr16,
+        false_label: &str,
+    ) -> Result<(), String> {
+        let (left, op, right) = match op {
+            CmpOp::Gt => (right, CmpOp::Lt, left),
+            CmpOp::Le => (right, CmpOp::Ge, left),
+            _ => (left, op, right),
+        };
+        let (a_lo, a_hi) = self.expr16(left, 0)?;
+        let (b_lo, b_hi) = self.expr16(right, 1)?;
+        // Compare one byte pair: W = b, SUBWF a,W leaves
+        // a - b in the flags (Z equal, C a >= b).
+        let compare_byte = |gen: &mut Self, a: u8, b: u8, what: &str| {
+            let temp_base = gen.scratch().temp_base;
+            gen.asm.emit(
+                format!("MOVF __tmp{},W", b - temp_base),
+                asm::movf_w(b),
+            );
+            gen.asm.emit(
+                format!("SUBWF __tmp{},W ; u16 compare {what}", a - temp_base),
+                asm::subwf_w(a),
+            );
+        };
+        match op {
+            CmpOp::Eq => {
+                compare_byte(self, a_hi, b_hi, "high");
+                self.skip_jump_if_bit(STATUS, Z_FLAG, true, false_label);
+                compare_byte(self, a_lo, b_lo, "low");
+                self.skip_jump_if_bit(STATUS, Z_FLAG, true, false_label);
+            }
+            CmpOp::Ne => {
+                let lo_label = self.fresh_label("cmp16_lo");
+                let ok_label = self.fresh_label("cmp16_ok");
+                compare_byte(self, a_hi, b_hi, "high");
+                // High bytes differ: not equal, done. Equal:
+                // the low bytes decide.
+                self.asm.emit(
+                    "BTFSC STATUS,Z".to_string(),
+                    asm::btfsc(STATUS, Z_FLAG),
+                );
+                self.asm.goto(&lo_label);
+                self.asm.goto(&ok_label);
+                self.asm.label(&lo_label);
+                compare_byte(self, a_lo, b_lo, "low");
+                self.asm.emit(
+                    "BTFSC STATUS,Z".to_string(),
+                    asm::btfsc(STATUS, Z_FLAG),
+                );
+                self.asm.goto(false_label);
+                self.asm.label(&ok_label);
+                self.asm.emit("NOP ; u16 != ok".to_string(), asm::nop());
+            }
+            CmpOp::Lt => {
+                let lo_label = self.fresh_label("cmp16_lo");
+                let ok_label = self.fresh_label("cmp16_ok");
+                compare_byte(self, a_hi, b_hi, "high");
+                // a_hi < b_hi (C = 0): true. a_hi > b_hi
+                // (C = 1, Z = 0): false. Equal: low decides.
+                self.asm.emit(
+                    "BTFSS STATUS,C".to_string(),
+                    asm::btfss(STATUS, C_FLAG),
+                );
+                self.asm.goto(&ok_label);
+                self.asm.emit(
+                    "BTFSC STATUS,Z".to_string(),
+                    asm::btfsc(STATUS, Z_FLAG),
+                );
+                self.asm.goto(&lo_label);
+                self.asm.goto(false_label);
+                self.asm.label(&lo_label);
+                compare_byte(self, a_lo, b_lo, "low");
+                self.skip_jump_if_bit(STATUS, C_FLAG, false, false_label);
+                self.asm.label(&ok_label);
+                self.asm.emit("NOP ; u16 < ok".to_string(), asm::nop());
+            }
+            CmpOp::Ge => {
+                let lo_label = self.fresh_label("cmp16_lo");
+                let ok_label = self.fresh_label("cmp16_ok");
+                compare_byte(self, a_hi, b_hi, "high");
+                // Equal high bytes: low decides. a_hi > b_hi
+                // (C = 1, Z = 0): true. a_hi < b_hi: false.
+                self.asm.emit(
+                    "BTFSC STATUS,Z".to_string(),
+                    asm::btfsc(STATUS, Z_FLAG),
+                );
+                self.asm.goto(&lo_label);
+                self.asm.emit(
+                    "BTFSS STATUS,C".to_string(),
+                    asm::btfss(STATUS, C_FLAG),
+                );
+                self.asm.goto(false_label);
+                self.asm.goto(&ok_label);
+                self.asm.label(&lo_label);
+                compare_byte(self, a_lo, b_lo, "low");
+                self.skip_jump_if_bit(STATUS, C_FLAG, true, false_label);
+                self.asm.label(&ok_label);
+                self.asm.emit("NOP ; u16 >= ok".to_string(), asm::nop());
+            }
+            CmpOp::Gt | CmpOp::Le => unreachable!("swapped above"),
+        }
+        Ok(())
+    }
+
     /// Emit code that jumps to `true_label` when the condition is
     /// true and falls through when it is false. The dual of
     /// `jump_if_false`, used for the left side of `or` (and nested
@@ -1416,6 +2226,20 @@ impl Codegen {
                 };
                 self.jump_if_false(
                     &Cond::Cmp(left.clone(), inverted, right.clone()),
+                    true_label,
+                )
+            }
+            Cond::Cmp16(left, op, right) => {
+                let inverted = match op {
+                    CmpOp::Eq => CmpOp::Ne,
+                    CmpOp::Ne => CmpOp::Eq,
+                    CmpOp::Lt => CmpOp::Ge,
+                    CmpOp::Ge => CmpOp::Lt,
+                    CmpOp::Gt => CmpOp::Le,
+                    CmpOp::Le => CmpOp::Gt,
+                };
+                self.jump_if_false(
+                    &Cond::Cmp16(left.clone(), inverted, right.clone()),
                     true_label,
                 )
             }
