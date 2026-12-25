@@ -2,11 +2,11 @@
 //! syntax the compiler accepts, with clear line-numbered errors
 //! for everything outside the subset.
 
-use pic_compiler::compile;
+use micropyc::compile;
 
 const HEADER: &str = "from machine import Pin\nimport time\n\n";
 
-fn ok(source: &str) -> pic_compiler::Compiled {
+fn ok(source: &str) -> micropyc::Compiled {
     compile(source).unwrap_or_else(|err| panic!("should compile: {err}\n{source}"))
 }
 

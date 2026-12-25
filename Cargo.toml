@@ -1,14 +1,14 @@
 [package]
-name = "pic-compiler"
+name = "micropyc"
 version = "0.1.0"
 edition = "2021"
-description = "Compiles Python/MicroPython-style code to PIC16F877A machine code, written in Rust to learn compilers and Rust."
+description = "MicroPython-style compiler for PIC microcontrollers (PIC16F877A), written in Rust."
 license = "MIT"
-default-run = "pic-compiler"
+default-run = "micropyc"
 
 [dependencies]
 # None on purpose: std only, so `cargo test` works offline.
 
 [[bin]]
-name = "pic-ide"
-path = "src/bin/ide.rs"
+name = "micropyc-ide"
+path = "src/bin/micropyc-ide.rs"

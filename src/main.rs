@@ -8,8 +8,15 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && matches!(args[1].as_str(), "-h" | "--help") {
+        println!("micropyc — MicroPython-style compiler for PIC microcontrollers");
+        println!("usage: micropyc <file.py>");
+        println!("Compiles Python/MicroPython-style source to PIC16F877A .asm + .hex");
+        println!("next to the source file. For the local IDE: micropyc-ide");
+        return ExitCode::SUCCESS;
+    }
     if args.len() != 2 {
-        eprintln!("usage: pic-compiler <file.py>");
+        eprintln!("usage: micropyc <file.py>");
         return ExitCode::FAILURE;
     }
     let source_path = PathBuf::from(&args[1]);
@@ -28,7 +35,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let compiled = match pic_compiler::compile(&source) {
+    let compiled = match micropyc::compile(&source) {
         Ok(compiled) => compiled,
         Err(err) => {
             eprintln!("error: {err}");

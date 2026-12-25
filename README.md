@@ -1,5 +1,6 @@
-# pic-compiler
+# micropyc
 
+**micropyc** — *a MicroPython-style compiler for PIC microcontrollers.*
 Compila código estilo **Python / MicroPython** directo a código máquina
 de **PIC16F877A** (palabras de instrucción de 14 bits) y produce un
 archivo **Intel HEX** listo para grabar. Sin herramientas externas: no
@@ -13,6 +14,9 @@ Es un **compilador** que acepta un subconjunto de Python con la forma
 de MicroPython (`from machine import Pin`, `led.on()`,
 `time.sleep(0.5)`) y lo traduce a `.hex` en tu computadora. No hay
 REPL ni consola en el chip: escribes, compilas, grabas.
+
+> micropyc no está afiliado al proyecto MicroPython oficial; solo toma
+> prestada la forma de su sintaxis.
 
 ```python
 from machine import Pin
@@ -35,9 +39,11 @@ El pipeline es el clásico:
 lexer -> parser -> AST -> codegen -> Intel HEX
 ```
 
-> Nota histórica: el proyecto nació con una sintaxis propia estilo
-> BDFD (`$funcion[campo;campo]`); se retiró el 2026-12-24 para enfocar
-> el desarrollo solo en la sintaxis estilo MicroPython.
+> Nota histórica: el proyecto nació como **pic-compiler**, con una
+> sintaxis propia estilo BDFD (`$funcion[campo;campo]`); esa sintaxis se
+> retiró y el proyecto se renombró a **micropyc** el 2026-12-24, para
+> enfocar el desarrollo solo en la sintaxis estilo MicroPython. (El
+> repositorio en GitHub aún se llama `pic-compiler`.)
 
 ## Cómo correrlo
 
@@ -45,6 +51,9 @@ lexer -> parser -> AST -> codegen -> Intel HEX
 cargo run -- examples/blink.py
 cargo test
 ```
+
+El binario del compilador se llama `micropyc`
+(`micropyc examples/blink.py` si lo instalas con `cargo install --path .`).
 
 Solo se compilan archivos `.py` (un `.pic` u otra extensión es error
 claro). Compilar genera dos salidas **junto al archivo fuente**:
@@ -215,16 +224,16 @@ import que no existe, etc.
 
 ## El IDE
 
-También hay una carcasa de IDE local, sin dependencias y sin internet:
-un segundo binario que sirve una página de editor desde tu propia
-máquina.
+También hay una carcasa de IDE local (**micropyc-ide**), sin
+dependencias y sin internet: un segundo binario que sirve una página
+de editor desde tu propia máquina.
 
 ```sh
-cargo run --bin pic-ide
+cargo run --bin micropyc-ide
 ```
 
 Y abres <http://127.0.0.1:7878> en el navegador. Al arrancar imprime
-`IDE listo en http://127.0.0.1:7878`; si el puerto ya está ocupado, lo
+`micropyc IDE listo en http://127.0.0.1:7878`; si el puerto ya está ocupado, lo
 dice con un error claro. Para detenerlo, `Ctrl+C` en la terminal.
 
 Lo que trae la página (tema oscuro, todo incrustado en el binario, sin
@@ -258,7 +267,7 @@ CDN):
   `programa.hex`, listo para grabar con tu programador.
 
 Por debajo es HTTP/1.1 hecho a mano sobre `std::net::TcpListener`
-(`src/bin/ide.rs`, la página vive en `assets/ide.html` y se incrusta
+(`src/bin/micropyc-ide.rs`, la página vive en `assets/ide.html` y se incrusta
 con `include_str!`): `GET /` sirve el editor, `POST /compile` recibe
 el código fuente y responde JSON, `GET /files` lista los `.py` de
 `proyectos/`, y `GET`/`POST /file?name=x.py` lee y escribe un
@@ -339,6 +348,5 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
 3. **Multiplicación completa** `x * y` por sumas repetidas en una
    subrutina del compilador, para sentir por qué los PIC chicos no
    traen instrucción de multiplicar.
-4. **Ponerle nombre** al proyecto y al IDE: ya tienen sintaxis estilo
-   MicroPython, editor, funciones, puertos y ejemplos; solo les falta
-   identidad.
+4. ~~**Ponerle nombre** al proyecto y al IDE~~ — hecho el 2026-12-24:
+   **micropyc** y **micropyc-ide**.

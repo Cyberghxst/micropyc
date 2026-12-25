@@ -3,9 +3,9 @@
 //! (These used to run through the old `$` syntax; they now drive
 //! the same backend through Python/MicroPython-style source.)
 
-use pic_compiler::asm;
-use pic_compiler::hex;
-use pic_compiler::{compile, CONFIG_WORD};
+use micropyc::asm;
+use micropyc::hex;
+use micropyc::{compile, CONFIG_WORD};
 
 const HEADER: &str = "from machine import Pin\nimport time\n\n";
 
