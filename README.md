@@ -13,7 +13,9 @@ on the PIC**. A 16F877A has 368 bytes of RAM; no interpreter fits
 there. It is a **compiler** that accepts a subset of Python shaped
 like MicroPython (`from machine import Pin`, `led.on()`,
 `time.sleep(0.5)`) and translates it to `.hex` on your computer.
-There is no REPL or console on the chip: you write, compile, flash.
+There is no REPL on the chip: you write, compile, flash. The
+serial port does work, though: `print()` and `machine.UART` send
+and receive over RC6/RC7 (see *UART and print* below).
 
 > micropyc is not affiliated with the official MicroPython project; it
 > only borrows the shape of its syntax.
@@ -244,6 +246,94 @@ while True:
   spike) or a driver; for an LED, its usual resistor, and the PWM
   shows up as brightness.
 
+### UART and print: `machine.UART`
+
+```python
+from machine import UART, ADC, Pin
+
+uart = UART(1, baudrate=9600)   # or UART(1, 9600); default is 9600
+sensor = ADC(Pin("RA0"))
+
+print("micropyc ready")         # goes out over the UART
+while True:
+    value = sensor.read_u16()
+    print("value:", value)      # "value: 512" + newline
+    if uart.any():
+        code = uart.readchar()  # blocks for one byte, returns its code
+        uart.writechar(code)    # echo it back
+```
+
+- The 16F877A has **one USART**: **RC6 is TX, RC7 is RX**, fixed.
+  Using RC6 or RC7 as a digital `Pin` in the same program is a
+  compile error (in either order). The format is fixed **8N1**;
+  spelling it out (`bits=8, parity=None, stop=1`) is accepted, any
+  other value is an error. `tx=`/`rx=` do not exist: the pins
+  cannot move. The setup is emitted **once** at the start of the
+  program (`SPBRG`, `TXSTA` with TXEN, TRISC6/TRISC7 as inputs,
+  `RCSTA` with SPEN+CREN), only if the program uses UART or
+  `print`.
+- **Baud rate is literal** and fixed at construction (no `init()`
+  to change it later). micropyc picks `SPBRG`/`BRGH` closest to
+  the request at 4 MHz and the `.asm` says the real rate. What
+  the 4 MHz crystal can actually do:
+  - `9600` → **9615 baud** real (SPBRG 25, BRGH=1, +0.16%).
+  - `19200` → **19231 baud** real (SPBRG 12, BRGH=1, +0.16%).
+  - `38400`, `57600` and `115200` **cannot be reached** closely
+    enough at 4 MHz (115200 would come out at 125000, 8.5% off,
+    which corrupts data), so asking for them is a compile error
+    that names the nearest real rate. Any literal rate within
+    2.5% of a real one is accepted; there is one USART, so the
+    whole program shares one baud rate, and a second `UART(...)`
+    with a different rate is an error.
+- **`print(...)`** sends over the UART you created. If you never
+  create one, the first `print` configures the default itself at
+  **9600 baud** — so `print("value:", value)` alone just works;
+  to use 19200, create the `UART` before the first `print`.
+  Arguments are separated by a space and a newline goes at the
+  end, like Python; `sep=` and `end=` accept strings
+  (`print(1, 2, sep="-", end="\r\n")`), and `print()` sends just
+  the newline. It prints strings (literal or variable), `u8` and
+  `u16` values in decimal with no leading zeros (0 prints as
+  `"0"`), `True`/`False`, and fixed lists/tuples as `[1, 20, 255]`
+  / `(7, 8)`. Decimal conversion is a compiler subroutine
+  (`__uart_print_u16`, repeated subtraction of 10000/1000/100/10,
+  since the PIC16 has no divide); the tests simulate it for
+  0, 9, 10, 99, 100, 255, 1000 and 65535. **No f-strings** yet:
+  `print("value:", value)` covers the same ground.
+- **Writing**: `uart.write("hello")` (literal, string variable or
+  concatenation), `uart.write([72, 105])` or a named list/tuple of
+  byte codes, and `uart.writechar(code)` for one byte code or a
+  1-character string. Sending blocks until the transmit register
+  is free (`__uart_putc` polls `TXIF`), which at 9600 baud is
+  about 1 ms per character: printing a long line takes its time.
+  There is no `bytes` type; a list of codes is the equivalent.
+- **Reading**: `uart.any()` returns 1 if a byte is waiting, 0 if
+  not, without blocking. `uart.readchar()` (also spelled
+  `uart.read()` / `uart.read(1)`) blocks until a byte arrives and
+  returns its code as a `u8`. There is **no `readline()`**: a
+  line's length is not known at compile time, so accumulate
+  `readchar()` codes in a fixed list until `'\n'` and compare the
+  codes — `examples/uart.py` does exactly that for `"on"`/`"off"`
+  commands. Reception errors are handled in the read routine: an
+  overrun (OERR) is cleared by toggling CREN, and a framing error
+  (FERR) discards the bad byte, then it keeps waiting. The
+  hardware buffers only 2 received bytes, so a program that
+  sleeps long between reads can lose input.
+- A UART can also be a **class field** (`self.uart = uart`, or
+  created inside `__init__`) and live in a **library module**;
+  `print` works inside functions and modules too.
+- **Wiring**: RC6 (TX) and RC7 (RX) are **5 V TTL levels**. To
+  talk to a computer use a **USB-to-serial adapter** (CP2102,
+  CH340, FT232...): adapter RX → RC6, adapter TX → RC7, GND →
+  GND, and open a serial terminal at 9600 8N1. **Never connect
+  RC6/RC7 straight to a real RS232 port** (±12 V levels, inverted:
+  it will not work and can damage the pin); that needs a MAX232
+  in between.
+
+Example in `examples/uart.py` (greeting, ADC value printed every
+second, `"on"`/`"off"` commands over serial lighting the LED on
+RB0, 650 words), also in the IDE selector.
+
 ### Time: `time.sleep`
 
 ```python
@@ -295,8 +385,8 @@ of more than 60 seconds is an error: use a loop.
   `if`). No chained comparisons (`0 < x < 5`).
 - Floats only exist inside `time.sleep(...)`. No dicts: every
   variable is a `u8` or a `u16`, except fixed-size lists, tuples and
-  strings (see below). No `print()` yet: the PIC has no console
-  (watch an LED); strings are ready for when UART exists.
+  strings (see below). `print()` sends over the UART (see *UART
+  and print* above).
 
 ### 16-bit integers: `u16`
 
@@ -577,7 +667,7 @@ while True:
 - `__init__(self, ...)` is optional; fields are born from
   `self.field = ...` assignments in any method and start at 0 if
   `__init__` does not touch them.
-- A field can hold a **Pin, ADC or PWM**: pass it when creating the
+- A field can hold a **Pin, ADC, PWM or UART**: pass it when creating the
   instance (`Led(Pin("RB0", Pin.OUT))`, stored with
   `self.pin = pin`) or create it inside `__init__`
   (`self.pin = Pin("RB0", Pin.OUT)`), and use it with
@@ -730,9 +820,9 @@ shout = "hello".upper()   # upper/lower only on literals
 - `.upper()`/`.lower()` only fold over literals at compile time
   (`"hello".upper()`, `command == "ON".lower()`). The other methods
   (`split`, `strip`, `join`, `format`, `find`...) are clear errors:
-  there is no runtime string library. **No f-strings** for now (an
-  error suggesting concatenation with `chr(x)`); they will arrive
-  with UART/`print` if needed.
+  there is no runtime string library. **No f-strings** for now (a
+  clear error): `print("value:", value)` and concatenation cover
+  the same ground.
 - In functions: a top-level string is read and compared from any
   `def`, and one declared inside a `def` is static, like lists. It
   is not passed as a parameter or returned with `return` (pass a
@@ -794,6 +884,11 @@ character, 215 words), also in the IDE selector.
 | `command == "on "` | code comparison character by character, with short-circuit |
 | `greeting = message + "!"` | copy of `message`'s codes + the literal, in new RAM |
 | `for c in message:` | hidden counter 0..len-1 + `c = message[counter]` per round |
+| `uart = UART(1, baudrate=9600)` | one-time setup: `SPBRG` 25 (9615 baud) + `TXSTA` TXEN/BRGH + TRISC6/7 inputs + `RCSTA` SPEN/CREN |
+| `print("value:", value)` | one `CALL __uart_putc` per character + `CALL __uart_print_u16` for the number + newline |
+| `uart.write("hi")` | `MOVLW 'h'` + `CALL __uart_putc`, per character |
+| `uart.any()` | `MOVLW 0` / `BTFSC PIR1,RCIF` / `MOVLW 1` |
+| `code = uart.readchar()` | poll `RCIF` (clearing OERR via CREN, discarding FERR bytes) + `MOVF RCREG,W` |
 
 ### Python examples
 
@@ -829,6 +924,9 @@ character, 215 words), also in the IDE selector.
 - `examples/u16.py` — 16-bit integers: potentiometer on RA0 with
   `read_u16()` and a 512 threshold, a sample counter to 1000 with a
   heartbeat on RB1 (163 words).
+- `examples/uart.py` — serial console at 9600 baud: greeting,
+  ADC value printed every second, `"on"`/`"off"` commands received
+  over UART lighting the LED on RB0 (650 words).
 - `examples/libraries/main.py` — imports: a local `utilities.py`
   library next to main plus the standard `lib/leds.py`, module
   constants and an unused function excluded (100 words). Compile
@@ -853,12 +951,13 @@ What the page brings (dark theme, everything embedded in the binary,
 no CDN):
 
 - An editor with line numbers and Python syntax highlighting:
-  keywords (`def`, `while`, `Pin`, `ADC`, `PWM`, `time`...), strings,
+  keywords (`def`, `while`, `Pin`, `ADC`, `PWM`, `UART`, `print`,
+  `time`...), strings,
   `#` comments, numbers and `RB0`–`RD7` pins. `Tab` inserts 4
   spaces.
 - An example selector: blink, button, counter, sequence, for,
-  functions, search, sensor, motor, classes, lists, strings and
-  u16, all `.py`. On open it starts with `blink.py`. Examples are
+  functions, search, sensor, motor, classes, lists, strings, u16
+  and uart, all `.py`. On open it starts with `blink.py`. Examples are
   read-only starting points: when loaded, the file shows as
   "blink.py (example)" and **Save** asks you for a name, to save your
   copy without touching the example.
@@ -933,7 +1032,10 @@ a time, which is plenty for a single local user.
 ## Current limits
 
 - **It is not MicroPython**: there is no interpreter or REPL on the
-  PIC, nor `print`, dicts or floats (except in `time.sleep`). It is
+  PIC, nor dicts or floats (except in `time.sleep`). `print` and
+  UART exist, but fixed: one USART on RC6/RC7, 8N1, baud fixed at
+  compile time (9600/19200 at 4 MHz), no `readline()`, no f-strings.
+  It is
   a subset of Python shaped like MicroPython that compiles to
   `.hex`. Classes are static templates: no inheritance, no dynamic
   objects or objects as parameters/return, instances only at the
@@ -969,8 +1071,10 @@ a time, which is plenty for a single local user.
 
 ## Suggested next exercises
 
-1. **UART / `print` over serial**: let the PIC talk over the serial
-   port to debug values without watching LEDs.
+1. ~~**UART / `print` over serial**~~ — done on 2026-12-25:
+   `UART(1, baudrate=9600)` on RC6/RC7, `print` with decimal
+   conversion, `write`/`writechar`/`any`/`readchar`, and the
+   `uart.py` example (commands over serial).
 2. **Full multiplication** `x * y` by repeated additions in a
    compiler subroutine, to feel why small PICs do not carry a
    multiply instruction.
@@ -991,7 +1095,7 @@ a time, which is plenty for a single local user.
 8. ~~**Imports, libraries and classes**~~ — done on 2026-12-25:
    own modules and packages with aliases and `import *`, a standard
    library in `lib/` (embedded for the IDE), pruning of unused code,
-   and classes with static instances and Pin/ADC/PWM fields.
+   and classes with static instances and Pin/ADC/PWM/UART fields.
 9. ~~**Fixed-size lists and tuples**~~ — done on 2026-12-25:
    literals, literal/variable/negative index with FSR/INDF, `len()`,
    `for x in data:`, unpacking, alias/copy, class fields and lists
@@ -1000,8 +1104,7 @@ a time, which is plenty for a single local user.
     escapes, `len`/index/`for` over codes, `==`/`!=` character by
     character, concatenation and repetition of known length,
     `ord`/`chr`, `upper`/`lower` on literals, class fields and
-    module constants; `strings.py` example. Ready for UART/`print`
-    when it exists.
+    module constants; `strings.py` example.
 11. ~~**16-bit integers (`u16`)**~~ — done on 2026-12-25:
     declaration by a literal greater than 255, `u16(...)` and
     annotations, arithmetic with carry/borrow and wrapping,

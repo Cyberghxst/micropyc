@@ -14,6 +14,10 @@
 //!                 same f with RP0 = 1
 //!   0x15 / 0x17   CCPR1L / CCP1CON (PWM channel 1 on RC2)
 //!   0x1B / 0x1D   CCPR2L / CCP2CON (PWM channel 2 on RC1)
+//!   0x0C          PIR1 (TXIF = bit 4, RCIF = bit 5)
+//!   0x18 / 0x19   RCSTA / TXREG (USART; TXSTA/SPBRG are the
+//!                 same f with RP0 = 1); 0x1A RCREG. RC6 = TX,
+//!                 RC7 = RX.
 //!   0x00 INDF     indirect access through FSR (list elements)
 //!   0x04 FSR      indirect address; IRP (STATUS bit 7) stays 0,
 //!                 so FSR points into bank 0 where lists live
@@ -26,7 +30,11 @@
 //!   0x70, 0x71    delay counters (shared: the delay never re-enters)
 //!   0x72..=0x79   main-code for-loop limits, one per nesting level
 //!   0x7A..=0x7F   PWM duty scaling scratch (shared like the delay:
-//!                 the scaling subroutine never re-enters)
+//!                 the scaling subroutine never re-enters). The
+//!                 UART decimal-print subroutine borrows
+//!                 0x7A..=0x7D the same way (it never nests inside
+//!                 the PWM scaling, and its argument is fully
+//!                 evaluated before the CALL).
 //!
 //! u16 variables take two contiguous bytes (low, high) in the
 //! variable space; u16 expressions evaluate into temporary pairs
@@ -99,6 +107,27 @@ const PWM_HI: u8 = 0x7C; // product high byte
 const PWM_MC_LO: u8 = 0x7D; // multiplicand low byte
 const PWM_MC_HI: u8 = 0x7E; // multiplicand high byte
 const PWM_MULT: u8 = 0x7F; // multiplier, then the quotient
+
+// USART registers. RCSTA/TXREG/RCREG are bank 0; TXSTA and
+// SPBRG share the f of RCSTA/TXREG with RP0 = 1 (bank 1).
+const PIR1: u8 = 0x0C;
+const TXIF: u8 = 4; // PIR1: transmit register empty
+const RCIF: u8 = 5; // PIR1: receive register full
+const RCSTA: u8 = 0x18; // TXSTA = 0x98 in bank 1
+const TXREG: u8 = 0x19; // SPBRG = 0x99 in bank 1
+const RCREG: u8 = 0x1A;
+const CREN: u8 = 4; // RCSTA: continuous receive enable
+const OERR: u8 = 1; // RCSTA: overrun error
+const FERR: u8 = 2; // RCSTA: framing error
+
+// Scratch for __uart_print_u16, borrowed from the PWM scaling
+// area (see the module docs): the value being converted, the
+// current digit, and whether any digit has been printed yet
+// (leading zeros are skipped, but 0 itself prints as "0").
+const UART_DEC_LO: u8 = 0x7A;
+const UART_DEC_HI: u8 = 0x7B;
+const UART_DEC_DIGIT: u8 = 0x7C;
+const UART_DEC_STARTED: u8 = 0x7D;
 
 const FIRST_VAR: u8 = 0x20;
 const LAST_VAR: u8 = 0x5F;
@@ -256,6 +285,20 @@ pub fn generate(program: &Program) -> Result<Assembler, String> {
             .unwrap_or(256);
         gen.pwm_scale_subroutine(period_counts);
     }
+    // UART subroutines, only when used: __uart_putc (wait for
+    // TXIF, write TXREG) behind every write/print byte, and
+    // __uart_print_u16 (decimal conversion) behind print(value).
+    let print_dec = uses_uart_print_dec(&program.body)
+        || program.functions.iter().any(|f| uses_uart_print_dec(&f.body));
+    if print_dec
+        || uses_uart_write(&program.body)
+        || program.functions.iter().any(|f| uses_uart_write(&f.body))
+    {
+        gen.uart_putc_subroutine();
+    }
+    if print_dec {
+        gen.uart_print_u16_subroutine();
+    }
     Ok(gen.asm)
 }
 
@@ -410,6 +453,8 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
                 in_expr(expr, out);
             }
             Stmt::Discard(expr) => in_expr(expr, out),
+            Stmt::UartWriteByte(expr) => in_expr(expr, out),
+            Stmt::UartPrintDec(expr) => in_expr16(expr, out),
             Stmt::Discard16(expr) => in_expr16(expr, out),
             Stmt::PwmDuty { duty: PwmDuty::ScaledU8(expr), .. } => in_expr(expr, out),
             Stmt::PwmDuty { duty: PwmDuty::ScaledU16(expr), .. } => {
@@ -471,6 +516,30 @@ fn uses_scaled_duty(stmts: &[Stmt]) -> bool {
         Stmt::If { then, els, .. } => uses_scaled_duty(then) || uses_scaled_duty(els),
         Stmt::While { body, .. } => uses_scaled_duty(body),
         Stmt::For { body, .. } | Stmt::For16 { body, .. } => uses_scaled_duty(body),
+        _ => false,
+    })
+}
+
+fn uses_uart_write(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::UartWriteByte(_) => true,
+        Stmt::If { then, els, .. } => uses_uart_write(then) || uses_uart_write(els),
+        Stmt::While { body, .. } => uses_uart_write(body),
+        Stmt::For { body, .. } | Stmt::For16 { body, .. } => uses_uart_write(body),
+        _ => false,
+    })
+}
+
+fn uses_uart_print_dec(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::UartPrintDec(_) => true,
+        Stmt::If { then, els, .. } => {
+            uses_uart_print_dec(then) || uses_uart_print_dec(els)
+        }
+        Stmt::While { body, .. } => uses_uart_print_dec(body),
+        Stmt::For { body, .. } | Stmt::For16 { body, .. } => {
+            uses_uart_print_dec(body)
+        }
         _ => false,
     })
 }
@@ -1296,6 +1365,91 @@ impl Codegen {
                     .emit("BCF STATUS,RP0".to_string(), asm::bcf(STATUS, RP0));
                 Ok(())
             }
+            Stmt::UartSetup {
+                spbrg,
+                brgh,
+                baud_requested,
+                baud_actual,
+            } => {
+                // Datasheet order: baud generator (SPBRG) and
+                // transmitter (TXSTA: TXEN = 1, SYNC = 0 for
+                // asynchronous, BRGH as computed) in bank 1,
+                // TRISC6/TRISC7 as inputs so the USART controls
+                // RC6 (TX) / RC7 (RX), then RCSTA with SPEN
+                // (serial port on) and CREN (continuous receive).
+                self.asm.emit(
+                    "BSF STATUS,RP0 ; UART setup (bank 1)".to_string(),
+                    asm::bsf(STATUS, RP0),
+                );
+                self.asm.emit(
+                    format!(
+                        "MOVLW {spbrg} ; SPBRG: {baud_actual} baud \
+                         (requested {baud_requested}, BRGH={})",
+                        *brgh as u8
+                    ),
+                    asm::movlw(*spbrg),
+                );
+                self.asm.emit("MOVWF SPBRG".to_string(), asm::movwf(TXREG));
+                let txsta = 0b0010_0000 | if *brgh { 0b0000_0100 } else { 0 };
+                self.asm.emit(
+                    format!(
+                        "MOVLW 0x{txsta:02X} ; TXSTA: TXEN=1, SYNC=0, BRGH={}",
+                        *brgh as u8
+                    ),
+                    asm::movlw(txsta),
+                );
+                self.asm.emit("MOVWF TXSTA".to_string(), asm::movwf(RCSTA));
+                self.asm.emit(
+                    "BSF TRISC,6 ; RC6 (TX) input: USART drives it".to_string(),
+                    asm::bsf(TRISC_F, 6),
+                );
+                self.asm.emit(
+                    "BSF TRISC,7 ; RC7 (RX) input".to_string(),
+                    asm::bsf(TRISC_F, 7),
+                );
+                self.asm
+                    .emit("BCF STATUS,RP0".to_string(), asm::bcf(STATUS, RP0));
+                self.asm.emit(
+                    "MOVLW 0x90 ; RCSTA: SPEN=1, CREN=1 (8-bit async)"
+                        .to_string(),
+                    asm::movlw(0x90),
+                );
+                self.asm.emit("MOVWF RCSTA".to_string(), asm::movwf(RCSTA));
+                Ok(())
+            }
+            Stmt::UartWriteByte(expr) => {
+                self.expr(expr, 0)?;
+                self.asm.call("__uart_putc");
+                Ok(())
+            }
+            Stmt::UartPrintDec(expr) => {
+                let (lo, hi) = self.expr16(expr, 0)?;
+                let temp_base = self.scratch().temp_base;
+                self.asm.emit(
+                    format!(
+                        "MOVF __tmp{},W ; print value low",
+                        lo - temp_base
+                    ),
+                    asm::movf_w(lo),
+                );
+                self.asm.emit(
+                    "MOVWF __uart_dec_lo".to_string(),
+                    asm::movwf(UART_DEC_LO),
+                );
+                self.asm.emit(
+                    format!(
+                        "MOVF __tmp{},W ; print value high",
+                        hi - temp_base
+                    ),
+                    asm::movf_w(hi),
+                );
+                self.asm.emit(
+                    "MOVWF __uart_dec_hi".to_string(),
+                    asm::movwf(UART_DEC_HI),
+                );
+                self.asm.call("__uart_print_u16");
+                Ok(())
+            }
             Stmt::Discard(expr) => self.expr(expr, 0),
             Stmt::Discard16(expr) => {
                 self.expr16(expr, 0)?;
@@ -1729,6 +1883,65 @@ impl Codegen {
             // parked in this level's temporaries or __cmp survives
             // the call.
             Expr::Call { name, args, .. } => self.call(name, args, depth),
+            Expr::UartAny => {
+                // W = 0, unless RCIF says a byte is waiting.
+                self.asm.emit("MOVLW 0".to_string(), asm::movlw(0));
+                self.asm.emit(
+                    "BTFSC PIR1,RCIF ; byte waiting?".to_string(),
+                    asm::btfsc(PIR1, RCIF),
+                );
+                self.asm.emit("MOVLW 1".to_string(), asm::movlw(1));
+                Ok(())
+            }
+            Expr::UartReadChar => {
+                // Block for RCIF, recover from receiver errors,
+                // return RCREG in W. An overrun (OERR: bytes
+                // arrived faster than they were read) stops the
+                // receiver until CREN is toggled; a framing
+                // error (FERR: bad stop bit, e.g. wrong baud)
+                // marks the byte in RCREG, which is discarded.
+                let wait_label = self.fresh_label("uart_rx_wait");
+                let ferr_label = self.fresh_label("uart_rx_ferr");
+                let read_label = self.fresh_label("uart_rx_read");
+                self.asm.label(&wait_label);
+                self.asm.emit(
+                    "BTFSS PIR1,RCIF ; byte waiting?".to_string(),
+                    asm::btfss(PIR1, RCIF),
+                );
+                self.asm.goto(&wait_label);
+                self.asm.emit(
+                    "BTFSS RCSTA,OERR ; overrun?".to_string(),
+                    asm::btfss(RCSTA, OERR),
+                );
+                self.asm.goto(&ferr_label);
+                self.asm.emit(
+                    "BCF RCSTA,CREN ; clear overrun".to_string(),
+                    asm::bcf(RCSTA, CREN),
+                );
+                self.asm.emit(
+                    "BSF RCSTA,CREN ; receiver back on".to_string(),
+                    asm::bsf(RCSTA, CREN),
+                );
+                self.asm.goto(&wait_label);
+                self.asm.label(&ferr_label);
+                self.asm.emit(
+                    "BTFSS RCSTA,FERR ; framing error?".to_string(),
+                    asm::btfss(RCSTA, FERR),
+                );
+                self.asm.goto(&read_label);
+                self.asm.emit(
+                    "MOVF RCREG,W ; discard bad byte (clears FERR)"
+                        .to_string(),
+                    asm::movf_w(RCREG),
+                );
+                self.asm.goto(&wait_label);
+                self.asm.label(&read_label);
+                self.asm.emit(
+                    "MOVF RCREG,W ; received byte".to_string(),
+                    asm::movf_w(RCREG),
+                );
+                Ok(())
+            }
             Expr::LowByte(inner) => {
                 // u8(x): evaluate the u16 value into a pair clear
                 // of this depth's parked temporaries, keep low.
@@ -2432,6 +2645,175 @@ impl Codegen {
             asm::movf_w(PWM_MULT),
         );
         self.asm.emit("RETURN".to_string(), asm::return_());
+    }
+
+    /// __uart_putc: send the byte in W. Waits for TXIF (TXREG
+    /// empty) first, so back-to-back writes pace themselves at
+    /// the baud rate; W is preserved (MOVWF does not touch it),
+    /// which the decimal printer relies on.
+    fn uart_putc_subroutine(&mut self) {
+        self.asm.label("__uart_putc");
+        self.asm.emit(
+            "BTFSS PIR1,TXIF ; TXREG empty?".to_string(),
+            asm::btfss(PIR1, TXIF),
+        );
+        self.asm.goto("__uart_putc");
+        self.asm.emit("MOVWF TXREG ; send byte".to_string(), asm::movwf(TXREG));
+        self.asm.emit("RETURN".to_string(), asm::return_());
+    }
+
+    /// __uart_print_u16: print __uart_dec_lo/hi as decimal, no
+    /// leading zeros, 0 as "0". The PIC16 has no divide, so each
+    /// digit is counted by repeated subtraction of its power of
+    /// ten (10000, 1000, 100, 10; at most 9 subtractions each),
+    /// then the ones digit is whatever is left. A digit is sent
+    /// only when it is nonzero or an earlier digit was sent.
+    /// Verified by simulating the emitted code for the border
+    /// values (0, 9, 10, 99, 100, 255, 1000, 65535) in
+    /// tests/uart.rs.
+    fn uart_print_u16_subroutine(&mut self) {
+        self.asm.label("__uart_print_u16");
+        self.asm.emit(
+            "CLRF __uart_dec_started ; no digit printed yet".to_string(),
+            asm::clrf(UART_DEC_STARTED),
+        );
+        for power in [10000u16, 1000, 100, 10] {
+            self.uart_dec_digit(power);
+        }
+        // Ones: the remainder is below 10 and the high byte is 0.
+        self.asm.emit(
+            "MOVF __uart_dec_lo,W ; ones digit".to_string(),
+            asm::movf_w(UART_DEC_LO),
+        );
+        self.asm.emit(
+            "ADDLW 48 ; to ASCII '0'..'9'".to_string(),
+            asm::addlw(b'0'),
+        );
+        self.asm.call("__uart_putc");
+        self.asm.emit("RETURN".to_string(), asm::return_());
+    }
+
+    /// One decimal digit of __uart_print_u16: count how many
+    /// times `power` subtracts from the value, print the count
+    /// as a digit unless it is a leading zero.
+    fn uart_dec_digit(&mut self, power: u16) {
+        let loop_label = format!("__uart_dec_{power}_loop");
+        let low_label = format!("__uart_dec_{power}_low");
+        let sub_label = format!("__uart_dec_{power}_sub");
+        let done_label = format!("__uart_dec_{power}_done");
+        let print_label = format!("__uart_dec_{power}_print");
+        let skip_label = format!("__uart_dec_{power}_skip");
+        let power_lo = (power & 0xFF) as u8;
+        let power_hi = (power >> 8) as u8;
+        self.asm.emit(
+            format!("CLRF __uart_dec_digit ; {power}s digit"),
+            asm::clrf(UART_DEC_DIGIT),
+        );
+        self.asm.label(&loop_label);
+        // Value >= power? Compare the high byte first.
+        self.asm.emit(
+            format!("MOVLW {power_hi} ; {power} high byte"),
+            asm::movlw(power_hi),
+        );
+        self.asm.emit(
+            "SUBWF __uart_dec_hi,W ; value high - power high".to_string(),
+            asm::subwf_w(UART_DEC_HI),
+        );
+        self.asm.emit(
+            "BTFSS STATUS,C ; value high < power high: digit done"
+                .to_string(),
+            asm::btfss(STATUS, C_FLAG),
+        );
+        self.asm.goto(&done_label);
+        self.asm.emit(
+            "BTFSC STATUS,Z ; high bytes equal: compare low".to_string(),
+            asm::btfsc(STATUS, Z_FLAG),
+        );
+        self.asm.goto(&low_label);
+        self.asm.goto(&sub_label);
+        self.asm.label(&low_label);
+        self.asm.emit(
+            format!("MOVLW {power_lo} ; {power} low byte"),
+            asm::movlw(power_lo),
+        );
+        self.asm.emit(
+            "SUBWF __uart_dec_lo,W ; value low - power low".to_string(),
+            asm::subwf_w(UART_DEC_LO),
+        );
+        self.asm.emit(
+            "BTFSS STATUS,C ; value < power: digit done".to_string(),
+            asm::btfss(STATUS, C_FLAG),
+        );
+        self.asm.goto(&done_label);
+        self.asm.label(&sub_label);
+        // Value -= power, with borrow into the high byte.
+        self.asm.emit(
+            format!("MOVLW {power_lo}"),
+            asm::movlw(power_lo),
+        );
+        self.asm.emit(
+            "SUBWF __uart_dec_lo,F".to_string(),
+            asm::subwf_f(UART_DEC_LO),
+        );
+        self.asm.emit(
+            "BTFSS STATUS,C ; borrow from the high byte?".to_string(),
+            asm::btfss(STATUS, C_FLAG),
+        );
+        self.asm.emit(
+            "DECF __uart_dec_hi,F".to_string(),
+            asm::decf_f(UART_DEC_HI),
+        );
+        self.asm.emit(
+            format!("MOVLW {power_hi}"),
+            asm::movlw(power_hi),
+        );
+        self.asm.emit(
+            "SUBWF __uart_dec_hi,F".to_string(),
+            asm::subwf_f(UART_DEC_HI),
+        );
+        self.asm.emit(
+            "INCF __uart_dec_digit,F".to_string(),
+            asm::incf_f(UART_DEC_DIGIT),
+        );
+        self.asm.goto(&loop_label);
+        self.asm.label(&done_label);
+        // Print the digit unless it is a leading zero.
+        self.asm.emit(
+            "MOVF __uart_dec_digit,W".to_string(),
+            asm::movf_w(UART_DEC_DIGIT),
+        );
+        self.asm.emit(
+            "BTFSS STATUS,Z ; nonzero digit: print it".to_string(),
+            asm::btfss(STATUS, Z_FLAG),
+        );
+        self.asm.goto(&print_label);
+        self.asm.emit(
+            "MOVF __uart_dec_started,W".to_string(),
+            asm::movf_w(UART_DEC_STARTED),
+        );
+        self.asm.emit(
+            "BTFSC STATUS,Z ; leading zero: skip".to_string(),
+            asm::btfsc(STATUS, Z_FLAG),
+        );
+        self.asm.goto(&skip_label);
+        self.asm.label(&print_label);
+        self.asm.emit(
+            "MOVF __uart_dec_digit,W".to_string(),
+            asm::movf_w(UART_DEC_DIGIT),
+        );
+        self.asm.emit(
+            "ADDLW 48 ; to ASCII '0'..'9'".to_string(),
+            asm::addlw(b'0'),
+        );
+        self.asm.call("__uart_putc");
+        self.asm.emit("MOVLW 1".to_string(), asm::movlw(1));
+        self.asm.emit(
+            "MOVWF __uart_dec_started".to_string(),
+            asm::movwf(UART_DEC_STARTED),
+        );
+        self.asm.label(&skip_label);
+        // The skip label attaches to the next digit's CLRF (or
+        // the ones digit): no NOP needed.
     }
 
     /// __delay_ms (the delay subroutine): wait roughly W milliseconds at a 4 MHz crystal

@@ -67,7 +67,7 @@ fn dollar_syntax_is_rejected_with_a_clear_error() {
 #[test]
 fn imports_are_validated() {
     assert!(err("import os\n").contains("only"));
-    assert!(err("from machine import I2C\n").contains("only provides Pin, ADC and PWM"));
+    assert!(err("from machine import I2C\n").contains("only provides Pin, ADC, PWM and UART"));
     assert!(err("from time import ticks_ms\n").contains("only provides"));
     // Aliases work now (imports of user modules and built-ins).
     ok("import time as t\nt.sleep_ms(10)\n");
@@ -163,7 +163,8 @@ fn variables_arithmetic_and_u8() {
     ok("message = \"hello\"\nx = message[0]\n");
     assert!(err("x = None\n").contains("bare 'return'"));
     ok("x = [1, 2]\ny = x[0]\n"); // fixed-size lists (see lists_tuples.rs)
-    assert!(err("print(1)\n").contains("no console"));
+    // print() sends over the UART (default 9600 baud).
+    assert!(ok("print(1)\n").asm.contains("SPBRG"));
 }
 
 #[test]

@@ -228,6 +228,7 @@
     <option value="lists.py">lists.py — LED sequence from a list</option>
     <option value="strings.py">strings.py — "on"/"off" command and walking a message</option>
     <option value="u16.py">u16.py — 16-bit integers and 10-bit ADC</option>
+    <option value="uart.py">uart.py — serial console, print and "on"/"off" commands</option>
   </select>
   <div class="spacer"></div>
   <span id="status" role="status"></span>
@@ -490,7 +491,7 @@ function highlightCode(src) {
       } else if (["from", "import", "def", "return", "if", "elif", "else",
                   "while", "for", "in", "not", "and", "or", "pass",
                   "break", "continue", "True", "False", "None",
-                  "Pin", "ADC", "PWM", "time", "machine"].includes(word)) {
+                  "Pin", "ADC", "PWM", "UART", "print", "time", "machine"].includes(word)) {
         out += '<span class="tok-kw">' + escapeHtml(word) + "</span>";
       } else {
         out += escapeHtml(word);

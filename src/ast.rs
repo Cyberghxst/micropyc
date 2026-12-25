@@ -165,6 +165,14 @@ pub enum Expr {
     /// `u8(counter)`: the low byte of a u16 value (explicit
     /// truncation; the frontend never narrows silently).
     LowByte(Box<Expr16>),
+    /// `uart.any()` — 1 when a received byte is waiting in
+    /// RCREG (PIR1.RCIF set), 0 otherwise. Never blocks.
+    UartAny,
+    /// `uart.readchar()` — block until a byte arrives and
+    /// return its u8 code. Framing-error bytes are discarded
+    /// and an overrun (OERR) is cleared by toggling CREN, so
+    /// a noisy line cannot wedge the receiver forever.
+    UartReadChar,
 }
 
 /// One argument of a user-function call: u8 parameters take a
@@ -311,6 +319,32 @@ pub enum Stmt {
     /// `motor.deinit()`: CCP module off and the pin back to input,
     /// so the output stops driving.
     PwmDeinit { channel: PwmChannel },
+    /// One-time UART setup, emitted once at the start of main
+    /// when the program creates a `machine.UART` (or uses
+    /// `print`, which creates a default 9600-baud one): SPBRG
+    /// and TXSTA (TXEN = 1, SYNC = 0, BRGH as computed) in
+    /// bank 1, TRISC6/TRISC7 as inputs (the USART drives RC6
+    /// TX / RC7 RX itself), and RCSTA with SPEN + CREN.
+    /// `baud_actual` is the real baud rate at 4 MHz for the
+    /// assembly comment; the frontend only accepts requests
+    /// the hardware can hit within a small error.
+    UartSetup {
+        spbrg: u8,
+        brgh: bool,
+        baud_requested: u32,
+        baud_actual: u32,
+    },
+    /// Send one byte: `uart.writechar(c)`, one character of a
+    /// `uart.write("...")` / `print(...)` string, a separator
+    /// space, or the newline at the end of `print`. Evaluates
+    /// the expression into W and calls `__uart_putc`, which
+    /// waits for TXIF before writing TXREG.
+    UartWriteByte(Expr),
+    /// `print(value)` for a u8/u16 value: decimal digits with
+    /// no leading zeros (0 prints as "0"), via the
+    /// `__uart_print_u16` subroutine (repeated subtraction of
+    /// 10000/1000/100/10). A u8 argument arrives promoted.
+    UartPrintDec(Expr16),
     /// An expression evaluated for its side effect, value thrown
     /// away (`sensor.read()` on its own line).
     Discard(Expr),

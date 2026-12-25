@@ -328,7 +328,7 @@ fn tokenize_line(
                 }
                 let word: String = chars[start..i].iter().collect();
                 // String prefixes glued to a quote: f"..." would
-                // need runtime formatting (no print/UART yet), and
+                // need runtime formatting, and
                 // b"..." / r"..." have no meaning here. Catch them
                 // with a clear error instead of a parse error.
                 if word.len() <= 2
@@ -339,9 +339,9 @@ fn tokenize_line(
                     return Err(err(
                         line,
                         if lower.contains('f') {
-                            "f-strings are not supported yet (there is \
-                             no print/UART to format for); build the \
-                             string with concatenation instead: \
+                            "f-strings are not supported; print the \
+                             pieces instead: print(\"value:\", x), or \
+                             build the string with concatenation: \
                              message = \"value=\" + chr(x)"
                                 .to_string()
                         } else {
@@ -571,11 +571,11 @@ enum PyStmtKind {
     Import(PyImport),
     Assign { name: String, expr: PyExpr },
     AugAssign { name: String, op: PyBinOp, expr: PyExpr },
-    /// `obj.campo = expr` (class fields; anything else is an
+    /// `obj.field = expr` (class fields; anything else is an
     /// error during class desugaring).
     AssignAttr { obj: PyExpr, attr: String, expr: PyExpr },
     AugAssignAttr { obj: PyExpr, attr: String, op: PyBinOp, expr: PyExpr },
-    /// `data[i] = expr` / `obj.campo[i] = expr`.
+    /// `data[i] = expr` / `obj.field[i] = expr`.
     AssignIndex { obj: PyExpr, index: PyExpr, expr: PyExpr },
     AugAssignIndex { obj: PyExpr, index: PyExpr, op: PyBinOp, expr: PyExpr },
     /// `a, b = point` / `a, b = 1, 2` unpacking into plain names.
@@ -1136,7 +1136,7 @@ impl Parser {
                         PyStmtKind::AugAssign { name, op: aug_op.unwrap(), expr }
                     }
                 }
-                // obj.campo = expr / self.campo += expr: class
+                // obj.field = expr / self.field += expr: class
                 // fields, validated during desugaring.
                 PyExprKind::Attr(obj, attr) => {
                     if is_assign {
@@ -1605,7 +1605,8 @@ impl Parser {
 /// Names the frontend reserves for built-ins; user code cannot
 /// declare variables or functions with them.
 const RESERVED: &[&str] = &[
-    "Pin", "ADC", "PWM", "machine", "time", "print", "range", "sleep", "sleep_ms",
+    "Pin", "ADC", "PWM", "UART", "machine", "time", "print", "range", "sleep",
+    "sleep_ms",
     "sleep_us", "u8", "u16",
 ];
 
@@ -1624,6 +1625,7 @@ struct Imports {
     pin: bool,     // from machine import Pin
     adc: bool,     // from machine import ADC
     pwm: bool,     // from machine import PWM
+    uart: bool,    // from machine import UART
     machine: bool, // import machine
     time: bool,    // import time
     sleep: bool,   // from time import sleep
@@ -1647,7 +1649,7 @@ impl Imports {
                             return Err(err(
                                 line,
                                 format!(
-                                    "module '{other}' was not resolved; only                                      'machine' (Pin, ADC, PWM) and 'time'                                      (sleep) are built in, other modules                                      are loaded from .py files"
+                                    "module '{other}' was not resolved; only                                      'machine' (Pin, ADC, PWM, UART) and 'time'                                      (sleep) are built in, other modules                                      are loaded from .py files"
                                 ),
                             ));
                         }
@@ -1668,11 +1670,12 @@ impl Imports {
                                 "Pin" => self.pin = true,
                                 "ADC" => self.adc = true,
                                 "PWM" => self.pwm = true,
+                                "UART" => self.uart = true,
                                 _ => {
                                     return Err(err(
                                         line,
                                         format!(
-                                            "'machine' only provides Pin, ADC and PWM \
+                                            "'machine' only provides Pin, ADC, PWM and UART \
                                              here, not '{name}'"
                                         ),
                                     ));
@@ -1703,7 +1706,7 @@ impl Imports {
                             line,
                             format!(
                                 "module '{other}' was not resolved; only \
-                                 'machine' (Pin, ADC, PWM) and 'time' \
+                                 'machine' (Pin, ADC, PWM, UART) and 'time' \
                                  (sleep) are built in, other modules are \
                                  loaded from .py files"
                             ),
@@ -1774,6 +1777,20 @@ struct PwmInfo {
     config: PwmConfig,
 }
 
+/// The one UART configuration of a program: the 16F877A has a
+/// single USART (TX on RC6, RX on RC7), so every `UART(...)`
+/// object and `print` share it. Computed from the first baud
+/// rate seen; a second, different rate is an error. `print`
+/// with no UART created yet fixes the default, 9600 baud.
+#[derive(Debug, Clone, Copy)]
+struct UartConfig {
+    baud_requested: u32,
+    /// Real baud rate at 4 MHz, rounded to whole baud.
+    baud_actual: u32,
+    spbrg: u8,
+    brgh: bool,
+}
+
 /// What a fixed-size allocation holds. Lists mutate by index;
 /// tuples and strings are immutable (rebinding the whole value
 /// at the same size is still allowed, like Python).
@@ -1831,6 +1848,7 @@ struct Translator {
     pins: HashMap<String, (Pin, bool)>,      // name -> (pin, is_output)
     adcs: HashMap<String, AnalogPin>,        // name -> analog pin
     pwms: HashMap<String, PwmInfo>,          // name -> PWM object
+    uarts: HashMap<String, UartConfig>,      // name -> UART object
     /// Every distinct analog channel the program reads, in first-
     /// use order. Drives the one-time ADC setup (PCFG + TRIS)
     /// inserted at the start of main after translation.
@@ -1840,6 +1858,14 @@ struct Translator {
     /// PWM setup inserted at the start of main.
     pwm_channels: Vec<PwmChannel>,
     pwm_config: Option<PwmConfig>,
+    /// The shared UART config, once a UART is created or
+    /// `print` fixes the 9600-baud default. Drives the one-time
+    /// UART setup inserted at the start of main.
+    uart_config: Option<UartConfig>,
+    /// Every digital pin constructed anywhere (named or direct
+    /// `Pin("RC6", ...)`), so a later UART/print can reject
+    /// RC6/RC7 already being driven as GPIO.
+    digital_pins: Vec<Pin>,
     /// Variables whose slot exists already (a Let was emitted, or a
     /// `for` auto-declared the counter).
     declared: HashSet<String>,
@@ -2012,7 +2038,8 @@ struct StrOperand {
 
 impl Translator {
     /// Keyword arguments only exist on the PWM constructor
-    /// (`freq=`, `duty_u16=`, `duty_u8=`); everywhere else they
+    /// (`freq=`, `duty_u16=`, `duty_u8=`) and the UART
+    /// constructor (`baudrate=`); everywhere else they
     /// are a clear error, like `Pin(..., pull=...)` always was.
     fn reject_kwargs(
         &self,
@@ -2025,9 +2052,10 @@ impl Translator {
                 line,
                 format!(
                     "keyword arguments are not supported for {what} \
-                     ('{name}=...' included; only PWM accepts \
-                     freq=/duty_u16=/duty_u8=, and a Pin pull needs \
-                     an external pull-up/pull-down resistor)"
+                     ('{name}=...' included; only PWM \
+                     (freq=/duty_u16=/duty_u8=) and UART \
+                     (baudrate=) accept them, and a Pin pull \
+                     needs an external pull-up/pull-down resistor)"
                 ),
             ));
         }
@@ -2932,7 +2960,8 @@ impl Translator {
                         PyExprKind::Name(name)
                             if self.pins.contains_key(name)
                                 || self.adcs.contains_key(name)
-                                || self.pwms.contains_key(name) =>
+                                || self.pwms.contains_key(name)
+                                || self.uarts.contains_key(name) =>
                         {
                             format!(" (did you mean {name}.{attr}()?)")
                         }
@@ -3018,6 +3047,16 @@ impl Translator {
                 format!(
                     "PWM '{name}' cannot be used as a value; \
                      drive it with {name}.duty_u8(x) or {name}.duty_u16(x)"
+                ),
+            ));
+        }
+        if self.uarts.contains_key(name) {
+            return Err(err(
+                line,
+                format!(
+                    "UART '{name}' cannot be used as a value; \
+                     send with {name}.write(...) or print(...), \
+                     receive with {name}.readchar()"
                 ),
             ));
         }
@@ -3276,6 +3315,9 @@ impl Translator {
                 {
                     return Err(error);
                 }
+                if self.uart_target(obj, line)?.is_some() {
+                    return self.uart_method_expr(method, args, line);
+                }
                 if let Some(info) = self.pwm_target(obj, line)? {
                     return self.pwm_method_expr(info, method, args, line);
                 }
@@ -3349,6 +3391,13 @@ impl Translator {
                          motor = PWM(Pin(\"RC2\"), freq=1000)",
                     ));
                 }
+                if self.is_uart_constructor(func) {
+                    return Err(err(
+                        line,
+                        "assign the UART to a variable first: \
+                         uart = UART(1, baudrate=9600)",
+                    ));
+                }
                 Err(err(line, "this expression is not callable"))
             }
             _ => Err(err(line, "this expression is not callable")),
@@ -3360,8 +3409,8 @@ impl Translator {
         match name {
             "print" => err(
                 line,
-                "print() is not supported: the PIC has no console \
-                 (watch a pin or an LED instead)",
+                "print() is a statement, not a value; put it on \
+                 its own line: print(\"value:\", value)",
             ),
             "range" => err(
                 line,
@@ -3391,6 +3440,15 @@ impl Translator {
                 line,
                 "assign the PWM to a variable first: \
                  motor = PWM(Pin(\"RC2\"), freq=1000)",
+            ),
+            "UART" if !self.imports.uart => err(
+                line,
+                "UART is not imported; add 'from machine import UART' at the top",
+            ),
+            "UART" => err(
+                line,
+                "assign the UART to a variable first: \
+                 uart = UART(1, baudrate=9600)",
             ),
             "sleep" | "sleep_ms" | "sleep_us" if as_value => err(
                 line,
@@ -3701,6 +3759,17 @@ impl Translator {
         }
     }
 
+    fn is_uart_constructor(&self, func: &PyExpr) -> bool {
+        match &func.kind {
+            PyExprKind::Name(name) => name == "UART",
+            PyExprKind::Attr(obj, attr) => {
+                attr == "UART"
+                    && matches!(&obj.kind, PyExprKind::Name(name) if name == "machine")
+            }
+            _ => false,
+        }
+    }
+
     fn is_time_attr(&self, obj: &PyExpr, method: &str) -> bool {
         matches!(&obj.kind, PyExprKind::Name(name) if name == "time")
             && matches!(method, "sleep" | "sleep_ms" | "sleep_us")
@@ -3713,7 +3782,7 @@ impl Translator {
 
     /// Parse and validate `Pin("RB0", Pin.OUT)`; returns (pin, output).
     fn parse_pin_constructor(
-        &self,
+        &mut self,
         args: &[PyExpr],
         line: usize,
         via_machine: bool,
@@ -3747,6 +3816,23 @@ impl Translator {
                 ));
             }
         };
+        if (pin.name() == "RC6" || pin.name() == "RC7")
+            && self.uart_config.is_some()
+        {
+            return Err(err(
+                line,
+                format!(
+                    "pin {} is the UART {} pin (the program already \
+                     uses the UART/print); it cannot also be a \
+                     digital Pin",
+                    pin.name(),
+                    if pin.name() == "RC6" { "TX" } else { "RX" }
+                ),
+            ));
+        }
+        if !self.digital_pins.contains(&pin) {
+            self.digital_pins.push(pin);
+        }
         let output = match &args[1].kind {
             PyExprKind::Attr(obj, mode)
                 if (matches!(&obj.kind, PyExprKind::Name(name) if name == "Pin")
@@ -3769,7 +3855,7 @@ impl Translator {
     /// return (pin, is_output). Direct constructors are reported by
     /// the caller, which must also emit the PinMode statement.
     fn pin_target(
-        &self,
+        &mut self,
         obj: &PyExpr,
         line: usize,
     ) -> Result<Option<(Pin, bool)>, String> {
@@ -4287,6 +4373,605 @@ impl Translator {
             other => Err(self.unknown_pwm_method_error(other, line)),
         }
     }
+
+    // -- UART and print ------------------------------------------------------
+
+    /// Register the program's one UART configuration. The first
+    /// baud rate seen wins (a `UART(...)` constructor, or the
+    /// 9600 default `print` fixes when no UART exists yet); a
+    /// later constructor must ask for the same hardware setting.
+    /// RC6/RC7 must not already be digital Pins.
+    fn register_uart(
+        &mut self,
+        config: UartConfig,
+        line: usize,
+        context: &str,
+    ) -> Result<UartConfig, String> {
+        if let Some(existing) = self.uart_config {
+            if existing.spbrg != config.spbrg || existing.brgh != config.brgh {
+                return Err(err(
+                    line,
+                    format!(
+                        "the UART is already configured at {} baud \
+                         ({} real); {context} asks for {} baud, but \
+                         the PIC16F877A has a single USART (RC6 TX / \
+                         RC7 RX), so the whole program shares one \
+                         baud rate (create the UART before the \
+                         first print to choose it)",
+                        existing.baud_requested,
+                        existing.baud_actual,
+                        config.baud_requested
+                    ),
+                ));
+            }
+            return Ok(existing);
+        }
+        for (name, (pin, _output)) in &self.pins {
+            if pin.name() == "RC6" || pin.name() == "RC7" {
+                return Err(err(
+                    line,
+                    format!(
+                        "pin {} is already used as a digital Pin \
+                         ('{name}'); it is the UART {} pin and \
+                         cannot do both",
+                        pin.name(),
+                        if pin.name() == "RC6" { "TX" } else { "RX" }
+                    ),
+                ));
+            }
+        }
+        for pin in &self.digital_pins {
+            if pin.name() == "RC6" || pin.name() == "RC7" {
+                return Err(err(
+                    line,
+                    format!(
+                        "pin {} is already used as a digital Pin; \
+                         it is the UART {} pin and cannot do both",
+                        pin.name(),
+                        if pin.name() == "RC6" { "TX" } else { "RX" }
+                    ),
+                ));
+            }
+        }
+        self.uart_config = Some(config);
+        Ok(config)
+    }
+
+    /// The config `print` sends through: the program's UART if
+    /// one was created, otherwise a default 9600-baud UART
+    /// created on the spot (the setup is inserted at the start
+    /// of main either way, so print works with no boilerplate).
+    fn print_uart_config(&mut self, line: usize) -> Result<UartConfig, String> {
+        if let Some(config) = self.uart_config {
+            return Ok(config);
+        }
+        let config = uart_config_for_baud(9600, line)?;
+        self.register_uart(config, line, "print")
+    }
+
+    /// Parse and validate `UART(1, baudrate=9600)` /
+    /// `UART(1, 9600)` / `UART(1)`. Only UART 1 exists (the
+    /// 16F877A USART on RC6/RC7), 8 data bits, no parity, 1
+    /// stop bit; the baud rate is fixed at construction, like
+    /// the PWM frequency. Registers the shared configuration.
+    fn parse_uart_constructor(
+        &mut self,
+        args: &[PyExpr],
+        kwargs: &[(String, PyExpr)],
+        line: usize,
+        via_machine: bool,
+    ) -> Result<UartConfig, String> {
+        if via_machine && !self.imports.machine {
+            return Err(err(
+                line,
+                "machine is not imported; add 'import machine' at the top",
+            ));
+        }
+        if !via_machine && !self.imports.uart {
+            return Err(err(
+                line,
+                "UART is not imported; add 'from machine import UART' at the top",
+            ));
+        }
+        if args.len() > 2 {
+            return Err(err(
+                line,
+                "UART takes an id and a baud rate: \
+                 UART(1, baudrate=9600) (TX on RC6, RX on RC7)",
+            ));
+        }
+        if let Some(id) = args.first() {
+            match const_eval(id) {
+                Some(1) => {}
+                Some(other) if other > 10 => {
+                    return Err(err(
+                        id.line,
+                        format!(
+                            "UART({other}) looks like a baud rate with \
+                             no id; write UART(1, {other}) or \
+                             UART(1, baudrate={other})"
+                        ),
+                    ));
+                }
+                Some(other) => {
+                    return Err(err(
+                        id.line,
+                        format!(
+                            "UART {other} does not exist here: the \
+                             PIC16F877A has a single USART, UART(1) \
+                             with TX on RC6 and RX on RC7"
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(err(
+                        id.line,
+                        "the UART id must be the literal 1: UART(1, baudrate=9600)",
+                    ));
+                }
+            }
+        }
+        let mut baud: Option<i64> = None;
+        if let Some(arg) = args.get(1) {
+            baud = Some(const_eval(arg).ok_or_else(|| {
+                err(
+                    arg.line,
+                    "the baud rate must be a literal: UART(1, 9600) \
+                     (it is fixed at construction)",
+                )
+            })?);
+        }
+        for (name, value) in kwargs {
+            match name.as_str() {
+                "baudrate" => {
+                    if baud.is_some() {
+                        return Err(err(
+                            line,
+                            "the baud rate was given twice: \
+                             UART(1, 9600) or UART(1, baudrate=9600), \
+                             not both",
+                        ));
+                    }
+                    baud = Some(const_eval(value).ok_or_else(|| {
+                        err(
+                            value.line,
+                            "the baud rate must be a literal: \
+                             UART(1, baudrate=9600) (it is fixed at \
+                             construction)",
+                        )
+                    })?);
+                }
+                "bits" => {
+                    if const_eval(value) != Some(8) {
+                        return Err(err(
+                            value.line,
+                            "only bits=8 is supported (8 data bits, \
+                             no parity, 1 stop bit)",
+                        ));
+                    }
+                }
+                "stop" => {
+                    if const_eval(value) != Some(1) {
+                        return Err(err(
+                            value.line,
+                            "only stop=1 is supported (8 data bits, \
+                             no parity, 1 stop bit)",
+                        ));
+                    }
+                }
+                "parity" => {
+                    if !matches!(value.kind, PyExprKind::NoneLit) {
+                        return Err(err(
+                            value.line,
+                            "only parity=None is supported (8 data \
+                             bits, no parity, 1 stop bit)",
+                        ));
+                    }
+                }
+                "tx" | "rx" => {
+                    return Err(err(
+                        line,
+                        "the UART pins are fixed on the PIC16F877A: \
+                         TX is RC6 and RX is RC7 (no tx=/rx= choice)",
+                    ));
+                }
+                other => {
+                    return Err(err(
+                        line,
+                        format!(
+                            "unknown UART argument '{other}='; \
+                             supported: baudrate= (bits=8, \
+                             parity=None, stop=1 are the fixed \
+                             format)"
+                        ),
+                    ));
+                }
+            }
+        }
+        let baud = baud.unwrap_or(9600);
+        if baud <= 0 {
+            return Err(err(
+                line,
+                format!("the baud rate must be positive, found {baud}"),
+            ));
+        }
+        let config = uart_config_for_baud(baud as u32, line)?;
+        self.register_uart(config, line, "this UART")
+    }
+
+    /// If `obj` names a UART object (or is a direct `UART(...)`
+    /// constructor), return its config.
+    fn uart_target(
+        &mut self,
+        obj: &PyExpr,
+        line: usize,
+    ) -> Result<Option<UartConfig>, String> {
+        match &obj.kind {
+            PyExprKind::Name(name) => Ok(self.uarts.get(name).copied()),
+            PyExprKind::Call { func, args, kwargs } if self.is_uart_constructor(func) => {
+                let via_machine = matches!(&func.kind, PyExprKind::Attr(..));
+                Ok(Some(
+                    self.parse_uart_constructor(args, kwargs, line, via_machine)?,
+                ))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn unknown_uart_method_error(&self, method: &str, line: usize) -> String {
+        if method == "readline" {
+            return err(
+                line,
+                "readline() is not supported: a received line has \
+                 no compile-time length to reserve RAM for; \
+                 accumulate readchar() codes into a fixed-size \
+                 list until '\\n' instead (see examples/uart.py)",
+            );
+        }
+        if method == "init" {
+            return err(
+                line,
+                "the baud rate is fixed at construction; create \
+                 the UART with the rate you need: \
+                 UART(1, baudrate=9600)",
+            );
+        }
+        err(
+            line,
+            format!(
+                "unknown UART method '.{method}()'; supported: \
+                 .write(text), .writechar(code), .any(), \
+                 .readchar() and .read(1)"
+            ),
+        )
+    }
+
+    /// Statements that send a string / list of byte codes:
+    /// `uart.write("hello")`, `uart.write(message)`,
+    /// `uart.write([72, 105])`, `uart.write(data)`. Returns
+    /// None when the expression is none of those (a number, a
+    /// pin...), so the caller can phrase its own error. The
+    /// length is known at compile time, so this unrolls to one
+    /// send per byte.
+    fn uart_write_stmts(
+        &mut self,
+        expr: &PyExpr,
+        scope: &Scope,
+    ) -> Result<Option<Vec<Stmt>>, String> {
+        if let Some(operand) = self.str_operand(expr, scope)? {
+            let mut stmts = Vec::new();
+            for elem in &operand.elems {
+                stmts.push(Stmt::UartWriteByte(self.str_elem_expr(elem, scope)?));
+            }
+            return Ok(Some(stmts));
+        }
+        let elements: Vec<PyExpr> = match &expr.kind {
+            PyExprKind::List(items) | PyExprKind::Tuple(items) => items.clone(),
+            PyExprKind::Name(name) => {
+                let Some(info) = self.array_info(name, scope) else {
+                    return Ok(None);
+                };
+                if info.kind == ArrayKind::Str {
+                    return Ok(None); // handled by str_operand above
+                }
+                (0..info.len)
+                    .map(|i| PyExpr {
+                        kind: PyExprKind::Index(
+                            Box::new(PyExpr {
+                                kind: PyExprKind::Name(name.clone()),
+                                line: expr.line,
+                            }),
+                            Box::new(PyExpr {
+                                kind: PyExprKind::Int(i as i64),
+                                line: expr.line,
+                            }),
+                        ),
+                        line: expr.line,
+                    })
+                    .collect()
+            }
+            _ => return Ok(None),
+        };
+        let mut stmts = Vec::new();
+        for element in &elements {
+            stmts.push(Stmt::UartWriteByte(self.expr(element, scope)?));
+        }
+        Ok(Some(stmts))
+    }
+
+    /// A UART method as a value: `.any()`, `.readchar()`,
+    /// `.read(1)` (all return a u8 code / flag).
+    fn uart_method_expr(
+        &mut self,
+        method: &str,
+        args: &[PyExpr],
+        line: usize,
+    ) -> Result<Expr, String> {
+        match method {
+            "any" => {
+                if !args.is_empty() {
+                    return Err(err(line, ".any() takes no arguments"));
+                }
+                Ok(Expr::UartAny)
+            }
+            "readchar" => {
+                if !args.is_empty() {
+                    return Err(err(line, ".readchar() takes no arguments"));
+                }
+                Ok(Expr::UartReadChar)
+            }
+            "read" => {
+                // read(1) returns the byte code itself (a u8),
+                // not a bytes object: there is no runtime bytes
+                // type to return. Blocking, like readchar().
+                let count = match args {
+                    [] => 1,
+                    [arg] => const_eval(arg).ok_or_else(|| {
+                        err(
+                            arg.line,
+                            ".read() count must be the literal 1: \
+                             code = uart.read(1)",
+                        )
+                    })?,
+                    _ => {
+                        return Err(err(
+                            line,
+                            ".read() takes at most one argument: \
+                             code = uart.read(1)",
+                        ));
+                    }
+                };
+                if count != 1 {
+                    return Err(err(
+                        line,
+                        format!(
+                            ".read({count}) is not supported: bytes \
+                             are read one at a time here; loop over \
+                             .readchar() (or .read(1)) and store \
+                             the codes in a fixed-size list"
+                        ),
+                    ));
+                }
+                Ok(Expr::UartReadChar)
+            }
+            "write" | "writechar" => Err(err(
+                line,
+                format!(
+                    ".{method}() is a statement, not a value; \
+                     put it on its own line"
+                ),
+            )),
+            other => Err(self.unknown_uart_method_error(other, line)),
+        }
+    }
+
+    /// A UART method as a statement: writes, plus reads whose
+    /// value is discarded.
+    fn uart_method_stmt(
+        &mut self,
+        method: &str,
+        args: &[PyExpr],
+        line: usize,
+        scope: &Scope,
+    ) -> Result<Vec<Stmt>, String> {
+        match method {
+            "write" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        line,
+                        ".write() takes exactly one argument: \
+                         uart.write(\"hello\")",
+                    ));
+                }
+                match self.uart_write_stmts(&args[0], scope)? {
+                    Some(stmts) => Ok(stmts),
+                    None => Err(err(
+                        args[0].line,
+                        ".write() needs a string or a list of byte \
+                         codes: uart.write(\"hello\"), \
+                         uart.write(message) or \
+                         uart.write([72, 105]); for one code use \
+                         uart.writechar(code), for a number use \
+                         print(value)",
+                    )),
+                }
+            }
+            "writechar" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        line,
+                        ".writechar() takes exactly one argument: \
+                         uart.writechar(65)",
+                    ));
+                }
+                if let Some(operand) = self.str_operand(&args[0], scope)? {
+                    if operand.elems.len() != 1 {
+                        return Err(err(
+                            args[0].line,
+                            format!(
+                                ".writechar() sends one character, \
+                                 {} has {}; use .write(...) for \
+                                 text",
+                                operand.display,
+                                operand.elems.len()
+                            ),
+                        ));
+                    }
+                    let elem = operand.elems[0].clone();
+                    return Ok(vec![Stmt::UartWriteByte(
+                        self.str_elem_expr(&elem, scope)?,
+                    )]);
+                }
+                Ok(vec![Stmt::UartWriteByte(self.expr(&args[0], scope)?)])
+            }
+            "any" | "readchar" | "read" => {
+                let value = self.uart_method_expr(method, args, line)?;
+                Ok(vec![Stmt::Discard(value)])
+            }
+            other => Err(self.unknown_uart_method_error(other, line)),
+        }
+    }
+
+    /// One `print(...)` argument as send statements: a string
+    /// goes out as-is, a list/tuple of numbers as `[1, 2]`,
+    /// True/False as words, and any u8/u16 value as decimal
+    /// digits (no leading zeros).
+    fn print_arg_stmts(
+        &mut self,
+        arg: &PyExpr,
+        scope: &Scope,
+    ) -> Result<Vec<Stmt>, String> {
+        if let PyExprKind::Bool(value) = &arg.kind {
+            let text: &[u8] = if *value { b"True" } else { b"False" };
+            return Ok(text
+                .iter()
+                .map(|byte| Stmt::UartWriteByte(Expr::Lit(*byte as u32)))
+                .collect());
+        }
+        // A named list/tuple (strings fall through to the write
+        // path below) prints Python-style: [1, 2, 3].
+        let array: Option<(Vec<PyExpr>, ArrayKind)> = match &arg.kind {
+            PyExprKind::List(items) => Some((items.clone(), ArrayKind::List)),
+            PyExprKind::Tuple(items) => Some((items.clone(), ArrayKind::Tuple)),
+            PyExprKind::Name(name) => self.array_info(name, scope).and_then(|info| {
+                if info.kind == ArrayKind::Str {
+                    None
+                } else {
+                    let elements = (0..info.len)
+                        .map(|i| PyExpr {
+                            kind: PyExprKind::Index(
+                                Box::new(PyExpr {
+                                    kind: PyExprKind::Name(name.clone()),
+                                    line: arg.line,
+                                }),
+                                Box::new(PyExpr {
+                                    kind: PyExprKind::Int(i as i64),
+                                    line: arg.line,
+                                }),
+                            ),
+                            line: arg.line,
+                        })
+                        .collect();
+                    Some((elements, info.kind))
+                }
+            }),
+            _ => None,
+        };
+        if let Some((elements, kind)) = array {
+            let (open, close) = if kind == ArrayKind::Tuple {
+                (b'(', b')')
+            } else {
+                (b'[', b']')
+            };
+            let mut stmts = vec![Stmt::UartWriteByte(Expr::Lit(open as u32))];
+            for (index, element) in elements.iter().enumerate() {
+                if index > 0 {
+                    stmts.push(Stmt::UartWriteByte(Expr::Lit(b',' as u32)));
+                    stmts.push(Stmt::UartWriteByte(Expr::Lit(b' ' as u32)));
+                }
+                stmts.push(Stmt::UartPrintDec(self.expr16(element, scope)?));
+            }
+            stmts.push(Stmt::UartWriteByte(Expr::Lit(close as u32)));
+            return Ok(stmts);
+        }
+        if let Some(stmts) = self.uart_write_stmts(arg, scope)? {
+            return Ok(stmts);
+        }
+        // A number (u8 or u16, pin/ADC reads, calls...): decimal.
+        Ok(vec![Stmt::UartPrintDec(self.expr16(arg, scope)?)])
+    }
+
+    /// `print(...)`: send each argument over the UART, joined
+    /// by `sep` (a space by default), finished by `end` (a
+    /// newline by default). With no UART created yet, print
+    /// creates the default 9600-baud one.
+    fn print_stmt(
+        &mut self,
+        args: &[PyExpr],
+        kwargs: &[(String, PyExpr)],
+        line: usize,
+        scope: &Scope,
+    ) -> Result<Vec<Stmt>, String> {
+        let mut sep: Option<StrOperand> = None;
+        let mut end: Option<StrOperand> = None;
+        for (name, value) in kwargs {
+            let slot = match name.as_str() {
+                "sep" => &mut sep,
+                "end" => &mut end,
+                other => {
+                    return Err(err(
+                        line,
+                        format!(
+                            "print() got an unknown keyword \
+                             '{other}='; supported: sep= and end= \
+                             (strings), e.g. print(a, b, sep=\"-\", \
+                             end=\"\\r\\n\")"
+                        ),
+                    ));
+                }
+            };
+            if slot.is_some() {
+                return Err(err(
+                    line,
+                    format!("print() got '{name}=' twice"),
+                ));
+            }
+            let Some(operand) = self.str_operand(value, scope)? else {
+                return Err(err(
+                    value.line,
+                    format!(
+                        "print() {name}= must be a string: \
+                         print(a, b, {name}=\" \")"
+                    ),
+                ));
+            };
+            *slot = Some(operand);
+        }
+        self.print_uart_config(line)?;
+        let sep = sep.unwrap_or(StrOperand {
+            elems: vec![StrElem::Byte(b' ')],
+            display: "the default separator".to_string(),
+        });
+        let end = end.unwrap_or(StrOperand {
+            elems: vec![StrElem::Byte(b'\n')],
+            display: "the default end".to_string(),
+        });
+        let mut stmts = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            if index > 0 {
+                for elem in &sep.elems {
+                    stmts.push(Stmt::UartWriteByte(
+                        self.str_elem_expr(elem, scope)?,
+                    ));
+                }
+            }
+            stmts.extend(self.print_arg_stmts(arg, scope)?);
+        }
+        for elem in &end.elems {
+            stmts.push(Stmt::UartWriteByte(self.str_elem_expr(elem, scope)?));
+        }
+        Ok(stmts)
+    }
 }
 
 /// Format milli-Hz like the assembly comments: whole Hz when
@@ -4333,6 +5018,57 @@ fn pwm_config_for_freq(freq_requested: u32) -> PwmConfig {
         pr2: (period_counts - 1) as u8,
         freq_actual_millihz: (1_000_000_000 + denom / 2) / denom,
     }
+}
+
+/// Pick SPBRG/BRGH for a requested baud rate at a 4 MHz
+/// crystal: asynchronous baud = Fosc / (16 * (SPBRG + 1)) with
+/// BRGH = 1, Fosc / (64 * (SPBRG + 1)) with BRGH = 0. The
+/// closest setting wins (ties go to BRGH = 1), but only when
+/// it lands within 2.5% of the request: past that, a serial
+/// link corrupts bytes, so it is an error instead. At 4 MHz
+/// that makes 9600 (9615 real, SPBRG 25) and 19200 (19231
+/// real, SPBRG 12) the practical rates; 38400 and up cannot
+/// be hit closely enough (115200's nearest is 125000, 8.5%
+/// off) and are rejected with the nearest rate named.
+fn uart_config_for_baud(baud_requested: u32, line: usize) -> Result<UartConfig, String> {
+    let mut best: Option<(u64, u8, bool, u64)> = None;
+    // (error in milli-baud, SPBRG, BRGH, actual milli-baud)
+    for brgh in [true, false] {
+        let divisor: u64 = if brgh { 16 } else { 64 };
+        for spbrg in 0..=255u16 {
+            let denom = divisor * (spbrg as u64 + 1);
+            let actual_millibaud = 4_000_000_000 / denom;
+            let error = actual_millibaud.abs_diff(baud_requested as u64 * 1000);
+            if best.is_none_or(|(best_error, _, _, _)| error < best_error) {
+                best = Some((error, spbrg as u8, brgh, actual_millibaud));
+            }
+        }
+    }
+    let (error, spbrg, brgh, actual_millibaud) =
+        best.expect("search space is non-empty");
+    // 2.5% of the request, in milli-baud.
+    if error > baud_requested as u64 * 25 {
+        let nearest = (actual_millibaud + 500) / 1000;
+        let percent_tenths = error / (baud_requested as u64 * 10);
+        return Err(err(
+            line,
+            format!(
+                "{baud_requested} baud cannot be reached at a \
+                 4 MHz crystal: the nearest setting is {nearest} \
+                 baud ({}.{}% off), which would corrupt bytes; \
+                 use 9600 or 19200 baud instead (9615 / 19231 \
+                 real, well within tolerance)",
+                percent_tenths / 10,
+                percent_tenths % 10
+            ),
+        ));
+    }
+    Ok(UartConfig {
+        baud_requested,
+        baud_actual: ((actual_millibaud + 500) / 1000) as u32,
+        spbrg,
+        brgh,
+    })
 }
 
 /// The 16F877A analog inputs: AN0-AN7 on RA0, RA1, RA2, RA3, RA5,
@@ -4538,7 +5274,7 @@ impl Translator {
             | PyStmtKind::AugAssignAttr { attr, .. } => Err(err(
                 line,
                 format!(
-                    "cannot assign to attribute '{attr}' here: only                      class fields (obj.campo / self.campo) can be assigned"
+                    "cannot assign to attribute '{attr}' here: only                      class fields (obj.field / self.field) can be assigned"
                 ),
             )),
             PyStmtKind::Class { name, .. } => Err(err(
@@ -4644,6 +5380,7 @@ impl Translator {
                     || self.pins.contains_key(name)
                     || self.adcs.contains_key(name)
                     || self.pwms.contains_key(name)
+                    || self.uarts.contains_key(name)
                 {
                     return Err(err(
                         line,
@@ -4751,6 +5488,12 @@ impl Translator {
                         format!("'{name}' is already a PWM; use another name for the pin"),
                     ));
                 }
+                if self.uarts.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already a UART; use another name for the pin"),
+                    ));
+                }
                 self.reject_kwargs(kwargs, line, "Pin")?;
                 let via_machine = matches!(&func.kind, PyExprKind::Attr(..));
                 let (pin, output) = self.parse_pin_constructor(args, line, via_machine)?;
@@ -4789,6 +5532,12 @@ impl Translator {
                     return Err(err(
                         line,
                         format!("'{name}' is already a PWM; use another name for the ADC"),
+                    ));
+                }
+                if self.uarts.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already a UART; use another name for the ADC"),
                     ));
                 }
                 self.reject_kwargs(kwargs, line, "ADC")?;
@@ -4844,6 +5593,12 @@ impl Translator {
                         ),
                     ));
                 }
+                if self.uarts.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already a UART; use another name for the PWM"),
+                    ));
+                }
                 let via_machine = matches!(&func.kind, PyExprKind::Attr(..));
                 let (info, initial_duty) =
                     self.parse_pwm_constructor(args, kwargs, line, via_machine)?;
@@ -4859,6 +5614,50 @@ impl Translator {
                     None => Ok(Vec::new()),
                 };
             }
+            // uart = UART(1, baudrate=9600)
+            if self.is_uart_constructor(func) {
+                if scope.params.contains(name) || self.declared.contains(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already a variable; use another name for the UART"),
+                    ));
+                }
+                if self.pins.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already a pin; use another name for the UART"),
+                    ));
+                }
+                if self.adcs.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already an ADC; use another name for the UART"),
+                    ));
+                }
+                if self.pwms.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already a PWM; use another name for the UART"),
+                    ));
+                }
+                if self.uarts.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "'{name}' is already a UART; use it with \
+                             {name}.write(...) / print(...) instead \
+                             of recreating it"
+                        ),
+                    ));
+                }
+                let via_machine = matches!(&func.kind, PyExprKind::Attr(..));
+                let config =
+                    self.parse_uart_constructor(args, kwargs, line, via_machine)?;
+                self.uarts.insert(name.to_string(), config);
+                // No statement here: the one-time setup is
+                // inserted at the start of main.
+                return Ok(Vec::new());
+            }
         }
         // other = sensor  (ADC alias, same channel)
         if let PyExprKind::Name(other) = &expr.kind {
@@ -4867,6 +5666,7 @@ impl Translator {
                     || self.declared.contains(name)
                     || self.pins.contains_key(name)
                     || self.pwms.contains_key(name)
+                    || self.uarts.contains_key(name)
                 {
                     return Err(err(
                         line,
@@ -4884,6 +5684,7 @@ impl Translator {
                     || self.declared.contains(name)
                     || self.adcs.contains_key(name)
                     || self.pwms.contains_key(name)
+                    || self.uarts.contains_key(name)
                 {
                     return Err(err(
                         line,
@@ -4911,6 +5712,25 @@ impl Translator {
                 return Ok(Vec::new());
             }
         }
+        // other = uart  (UART alias, same USART)
+        if let PyExprKind::Name(other) = &expr.kind {
+            if let Some(&config) = self.uarts.get(other) {
+                if scope.params.contains(name)
+                    || self.declared.contains(name)
+                    || self.pins.contains_key(name)
+                    || self.adcs.contains_key(name)
+                    || self.pwms.contains_key(name)
+                    || self.uarts.contains_key(name)
+                {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already taken; use another name for the UART"),
+                    ));
+                }
+                self.uarts.insert(name.to_string(), config);
+                return Ok(Vec::new());
+            }
+        }
         if self.pins.contains_key(name) {
             return Err(err(
                 line,
@@ -4934,6 +5754,15 @@ impl Translator {
                 format!(
                     "'{name}' is a PWM; drive it with {name}.duty_u8(x) \
                      or {name}.duty_u16(x)"
+                ),
+            ));
+        }
+        if self.uarts.contains_key(name) {
+            return Err(err(
+                line,
+                format!(
+                    "'{name}' is a UART; use it with {name}.write(...) \
+                     or print(...)"
                 ),
             ));
         }
@@ -5101,11 +5930,12 @@ impl Translator {
         if self.pins.contains_key(name)
             || self.adcs.contains_key(name)
             || self.pwms.contains_key(name)
+                    || self.uarts.contains_key(name)
         {
             return Err(err(
                 line,
                 format!(
-                    "'{name}' is already a pin/ADC/PWM; use another \
+                    "'{name}' is already a pin/ADC/PWM/UART; use another \
                      name for the {}",
                     kind.name()
                 ),
@@ -5345,12 +6175,13 @@ impl Translator {
                 || self.pins.contains_key(name)
                 || self.adcs.contains_key(name)
                 || self.pwms.contains_key(name)
+                    || self.uarts.contains_key(name)
                 || self.array_info(name, scope).is_some()
             {
                 return Err(err(
                     line,
                     format!(
-                        "'{name}' is already a function/pin/ADC/PWM/list/string;                   unpack into plain u8 variables"
+                        "'{name}' is already a function/pin/ADC/PWM/UART/list/string;                   unpack into plain u8 variables"
                     ),
                 ));
             }
@@ -5434,6 +6265,12 @@ impl Translator {
             return Err(err(
                 line,
                 format!("'{name}' is a PWM; it cannot be used with augmented assignment"),
+            ));
+        }
+        if self.uarts.contains_key(name) {
+            return Err(err(
+                line,
+                format!("'{name}' is a UART; it cannot be used with augmented assignment"),
             ));
         }
         if let Some(info) = self.array_info(name, scope) {
@@ -5527,12 +6364,13 @@ impl Translator {
         if self.pins.contains_key(var)
             || self.adcs.contains_key(var)
             || self.pwms.contains_key(var)
+            || self.uarts.contains_key(var)
             || self.functions.contains_key(var)
             || self.array_info(var, scope).is_some()
         {
             return Err(err(
                 line,
-                format!("'{var}' is already a pin/ADC/PWM/function/list/string; use another loop variable"),
+                format!("'{var}' is already a pin/ADC/PWM/UART/function/list/string; use another loop variable"),
             ));
         }
         if scope.active_for.iter().any(|active| active == var) {
@@ -5840,6 +6678,9 @@ impl Translator {
                         self.translate_call_args(name, &sig, args, line, scope)?;
                     return Ok(vec![Stmt::Call { name: name.clone(), args, line }]);
                 }
+                if name == "print" {
+                    return self.print_stmt(args, kwargs, line, scope);
+                }
                 if matches!(name.as_str(), "sleep" | "sleep_ms" | "sleep_us") {
                     let imported = match name.as_str() {
                         "sleep" => self.imports.sleep,
@@ -5881,6 +6722,11 @@ impl Translator {
                         ));
                     }
                     return self.sleep_stmt(method, args, line, scope);
+                }
+                // UART methods: uart.write("hello"), uart.writechar(c),
+                // and direct UART(1, 9600).write(...) too.
+                if self.uart_target(obj, line)?.is_some() {
+                    return self.uart_method_stmt(method, args, line, scope);
                 }
                 // PWM methods: motor.duty_u8(x), motor.deinit(), ...
                 if let Some(info) = self.pwm_target(obj, line)? {
@@ -5959,17 +6805,19 @@ impl Translator {
                         return Err(err(
                             line,
                             format!(
-                                "undefined name '{name}' (is it a pin, ADC or PWM? \
-                                 create it first: {name} = Pin(\"RB0\", Pin.OUT), \
-                                 {name} = ADC(Pin(\"RA0\")) or \
-                                 {name} = PWM(Pin(\"RC2\"), freq=1000))"
+                                "undefined name '{name}' (is it a pin, ADC, PWM \
+                                 or UART? create it first: \
+                                 {name} = Pin(\"RB0\", Pin.OUT), \
+                                 {name} = ADC(Pin(\"RA0\")), \
+                                 {name} = PWM(Pin(\"RC2\"), freq=1000) or \
+                                 {name} = UART(1, baudrate=9600))"
                             ),
                         ));
                     }
                     return Err(err(
                         line,
                         format!(
-                            "'{name}' is not a pin, ADC or PWM, so it has no method '.{method}()'"
+                            "'{name}' is not a pin, ADC, PWM or UART, so it has no method '.{method}()'"
                         ),
                     ));
                 }
@@ -6355,7 +7203,8 @@ fn check_recursion(defs: &[&PyStmt]) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 const BUILTIN_NAMES: &[&str] = &[
-    "Pin", "ADC", "PWM", "machine", "time", "sleep", "sleep_ms", "sleep_us",
+    "Pin", "ADC", "PWM", "UART", "machine", "time", "sleep", "sleep_ms",
+    "sleep_us",
 ];
 
 fn is_builtin_module(path: &[String]) -> bool {
@@ -7011,7 +7860,7 @@ fn build_bindings(
                         ));
                     }
                     let provided: &[&str] = if path[0] == "machine" {
-                        &["Pin", "ADC", "PWM"]
+                        &["Pin", "ADC", "PWM", "UART"]
                     } else {
                         &["sleep", "sleep_ms", "sleep_us"]
                     };
@@ -7532,7 +8381,7 @@ impl<'a> Rewriter<'a> {
                     && !self.module().builtin_names.contains(name)
                 {
                     let hint = match name.as_str() {
-                        "Pin" | "ADC" | "PWM" => {
+                        "Pin" | "ADC" | "PWM" | "UART" => {
                             format!("add 'from machine import {name}' at the top of this file")
                         }
                         "machine" => "add 'import machine' at the top of this file".to_string(),
@@ -7921,7 +8770,7 @@ fn prune_unreachable(stmts: Vec<PyStmt>) -> Vec<PyStmt> {
 //
 // A class is a compile-time template. Each instance created at
 // the top level (`led = Led(Pin("RB0", Pin.OUT))`) reserves its
-// u8 fields as ordinary variables (`led__state`), a Pin/ADC/PWM
+// u8 fields as ordinary variables (`led__state`), a Pin/ADC/PWM/UART
 // field becomes a named pin object (`led__pin`), and every method
 // compiles to a plain function per instance
 // (`__cls_Led__toggle__led`) with `self` resolved to that
@@ -7939,8 +8788,9 @@ enum FieldKind {
     Pin,
     Adc,
     Pwm,
+    Uart,
     /// `self.pin = pin` in __init__: the kind is decided by the
-    /// argument each instance passes (a Pin/ADC/PWM constructor
+    /// argument each instance passes (a Pin/ADC/PWM/UART constructor
     /// or object, or a plain u8 value).
     Param,
     /// `self.data = [1, 2, 3]` / `self.name = "hello"` in
@@ -8031,6 +8881,7 @@ fn constructor_kind(expr: &PyExpr) -> Option<FieldKind> {
             "Pin" => Some(FieldKind::Pin),
             "ADC" => Some(FieldKind::Adc),
             "PWM" => Some(FieldKind::Pwm),
+            "UART" => Some(FieldKind::Uart),
             _ => None,
         },
         PyExprKind::Attr(obj, attr)
@@ -8040,6 +8891,7 @@ fn constructor_kind(expr: &PyExpr) -> Option<FieldKind> {
                 "Pin" => Some(FieldKind::Pin),
                 "ADC" => Some(FieldKind::Adc),
                 "PWM" => Some(FieldKind::Pwm),
+                "UART" => Some(FieldKind::Uart),
                 _ => None,
             }
         }
@@ -8203,7 +9055,7 @@ fn collect_classes(
                                             stmt.line,
                                             format!(
                                                 "field 'self.{attr}' of class \
-                                                 {display} is a Pin/ADC/PWM; \
+                                                 {display} is a Pin/ADC/PWM/UART; \
                                                  create it in __init__, not \
                                                  in {method_name}"
                                             ),
@@ -8386,7 +9238,7 @@ struct Desugar {
     instances: HashMap<String, InstanceInfo>,
     generated: Vec<PyStmt>,
     generated_names: HashSet<String>,
-    /// Names of pin/ADC/PWM objects created at the top level, to
+    /// Names of pin/ADC/PWM/UART objects created at the top level, to
     /// tell `Led(led_existente)` from `Led(5)`.
     hardware_objects: HashMap<String, FieldKind>,
 }
@@ -8486,6 +9338,7 @@ impl Desugar {
                                 FieldKind::Pin
                                     | FieldKind::Adc
                                     | FieldKind::Pwm
+                                    | FieldKind::Uart
                                     | FieldKind::List {
                                         kind: ArrayKind::Str,
                                         ..
@@ -8627,7 +9480,7 @@ impl Desugar {
                         line,
                         format!(
                             "'{name}' is an object; assign its fields \
-                             ({name}.campo = ...) or create it again \
+                             ({name}.field = ...) or create it again \
                              with its class"
                         ),
                     ));
@@ -8643,7 +9496,7 @@ impl Desugar {
                         line,
                         format!(
                             "'{name}' is an object; use a field: \
-                             {name}.campo += ..."
+                             {name}.field += ..."
                         ),
                     ));
                 }
@@ -8779,7 +9632,7 @@ impl Desugar {
                 line,
                 format!(
                     "cannot assign to '{target}.{attr}': only class \
-                     fields (obj.campo / self.campo) can be assigned"
+                     fields (obj.field / self.field) can be assigned"
                 ),
             ));
         };
@@ -8882,7 +9735,7 @@ impl Desugar {
             return Err(err(
                 line,
                 format!(
-                    "field '{attr}' holds a Pin/ADC/PWM object and \
+                    "field '{attr}' holds a Pin/ADC/PWM/UART object and \
                      cannot be reassigned; drive it with its methods"
                 ),
             ));
@@ -8974,7 +9827,7 @@ impl Desugar {
                         format!(
                             "argument '{param}' of {display}.__init__ \
                              is a string but is never stored in a \
-                             field (self.algo = {param}); strings \
+                             field (self.field = {param}); strings \
                              cannot be passed as plain parameters"
                         ),
                     ));
@@ -9044,8 +9897,8 @@ impl Desugar {
                         line,
                         format!(
                             "argument '{param}' of {display}.__init__ is \
-                             a Pin/ADC/PWM but is never stored in a \
-                             field (self.algo = {param}); objects \
+                             a Pin/ADC/PWM/UART but is never stored in a \
+                             field (self.field = {param}); objects \
                              cannot be passed as plain parameters"
                         ),
                     ));
@@ -9203,7 +10056,7 @@ impl Desugar {
                         format!(
                             "object '{name}' cannot be used as a value \
                              or passed as a parameter; use its fields \
-                             and methods ({name}.campo, {name}.metodo())"
+                             and methods ({name}.field, {name}.method())"
                         ),
                     ));
                 }
@@ -9251,7 +10104,7 @@ impl Desugar {
                         return Err(err(
                             line,
                             format!(
-                                "field '{attr}' holds a Pin/ADC/PWM \
+                                "field '{attr}' holds a Pin/ADC/PWM/UART \
                                  object; use its methods, e.g. \
                                  .{attr}.on() / .{attr}.read()"
                             ),
@@ -9272,7 +10125,7 @@ impl Desugar {
             }
             PyExprKind::Call { func, args, kwargs } => {
                 if let PyExprKind::Attr(obj, method) = &func.kind {
-                    // obj.metodo(...) / self.metodo(...)
+                    // obj.method(...) / self.method(...)
                     if let Some(instance) = self.resolve_instance(obj, scope) {
                         if !kwargs.is_empty() {
                             return Err(err(
@@ -9290,7 +10143,7 @@ impl Desugar {
                                 return Err(err(
                                     line,
                                     format!(
-                                        "field '{method}' is a Pin/ADC/PWM \
+                                        "field '{method}' is a Pin/ADC/PWM/UART \
                                          object; call its methods: \
                                          .{method}.on()"
                                     ),
@@ -9697,9 +10550,12 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
         pins: HashMap::new(),
         adcs: HashMap::new(),
         pwms: HashMap::new(),
+        uarts: HashMap::new(),
         adc_channels: Vec::new(),
         pwm_channels: Vec::new(),
         pwm_config: None,
+        uart_config: None,
+        digital_pins: Vec::new(),
         declared: HashSet::new(),
         vars16: HashSet::new(),
         imports: Imports::default(),
@@ -9824,6 +10680,9 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
     for pwm_name in translator.pwms.keys() {
         globals.remove(pwm_name);
     }
+    for uart_name in translator.uarts.keys() {
+        globals.remove(uart_name);
+    }
     // Lists stay in globals: functions may index a top-level
     // list, and availability is how that is checked.
 
@@ -9833,6 +10692,7 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
     let main_pins = translator.pins.clone();
     let main_adcs = translator.adcs.clone();
     let main_pwms = translator.pwms.clone();
+    let main_uarts = translator.uarts.clone();
     let mut functions = Vec::new();
     for stmt in defs {
         let PyStmtKind::Def {
@@ -9849,6 +10709,7 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
         translator.pins = main_pins.clone();
         translator.adcs = main_adcs.clone();
         translator.pwms = main_pwms.clone();
+        translator.uarts = main_uarts.clone();
         translator.imports = final_imports.clone();
         let mut scope = Scope {
             in_function: true,
@@ -9911,6 +10772,22 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
                 pcfg,
                 pins: translator.adc_channels.clone(),
                 analog_mask,
+            },
+        );
+    }
+
+    // One-time UART setup at the very start of main, when a
+    // UART was created or print fixed the default. Programs
+    // without either get no setup statement, so their .hex is
+    // unchanged.
+    if let Some(config) = translator.uart_config {
+        body.insert(
+            0,
+            Stmt::UartSetup {
+                spbrg: config.spbrg,
+                brgh: config.brgh,
+                baud_requested: config.baud_requested,
+                baud_actual: config.baud_actual,
             },
         );
     }
