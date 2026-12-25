@@ -87,6 +87,13 @@ pub enum Cond {
     True,
     False,
     Cmp(Expr, CmpOp, Expr),
+    /// `a and b` in a condition. Codegen short-circuits: when the
+    /// left side is false it jumps straight out, so the right side
+    /// (a pin read, a call) is never evaluated.
+    And(Box<Cond>, Box<Cond>),
+    /// `a or b` in a condition, short-circuiting the same way:
+    /// a true left side skips the right side entirely.
+    Or(Box<Cond>, Box<Cond>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -137,6 +144,14 @@ pub enum Stmt {
     /// `return expr` inside a `def` body. `None` is a bare `return`,
     /// which returns 0.
     Return { expr: Option<Expr>, line: usize },
+    /// `break` — leave the innermost enclosing loop. The frontend
+    /// rejects it outside a loop (a `def` body starts fresh, so a
+    /// break there never reaches the caller's loop).
+    Break { line: usize },
+    /// `continue` — jump to the next iteration of the innermost
+    /// loop: re-test the `while` condition, or run the `for`
+    /// counter increment first and then re-test.
+    Continue { line: usize },
 }
 
 /// A user function: `def nombre(param1, param2):`. Definitions

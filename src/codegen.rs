@@ -90,6 +90,7 @@ pub fn generate(program: &Program) -> Result<Assembler, String> {
         next_var: FIRST_VAR,
         label_counter: 0,
         for_depth: 0,
+        loops: Vec::new(),
         functions: HashMap::new(),
         current_params: HashMap::new(),
         scratch: vec![MAIN_SCRATCH],
@@ -248,9 +249,16 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
         }
     }
     fn in_cond<'a>(cond: &'a Cond, out: &mut Vec<&'a str>) {
-        if let Cond::Cmp(left, _, right) = cond {
-            in_expr(left, out);
-            in_expr(right, out);
+        match cond {
+            Cond::Cmp(left, _, right) => {
+                in_expr(left, out);
+                in_expr(right, out);
+            }
+            Cond::And(left, right) | Cond::Or(left, right) => {
+                in_cond(left, out);
+                in_cond(right, out);
+            }
+            Cond::True | Cond::False => {}
         }
     }
     for stmt in stmts {
@@ -301,6 +309,20 @@ fn uses_delay(stmts: &[Stmt]) -> bool {
     })
 }
 
+/// Jump targets of one enclosing loop, for `break`/`continue`.
+/// Only the innermost loop is reachable, exactly like Python.
+struct LoopLabels {
+    /// `break` target: just past the loop.
+    break_label: String,
+    /// `continue` target: the `while` test, or the `for` counter
+    /// increment (so the counter still advances before re-testing).
+    continue_label: String,
+    /// Whether any `continue` actually jumped here. The `for`
+    /// increment label is only emitted when used, so loops without
+    /// `continue` generate byte-identical assembly to before.
+    continue_used: bool,
+}
+
 struct Codegen {
     asm: Assembler,
     vars: HashMap<String, u8>,
@@ -309,6 +331,10 @@ struct Codegen {
     /// Current for-loop nesting level; picks the limit slot so nested
     /// loops each keep their own bound.
     for_depth: usize,
+    /// Enclosing loops, innermost last. Reset inside each function
+    /// body: a `break` there can never reach the caller's loop
+    /// (the frontend rejects it first; this is belt and braces).
+    loops: Vec<LoopLabels>,
     functions: HashMap<String, FnInfo>,
     /// Parameters of the function being emitted (empty in main).
     /// They shadow globals of the same name.
@@ -388,8 +414,10 @@ impl Codegen {
         self.current_params = info.params.iter().cloned().collect();
         self.current_level = info.level;
         self.for_depth = 0;
+        let saved_loops = std::mem::take(&mut self.loops);
         self.asm.label(&info.label);
         let result = self.block(&function.body);
+        self.loops = saved_loops;
         self.current_params.clear();
         self.current_level = 0;
         result?;
@@ -542,7 +570,15 @@ impl Codegen {
                 let end_label = self.fresh_label("endwhile");
                 self.asm.label(&start_label);
                 self.jump_if_false(cond, &end_label)?;
-                self.block(body)?;
+                // break -> end, continue -> re-test the condition.
+                self.loops.push(LoopLabels {
+                    break_label: end_label.clone(),
+                    continue_label: start_label.clone(),
+                    continue_used: false,
+                });
+                let body_result = self.block(body);
+                self.loops.pop();
+                body_result?;
                 self.asm.goto(&start_label);
                 self.asm.label(&end_label);
                 Ok(())
@@ -596,11 +632,24 @@ impl Codegen {
                     .emit("SUBWF __cmp,W".to_string(), asm::subwf_w(scratch.cmp));
                 self.skip_jump_if_bit(STATUS, C_FLAG, false, &end_label);
 
+                // break -> end, continue -> the increment below, so
+                // the counter advances before the bound is re-tested
+                // (skipping it would loop forever on the same value).
+                let continue_label = self.fresh_label("for_next");
+                self.loops.push(LoopLabels {
+                    break_label: end_label.clone(),
+                    continue_label: continue_label.clone(),
+                    continue_used: false,
+                });
                 self.for_depth += 1;
                 let body_result = self.block(body);
                 self.for_depth -= 1;
+                let loop_labels = self.loops.pop().expect("loop just pushed");
                 body_result?;
 
+                if loop_labels.continue_used {
+                    self.asm.label(&continue_label);
+                }
                 self.asm
                     .emit(format!("INCF {var},F"), asm::incf_f(address));
                 self.asm.goto(&start_label);
@@ -616,6 +665,26 @@ impl Codegen {
                     }
                 }
                 self.asm.emit("RETURN".to_string(), asm::return_());
+                Ok(())
+            }
+            Stmt::Break { line } => {
+                let target = self
+                    .loops
+                    .last()
+                    .map(|loop_labels| loop_labels.break_label.clone())
+                    .ok_or_else(|| format!("line {line}: 'break' outside a loop"))?;
+                self.asm.goto(&target);
+                Ok(())
+            }
+            Stmt::Continue { line } => {
+                let target = {
+                    let loop_labels = self.loops.last_mut().ok_or_else(|| {
+                        format!("line {line}: 'continue' outside a loop")
+                    })?;
+                    loop_labels.continue_used = true;
+                    loop_labels.continue_label.clone()
+                };
+                self.asm.goto(&target);
                 Ok(())
             }
         }
@@ -706,6 +775,24 @@ impl Codegen {
                 self.asm.goto(false_label);
                 Ok(())
             }
+            // `a and b`: either side false jumps out. When `a` is
+            // false the jump skips `b`'s code entirely — that is
+            // the short-circuit (no pin read, no call).
+            Cond::And(left, right) => {
+                self.jump_if_false(left, false_label)?;
+                self.jump_if_false(right, false_label)
+            }
+            // `a or b`: a true `a` jumps over `b`'s code to the
+            // fall-through; only a false `a` evaluates `b`.
+            Cond::Or(left, right) => {
+                let true_label = self.fresh_label("or_true");
+                self.jump_if_true(left, &true_label)?;
+                self.jump_if_false(right, false_label)?;
+                self.asm.label(&true_label);
+                // Attach the label to a NOP so it always exists.
+                self.asm.emit("NOP ; or short-circuit".to_string(), asm::nop());
+                Ok(())
+            }
             Cond::Cmp(left, op, right) => {
                 let cmp = self.scratch().cmp;
                 self.expr(left, 0)?;
@@ -741,6 +828,49 @@ impl Codegen {
                     }
                 }
                 Ok(())
+            }
+        }
+    }
+
+    /// Emit code that jumps to `true_label` when the condition is
+    /// true and falls through when it is false. The dual of
+    /// `jump_if_false`, used for the left side of `or` (and nested
+    /// combinations), with the same short-circuiting: in `a and b`
+    /// a false `a` skips `b`; in `a or b` a true `a` skips `b`.
+    fn jump_if_true(&mut self, cond: &Cond, true_label: &str) -> Result<(), String> {
+        match cond {
+            Cond::True => {
+                self.asm.goto(true_label);
+                Ok(())
+            }
+            Cond::False => Ok(()),
+            // A comparison jumps-if-true exactly when its inverse
+            // jumps-if-false.
+            Cond::Cmp(left, op, right) => {
+                let inverted = match op {
+                    CmpOp::Eq => CmpOp::Ne,
+                    CmpOp::Ne => CmpOp::Eq,
+                    CmpOp::Lt => CmpOp::Ge,
+                    CmpOp::Ge => CmpOp::Lt,
+                    CmpOp::Gt => CmpOp::Le,
+                    CmpOp::Le => CmpOp::Gt,
+                };
+                self.jump_if_false(
+                    &Cond::Cmp(left.clone(), inverted, right.clone()),
+                    true_label,
+                )
+            }
+            Cond::And(left, right) => {
+                let false_label = self.fresh_label("and_false");
+                self.jump_if_false(left, &false_label)?;
+                self.jump_if_true(right, true_label)?;
+                self.asm.label(&false_label);
+                self.asm.emit("NOP ; and short-circuit".to_string(), asm::nop());
+                Ok(())
+            }
+            Cond::Or(left, right) => {
+                self.jump_if_true(left, true_label)?;
+                self.jump_if_true(right, true_label)
             }
         }
     }

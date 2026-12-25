@@ -37,6 +37,7 @@ fn python_examples_compile() {
         ("sequence.py", include_str!("../examples/sequence.py")),
         ("for.py", include_str!("../examples/for.py")),
         ("funciones.py", include_str!("../examples/funciones.py")),
+        ("busqueda.py", include_str!("../examples/busqueda.py")),
     ] {
         let compiled = compile(source)
             .unwrap_or_else(|e| panic!("{name} should compile: {e}"));
@@ -171,7 +172,7 @@ fn conditions_if_elif_else_while() {
          while True:\n    if not boton.value():\n        led.off()\n"
     ));
     ok("x = 1\nif x: x = 2\n"); // inline suite
-    assert!(err("x = 1\nif x and x == 1:\n    x = 2\n").contains("nest if"));
+    ok("x = 1\nif x and x == 1:\n    x = 2\n");
     assert!(err("x = 1\nif 0 < x < 5:\n    x = 2\n").contains("chained"));
     assert!(err("x = 1\ny = x < 5\n").contains("if/while condition"));
     assert!(err("else:\n    pass\n").contains("without a matching 'if'"));
@@ -188,8 +189,8 @@ fn for_range_forms() {
     assert!(err("cosas = 3\nfor i in cosas:\n    pass\n").contains("only support range"));
     assert!(err("for i in range(3):\n    for i in range(3):\n        pass\n")
         .contains("already used by the enclosing for"));
-    assert!(err("while True:\n    break\n").contains("'break' is not supported"));
-    assert!(err("while True:\n    continue\n").contains("'continue' is not supported"));
+    ok("while True:\n    break\n");
+    ok("x = 0\nwhile x < 3:\n    x += 1\n    continue\n");
 }
 
 #[test]
@@ -252,6 +253,166 @@ fn errors_carry_line_numbers() {
     assert!(e.contains("line 5"), "{e}");
     let e = err("def f():\n    return noexiste\nf()\n");
     assert!(e.contains("line 2"), "{e}");
+}
+
+#[test]
+fn break_and_continue_in_loops() {
+    // break leaves while and for; continue skips to the next pass.
+    ok("x = 0\nwhile True:\n    x += 1\n    if x >= 10:\n        break\n");
+    ok("total = 0\nfor i in range(100):\n    if i == 5:\n        break\n    total += i\n");
+    ok("x = 0\nwhile x < 10:\n    x += 1\n    if x == 5:\n        continue\n    x += 1\n");
+    ok("total = 0\nfor i in range(10):\n    if i == 5:\n        continue\n    total += i\n");
+    ok("while True: break\n"); // inline suite
+    // A loop inside a function can break; the caller's loop too.
+    ok("def busca():\n    x = 0\n    while True:\n        x += 1\n        if x > 3:\n            break\n    return x\ny = busca()\n");
+    // continue in a for jumps to the counter increment, not to the
+    // bound test: the __for_next label sits on the INCF itself, so
+    // the counter advances before re-testing.
+    let compiled = ok("total = 0\nfor i in range(10):\n    if i == 5:\n        continue\n    total += i\n");
+    assert!(
+        compiled
+            .asm
+            .lines()
+            .any(|line| line.contains("__for_next") && line.contains("INCF i,F")),
+        "{}",
+        compiled.asm
+    );
+    assert!(compiled.asm.contains("GOTO __for_next"), "{}", compiled.asm);
+    // Loops without continue keep the old shape: no __for_next.
+    let plain = ok("for i in range(3):\n    pass\n");
+    assert!(!plain.asm.contains("__for_next"), "{}", plain.asm);
+    // Nested loops: break/continue only touch the innermost. The
+    // inner break jumps to the inner __endfor (which then appears
+    // twice: loop exit + break), never to the outer one.
+    let nested = ok(
+        "for i in range(3):\n    for j in range(3):\n        if j == 1:\n            break\n    x = i\n",
+    );
+    let endfor_targets: Vec<&str> = nested
+        .asm
+        .lines()
+        .filter_map(|line| line.split("GOTO __endfor").nth(1))
+        .map(|rest| rest.trim())
+        .collect();
+    assert_eq!(endfor_targets.len(), 3, "{}", nested.asm);
+    assert_eq!(
+        endfor_targets.iter().filter(|t| **t == endfor_targets[1]).count(),
+        2,
+        "inner endfor targeted by exit + break: {endfor_targets:?}"
+    );
+    // continue in the inner loop, break in the outer, same program.
+    ok("for i in range(3):\n    for j in range(3):\n        if j == 1:\n            continue\n    if i == 2:\n        break\n");
+}
+
+#[test]
+fn break_continue_outside_loop_is_an_error() {
+    let e = err("break\n");
+    assert!(e.contains("line 1") && e.contains("'break' outside a loop"), "{e}");
+    let e = err("continue\n");
+    assert!(e.contains("line 1") && e.contains("'continue' outside a loop"), "{e}");
+    // Inside an if but no loop around it.
+    let e = err("x = 1\nif x == 1:\n    break\n");
+    assert!(e.contains("line 3") && e.contains("outside a loop"), "{e}");
+    // After the loop has ended.
+    let e = err("for i in range(3):\n    pass\nbreak\n");
+    assert!(e.contains("line 3") && e.contains("outside a loop"), "{e}");
+    // Inside a def with no loop of its own — even when the def is
+    // called from inside a loop, it cannot break the caller's loop.
+    let e = err("def f():\n    break\nf()\n");
+    assert!(e.contains("line 2") && e.contains("'break' outside a loop"), "{e}");
+    let e = err("def f():\n    continue\nwhile True:\n    f()\n");
+    assert!(e.contains("line 2") && e.contains("'continue' outside a loop"), "{e}");
+}
+
+#[test]
+fn and_or_in_conditions() {
+    // Simple, chained, in if/elif/while, mixed with not and pins.
+    ok("x = 1\ny = 2\nif x == 1 and y == 2:\n    x = 3\n");
+    ok("x = 1\nif x == 1 or x == 2:\n    x = 3\nelif x == 3 or x == 4:\n    x = 4\n");
+    ok("x = 1\ny = 2\nz = 3\nif x == 1 and y == 2 and z == 3:\n    x = 4\n");
+    ok("x = 1\nif x == 1 or x == 2 or x == 3:\n    x = 4\n");
+    ok(&format!(
+        "{HEADER}boton = Pin(\"RB1\", Pin.IN)\nx = 0\n\
+         while x < 10 and boton.value():\n    x += 1\n"
+    ));
+    ok(&format!(
+        "{HEADER}boton = Pin(\"RB1\", Pin.IN)\nled = Pin(\"RB0\", Pin.OUT)\n\
+         if boton.value() or not led.value():\n    led.on()\n"
+    ));
+    // Precedence is Python's: not > and > or. Parenthesizing the
+    // other way must generate different code.
+    let plain = ok("x = 1\nif x == 1 or x == 2 and x == 3:\n    x = 4\n");
+    let grouped = ok("x = 1\nif (x == 1 or x == 2) and x == 3:\n    x = 4\n");
+    assert_ne!(plain.words, grouped.words);
+    // `not` binds tighter than `and`.
+    let a = ok("x = 1\ny = 2\nif not x == 1 and y == 2:\n    x = 3\n");
+    let b = ok("x = 1\ny = 2\nif (not x == 1) and y == 2:\n    x = 3\n");
+    assert_eq!(a.words, b.words);
+    // De Morgan: not (a and b) == not a or not b, same code.
+    let a = ok("x = 1\ny = 2\nif not (x == 1 and y == 2):\n    x = 3\n");
+    let b = ok("x = 1\ny = 2\nif not x == 1 or not y == 2:\n    x = 3\n");
+    assert_eq!(a.words, b.words);
+    let a = ok("x = 1\ny = 2\nif not (x == 1 or y == 2):\n    x = 3\n");
+    let b = ok("x = 1\ny = 2\nif not x == 1 and not y == 2:\n    x = 3\n");
+    assert_eq!(a.words, b.words);
+    // A constant left side that decides the result short-circuits
+    // at compile time, like Python never evaluating the right.
+    ok("if False and noexiste:\n    x = 1\n");
+    ok("if True or noexiste:\n    x = 1\n");
+    let a = ok("x = 1\nif True and x == 1:\n    x = 2\n");
+    let b = ok("x = 1\nif x == 1:\n    x = 2\n");
+    assert_eq!(a.words, b.words);
+    // As a value, and/or are rejected with a pointer at if: Python
+    // returns an operand there, not a boolean.
+    let e = err("a = 1\nb = 2\nx = a and b\n");
+    assert!(e.contains("if/while condition") && e.contains("assign inside an if"), "{e}");
+    assert!(err("def f(a, b):\n    return a or b\nx = f(1, 2)\n")
+        .contains("if/while condition"));
+    assert!(err("x = 1 and 2\n").contains("if/while condition"));
+}
+
+#[test]
+fn and_or_short_circuit_in_generated_code() {
+    // `x == 1 and marca()`: the call sits after the jump that
+    // leaves the if when x != 1, so it only runs when x == 1.
+    let compiled = ok(
+        "def marca():\n    return 1\nx = 1\nif x == 1 and marca():\n    x = 2\n",
+    );
+    let asm = &compiled.asm;
+    let jump_out = asm.find("GOTO __else").expect("else jump");
+    let call = asm.find("CALL __fn_marca").expect("call");
+    let else_label = asm.rfind("__else").expect("else label");
+    assert!(jump_out < call && call < else_label, "{asm}");
+    // `x == 1 or marca()`: a true left side jumps over the call.
+    let compiled = ok(
+        "def marca():\n    return 1\nx = 1\nif x == 1 or marca():\n    x = 2\n",
+    );
+    let asm = &compiled.asm;
+    let jump_over = asm.find("GOTO __or_true").expect("or jump");
+    let call = asm.find("CALL __fn_marca").expect("call");
+    let or_label = asm.find("__or_true").expect("or label");
+    // The label definition is the second occurrence (after the GOTO).
+    let or_label_def = asm[or_label + 1..].find("__or_true").unwrap() + or_label + 1;
+    assert!(jump_over < call && call < or_label_def, "{asm}");
+    // Same for a pin read on the right of `and`: the BTFSC only
+    // executes when the left side held.
+    let compiled = ok(&format!(
+        "{HEADER}boton = Pin(\"RB1\", Pin.IN)\nx = 1\n\
+         if x == 1 and boton.value():\n    x = 2\n"
+    ));
+    let asm = &compiled.asm;
+    assert!(
+        asm.find("GOTO __else").unwrap() < asm.find("BTFSC PORTB,1").unwrap(),
+        "{asm}"
+    );
+}
+
+#[test]
+fn busqueda_example_word_count_is_stable() {
+    // break + continue + and/or example: 92 words.
+    let compiled = ok(include_str!("../examples/busqueda.py"));
+    assert_eq!(compiled.word_count(), 92);
+    assert!(compiled.asm.contains("GOTO __for_next"));
+    assert!(compiled.asm.contains("or short-circuit"));
 }
 
 #[test]

@@ -131,8 +131,15 @@ literal de más de 60 segundos es error: usa un lazo.
   tampoco hay (`x // 2` es error); entre literales sí se pliega.
 - Comparaciones `==`, `!=`, `<`, `>`, `<=`, `>=` en condiciones.
   `True`/`False`, `not`, y condición pelona: `if boton.value():` e
-  `if x:` significan «distinto de cero». **Sin `and`/`or`** todavía:
-  anida `if`s. Sin comparaciones encadenadas (`0 < x < 5`).
+  `if x:` significan «distinto de cero». **`and`/`or`** en
+  condiciones de `if`/`elif`/`while`, con la precedencia de Python
+  (`not` > `and` > `or`), paréntesis para agrupar y
+  **cortocircuito** de verdad: en `x == 1 and boton.value()` el pin
+  solo se lee si `x` vale 1, y en `x == 1 or marca()` la función
+  solo se llama si `x` no vale 1. Como **valor** no se vale
+  (`x = a and b` es error: en Python eso devuelve un operando, no
+  un booleano; asigna dentro de un `if`). Sin comparaciones
+  encadenadas (`0 < x < 5`).
 - Los floats solo existen dentro de `time.sleep(...)`; los strings
   solo como nombre de pin. Sin listas, dicts, tuplas ni clases:
   cada variable es un solo `u8`. Sin `print()`: el PIC no tiene
@@ -162,8 +169,13 @@ for i in range(1, 5):     # 1, 2, 3, 4
   **una sola vez** antes del lazo. Se pueden anidar `for` con
   variables distintas (hasta 8 niveles en el código principal, 4
   dentro de una función); reusar la variable del lazo que envuelve
-  es error. Sin `break`/`continue` todavía: usa una variable bandera
-  en la condición del `while`.
+  es error.
+- **`break`** sale del lazo más interno y **`continue`** salta a la
+  siguiente vuelta: en `while` reevalúa la condición y en `for`
+  primero incrementa el contador y luego reevalúa (si no, el lazo
+  nunca avanzaría). Fuera de un lazo son error con línea, y dentro
+  de un `def` solo afectan a los lazos de esa función, nunca al
+  lazo de quien la llama, igual que en Python.
 - `def nombre(param1, param2):` con `return expr` o `return` a secas
   (devuelve 0, igual que llegar al final del cuerpo). Las definiciones
   van solo en el nivel superior, pero pueden estar antes o después
@@ -203,7 +215,9 @@ import que no existe, etc.
 | `time.sleep_ms(x)` | lazo `for` oculto con delay de 1 ms por vuelta |
 | `x = 5` / `x += 1` | `MOVLW`/`ADDWF` + `MOVWF x` |
 | `if x < 10:` | resta `SUBWF` + revisar banderas Z/C |
+| `if a and b:` / `if a or b:` | saltos que se brincan el lado derecho (cortocircuito) |
 | `for i in range(5):` | contador + límite guardado, prueba `i < fin` |
+| `break` / `continue` | `GOTO` al fin del lazo / a la siguiente vuelta (en `for`, al `INCF`) |
 | `def f(n): return n * 2` | subrutina tras el main, retorno en W |
 
 ### Ejemplos Python
@@ -221,6 +235,9 @@ import que no existe, etc.
   encendido (33 palabras).
 - `examples/funciones.py` — `def` con parámetros y retorno,
   `for i in range(veces)` y `return n * 2` (55 palabras).
+- `examples/busqueda.py` — espera el botón con límite de tiempo:
+  `break` al presionarlo, `continue` salta dos vueltas y
+  condiciones con `and`/`or` (92 palabras).
 
 ## El IDE
 
@@ -243,8 +260,8 @@ CDN):
   palabras clave (`def`, `while`, `Pin`, `time`...), strings,
   comentarios `#`, números y pines `RB0`–`RD7`. `Tab` inserta 4
   espacios.
-- Selector de ejemplos: blink, button, counter, sequence, for y
-  funciones, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
+- Selector de ejemplos: blink, button, counter, sequence, for,
+  funciones y busqueda, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
   cargarlos el archivo queda como «blink.py (ejemplo)» y **Guardar**
   te pide un nombre, para guardar tu copia sin tocar el ejemplo.
 - **Compilar** (o `Ctrl+Enter`) compila el código Python. Muestra el
@@ -321,8 +338,8 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
   Los `for` se anidan hasta 8 niveles en el código principal y 4
   dentro de una función.
 - Multiplicación solo por constante chica (0–16) sobre una variable;
-  división/módulo de variables no hay. Sin `and`/`or`, sin
-  `break`/`continue`, sin recursión.
+  división/módulo de variables no hay. `and`/`or` solo en
+  condiciones, no como valor. Sin recursión.
 - Ojo con la pila de hardware: el 16F877A guarda solo 8 direcciones
   de retorno, y el delay ya usa un nivel, así que cadenas de llamadas
   muy profundas son responsabilidad tuya.
@@ -340,13 +357,18 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
 
 ## Ejercicios siguientes sugeridos
 
-1. **`break`/`continue`**: salir de un `while`/`for` antes de tiempo.
-   Habría que llevar las etiquetas de salida en codegen; el frontend
-   Python ya los parsea y hoy los rechaza con error claro.
-2. **`and`/`or` en condiciones**: con cortocircuito, bajando a saltos
-   anidados en codegen (hoy el error sugiere anidar `if`s).
-3. **Multiplicación completa** `x * y` por sumas repetidas en una
+1. **ADC**: leer sensores analógicos (`ADC("RA0")`, `read()` de
+   0 a 255). Abre los puertos A/E y el salto de prender LEDs a
+   medir el mundo.
+2. **PWM**: velocidad de motor DC o posición de servo con el
+   módulo CCP (`PWM("RC2", ...)`).
+3. **UART / `print` por serial**: que el PIC hable por el puerto
+   serie para depurar valores sin mirar LEDs.
+4. **Multiplicación completa** `x * y` por sumas repetidas en una
    subrutina del compilador, para sentir por qué los PIC chicos no
    traen instrucción de multiplicar.
-4. ~~**Ponerle nombre** al proyecto y al IDE~~ — hecho el 2026-12-24:
+5. ~~**Ponerle nombre** al proyecto y al IDE~~ — hecho el 2026-12-24:
    **micropyc** y **micropyc-ide**.
+6. ~~**`break`/`continue` y `and`/`or`**~~ — hecho el 2026-12-24:
+   cortocircuito real en el código generado y `continue` en `for`
+   incrementando el contador antes de reevaluar.

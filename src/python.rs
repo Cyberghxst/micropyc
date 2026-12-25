@@ -1229,6 +1229,10 @@ struct Scope {
     available: HashSet<String>,
     /// Loop counters of enclosing `for`s (reusing one is an error).
     active_for: Vec<String>,
+    /// Enclosing `while`/`for` loops in this body. `break` and
+    /// `continue` need at least one; a `def` body gets a fresh
+    /// scope with 0, so they can never reach the caller's loop.
+    loop_depth: usize,
 }
 
 struct Translator {
@@ -1344,10 +1348,16 @@ impl Translator {
                 expr.line,
                 "comparisons can only be used in an if/while condition",
             )),
+            // and/or only live in conditions. As a value Python
+            // returns one of the operands (`x = a and b` is a or
+            // b, not a boolean), which would need statement-level
+            // branching to materialize into a u8 slot; an if that
+            // assigns says it plainly.
             PyExprKind::BoolOp(word, ..) => Err(err(
                 expr.line,
                 format!(
-                    "'{word}' is not supported; nest if statements instead"
+                    "'{word}' can only be used in an if/while condition; \
+                     to pick a value, assign inside an if instead"
                 ),
             )),
             PyExprKind::Bin(left, op, right) => self.bin_expr(left, *op, right, expr.line, scope),
@@ -1590,43 +1600,83 @@ impl Translator {
     // -- conditions ---------------------------------------------------------
 
     fn cond(&mut self, expr: &PyExpr, scope: &Scope) -> Result<Cond, String> {
+        self.cond_polarity(expr, scope, false)
+    }
+
+    /// Translate a condition; `negated` carries an enclosing `not`
+    /// down instead of building a Not node: comparisons invert,
+    /// `not (a and b)` becomes `not a or not b` (De Morgan), and
+    /// `not x` becomes `x == 0`. Precedence was already resolved by
+    /// the parser (not > and > or), so the tree shape is Python's.
+    fn cond_polarity(
+        &mut self,
+        expr: &PyExpr,
+        scope: &Scope,
+        negated: bool,
+    ) -> Result<Cond, String> {
         if let Some(value) = const_eval(expr) {
-            return Ok(if value != 0 { Cond::True } else { Cond::False });
+            return Ok(if (value != 0) != negated {
+                Cond::True
+            } else {
+                Cond::False
+            });
         }
         match &expr.kind {
-            PyExprKind::Compare(left, op, right) => {
-                let left = self.expr(left, scope)?;
-                let right = self.expr(right, scope)?;
-                Ok(Cond::Cmp(left, *op, right))
+            PyExprKind::BoolOp(word, left, right) => {
+                // A constant left side that already decides the
+                // result short-circuits at compile time too: the
+                // right side is not even translated, like Python
+                // never evaluating it (`if False and x:` is fine
+                // even if x would not resolve).
+                if let Some(value) = const_eval(left) {
+                    let decided = match *word {
+                        "and" => value == 0,
+                        _ => value != 0, // "or"
+                    };
+                    if decided {
+                        let result = *word == "or";
+                        return Ok(if result != negated {
+                            Cond::True
+                        } else {
+                            Cond::False
+                        });
+                    }
+                    return self.cond_polarity(right, scope, negated);
+                }
+                let left = self.cond_polarity(left, scope, negated)?;
+                let right = self.cond_polarity(right, scope, negated)?;
+                // and/or swap under negation (De Morgan).
+                Ok(match (*word, negated) {
+                    ("and", false) | ("or", true) => {
+                        Cond::And(Box::new(left), Box::new(right))
+                    }
+                    _ => Cond::Or(Box::new(left), Box::new(right)),
+                })
             }
-            PyExprKind::Not(inner) => match &inner.kind {
-                PyExprKind::Compare(left, op, right) => {
-                    let inverted = match op {
+            PyExprKind::Not(inner) => self.cond_polarity(inner, scope, !negated),
+            PyExprKind::Compare(left, op, right) => {
+                let op = if negated {
+                    match op {
                         CmpOp::Eq => CmpOp::Ne,
                         CmpOp::Ne => CmpOp::Eq,
                         CmpOp::Lt => CmpOp::Ge,
                         CmpOp::Ge => CmpOp::Lt,
                         CmpOp::Gt => CmpOp::Le,
                         CmpOp::Le => CmpOp::Gt,
-                    };
-                    let left = self.expr(left, scope)?;
-                    let right = self.expr(right, scope)?;
-                    Ok(Cond::Cmp(left, inverted, right))
-                }
-                PyExprKind::Not(double) => self.cond(double, scope),
-                _ => {
-                    let value = self.expr(inner, scope)?;
-                    Ok(Cond::Cmp(value, CmpOp::Eq, Expr::Lit(0)))
-                }
-            },
-            PyExprKind::BoolOp(word, ..) => Err(err(
-                expr.line,
-                format!("'{word}' is not supported; nest if statements instead"),
-            )),
+                    }
+                } else {
+                    *op
+                };
+                let left = self.expr(left, scope)?;
+                let right = self.expr(right, scope)?;
+                Ok(Cond::Cmp(left, op, right))
+            }
             _ => {
-                // Bare value: `if boton.value():` / `if x:` means != 0.
+                // Bare value: `if boton.value():` / `if x:` means
+                // != 0 (and `if not x:` means == 0).
                 let value = self.expr(expr, scope)?;
-                Ok(Cond::Cmp(value, CmpOp::Ne, Expr::Lit(0)))
+                let op = if negated { CmpOp::Eq } else { CmpOp::Ne };
+                Ok(Cond::Cmp(value, op, Expr::Lit(0)))
             }
         }
     }
@@ -1796,16 +1846,18 @@ impl Translator {
                 Ok(Vec::new())
             }
             PyStmtKind::Pass => Ok(Vec::new()),
-            PyStmtKind::Break => Err(err(
-                line,
-                "'break' is not supported yet; use a flag variable \
-                 in the while condition",
-            )),
-            PyStmtKind::Continue => Err(err(
-                line,
-                "'continue' is not supported yet; wrap the rest \
-                 of the body in an if",
-            )),
+            PyStmtKind::Break => {
+                if scope.loop_depth == 0 {
+                    return Err(err(line, "'break' outside a loop"));
+                }
+                Ok(vec![Stmt::Break { line }])
+            }
+            PyStmtKind::Continue => {
+                if scope.loop_depth == 0 {
+                    return Err(err(line, "'continue' outside a loop"));
+                }
+                Ok(vec![Stmt::Continue { line }])
+            }
             PyStmtKind::Def { name, .. } => {
                 if top_level {
                     // Definitions were collected up front and are
@@ -1856,8 +1908,10 @@ impl Translator {
             }
             PyStmtKind::While { cond, body } => {
                 let cond = self.cond(cond, scope)?;
-                let body = self.block(body, scope, false)?;
-                Ok(vec![Stmt::While { cond, body }])
+                scope.loop_depth += 1;
+                let body = self.block(body, scope, false);
+                scope.loop_depth -= 1;
+                Ok(vec![Stmt::While { cond, body: body? }])
             }
             PyStmtKind::For { var, iter, body } => self.for_stmt(var, iter, body, line, scope),
         }
@@ -2031,7 +2085,9 @@ impl Translator {
         }
         scope.available.insert(var.to_string());
         scope.active_for.push(var.to_string());
+        scope.loop_depth += 1;
         let body = self.block(body, scope, false);
+        scope.loop_depth -= 1;
         scope.active_for.pop();
         Ok(vec![Stmt::For {
             var: var.to_string(),
@@ -2493,6 +2549,7 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
         params: HashSet::new(),
         available: HashSet::new(),
         active_for: Vec::new(),
+        loop_depth: 0,
     };
     let body = translator.block(stmts, &mut main_scope, true)?;
     for pin_name in translator.pins.keys() {
@@ -2515,6 +2572,7 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
             params: params.iter().cloned().collect(),
             available: globals.clone(),
             active_for: Vec::new(),
+            loop_depth: 0,
         };
         let body = translator.block(body, &mut scope, false)?;
         functions.push(Function {
