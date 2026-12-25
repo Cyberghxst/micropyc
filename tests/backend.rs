@@ -53,6 +53,10 @@ fn instruction_encodings_match_the_datasheet() {
     assert_eq!(asm::btfss(0x03, 0), 0x1C03); // BTFSS STATUS,C
     assert_eq!(asm::bsf(0x03, 5), 0x1683); // BSF STATUS,RP0
     assert_eq!(asm::bcf(0x03, 5), 0x1283); // BCF STATUS,RP0
+    assert_eq!(asm::subwf_f(0x20), 0x02A0);
+    assert_eq!(asm::decf_f(0x20), 0x03A0);
+    assert_eq!(asm::rlf_f(0x20), 0x0DA0);
+    assert_eq!(asm::rrf_f(0x20), 0x0CA0);
     assert_eq!(asm::call(0x123), 0x2123);
     assert_eq!(asm::goto(0x123), 0x2923);
 }

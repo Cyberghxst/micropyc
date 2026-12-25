@@ -39,6 +39,7 @@ fn python_examples_compile() {
         ("funciones.py", include_str!("../examples/funciones.py")),
         ("busqueda.py", include_str!("../examples/busqueda.py")),
         ("sensor.py", include_str!("../examples/sensor.py")),
+        ("motor.py", include_str!("../examples/motor.py")),
     ] {
         let compiled = compile(source)
             .unwrap_or_else(|e| panic!("{name} should compile: {e}"));
@@ -66,7 +67,7 @@ fn dollar_syntax_is_rejected_with_a_clear_error() {
 #[test]
 fn imports_are_validated() {
     assert!(err("import os\n").contains("only"));
-    assert!(err("from machine import PWM\n").contains("only provides Pin and ADC"));
+    assert!(err("from machine import I2C\n").contains("only provides Pin, ADC and PWM"));
     assert!(err("from time import ticks_ms\n").contains("only provides"));
     assert!(err("import time as t\n").contains("aliases"));
     // Use without import points at the missing import.
@@ -611,4 +612,229 @@ fn sensor_example_word_count_is_stable() {
     assert_eq!(compiled.word_count(), 100);
     assert!(compiled.asm.contains("PCFG=1110"), "{}", compiled.asm);
     assert!(compiled.asm.contains("MOVF ADRESH,W"), "{}", compiled.asm);
+}
+
+#[test]
+fn pwm_spec_example_compiles() {
+    // The exact shape Jeff asked for: ramp duty_u8 over range(256).
+    let source = concat!(
+        "from machine import PWM, Pin\nimport time\n\n",
+        "motor = PWM(Pin(\"RC2\"), freq=1000, duty_u16=32768)\n",
+        "while True:\n    for i in range(256):\n",
+        "        motor.duty_u8(i)\n        time.sleep_ms(10)\n"
+    );
+    let compiled = ok(source);
+    // One-time setup: PR2=249 + prescaler 4 is exactly 1000 Hz.
+    assert_eq!(compiled.asm.matches("MOVWF PR2").count(), 1, "{}", compiled.asm);
+    assert!(compiled.asm.contains("PR2: period 250 counts, prescaler 4, 1000 Hz"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("MOVLW 0x05 ; T2CON: prescaler 4, TMR2ON=1"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("BSF TRISC,2 ; RC2 input while configuring CCP1"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("BCF TRISC,2 ; RC2 output (CCP1 PWM)"), "{}", compiled.asm);
+    // Initial duty_u16=32768 of 1000 steps is 500: CCPR1L=125, low bits 00.
+    assert!(compiled.asm.contains("MOVLW 125 ; CCPR1L duty 500"), "{}", compiled.asm);
+    // Variable duty goes through the scaling subroutine, once.
+    assert!(compiled.asm.contains("CALL __pwm_scale_u8"), "{}", compiled.asm);
+    assert_eq!(compiled.asm.matches("__pwm_scale_u8:").count(), 1, "{}", compiled.asm);
+    assert!(compiled.asm.contains("MOVLW 250 ; period counts (PR2 + 1)"), "{}", compiled.asm);
+    // range(256) exits on the counter wrap.
+    assert!(compiled.asm.contains("range(256) wrapped: done"), "{}", compiled.asm);
+    // Programs without PWM get no setup and no subroutine.
+    let blink = ok(include_str!("../examples/blink.py"));
+    assert!(!blink.asm.contains("PR2"), "{}", blink.asm);
+    assert!(!blink.asm.contains("__pwm"), "{}", blink.asm);
+}
+
+#[test]
+fn pwm_frequency_prescaler_and_pr2() {
+    // (freq, PR2, prescaler, real Hz as printed in the .asm)
+    for (freq, pr2, prescaler, real) in [
+        (1000, 249, 4, "1000"),
+        (5000, 199, 1, "5000"),
+        (20000, 49, 1, "20000"),
+        (250, 249, 16, "250"),
+        (244, 255, 16, "244.1"),
+        (250000, 3, 1, "250000"),
+        (3906, 255, 1, "3906.2"),
+    ] {
+        let compiled = ok(&format!(
+            "from machine import PWM, Pin\nmotor = PWM(Pin(\"RC2\"), freq={freq})\n"
+        ));
+        assert!(
+            compiled.asm.contains(&format!(
+                "MOVLW {pr2} ; PR2: period {} counts, prescaler {prescaler}, {real} Hz (requested {freq} Hz)",
+                pr2 + 1
+            )),
+            "freq={freq}: {}",
+            compiled.asm
+        );
+    }
+    // Positional freq, machine.PWM, bare pin name, Pin.OUT inside,
+    // alias and a direct constructor duty call all work.
+    ok("from machine import PWM, Pin\nmotor = PWM(Pin(\"RC2\"), 1000)\nmotor.duty_u8(128)\n");
+    ok("import machine\nmotor = machine.PWM(machine.Pin(\"RC1\"), freq=1000)\nmotor.duty_u16(1000)\n");
+    ok("from machine import PWM\nmotor = PWM(\"RC2\", freq=1000)\n");
+    ok("from machine import PWM, Pin\nmotor = PWM(Pin(\"RC2\", Pin.OUT), freq=1000)\notro = motor\notro.duty_u8(1)\n");
+    ok("from machine import PWM, Pin\nPWM(Pin(\"RC2\"), freq=1000).duty_u8(128)\n");
+}
+
+#[test]
+fn pwm_duty_literals_and_extremes() {
+    // freq=1000: period 250 counts, 1000 duty steps.
+    let duty = |call: &str| {
+        ok(&format!(
+            "from machine import PWM, Pin\nmotor = PWM(Pin(\"RC2\"), freq=1000)\nmotor.{call}\n"
+        ))
+        .asm
+    };
+    // duty_u16 literal scales to the full 10 bits.
+    assert!(duty("duty_u16(0)").contains("MOVLW 0 ; CCPR1L duty 0"));
+    assert!(duty("duty_u16(65535)").contains("MOVLW 250 ; CCPR1L duty 1000"));
+    assert!(duty("duty_u16(16384)").contains("MOVLW 62 ; CCPR1L duty 250"));
+    // Low two bits land in CCP1CON<5:4>: duty 251 = CCPR1L 62, bits 11.
+    let asm = duty("duty_u16(16450)");
+    assert!(asm.contains("duty 251"), "{asm}");
+    assert!(asm.contains("MOVLW 0x3C ; CCP1CON: PWM mode, duty low bits 11"), "{asm}");
+    // duty_u8 literal uses the runtime mapping: 255 is fully on
+    // (CCPR1L = period), 0 is off, 128 is CCPR1L 125.
+    assert!(duty("duty_u8(255)").contains("MOVLW 250 ; CCPR1L duty 1000"));
+    assert!(duty("duty_u8(0)").contains("MOVLW 0 ; CCPR1L duty 0"));
+    assert!(duty("duty_u8(128)").contains("MOVLW 125 ; CCPR1L duty 500"));
+    // No scaling subroutine for literal-only duties.
+    assert!(!duty("duty_u8(128)").contains("__pwm_scale_u8"));
+    // Initial duty in the constructor, both spellings.
+    ok("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000, duty_u16=32768)\n");
+    ok("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000, duty_u8=128)\n");
+    // Variable duty_u16 scales like duty_u8 (u8 fraction).
+    let asm = ok(concat!(
+        "from machine import PWM, Pin\nmotor = PWM(Pin(\"RC2\"), freq=1000)\n",
+        "x = 200\nmotor.duty_u16(x)\n"
+    ))
+    .asm;
+    assert!(asm.contains("CALL __pwm_scale_u8"), "{asm}");
+    // deinit stops the channel; a later duty restarts it.
+    let asm = ok(concat!(
+        "from machine import PWM, Pin\nmotor = PWM(Pin(\"RC2\"), freq=1000)\n",
+        "motor.duty_u8(128)\nmotor.deinit()\nmotor.duty_u8(64)\n"
+    ))
+    .asm;
+    assert!(asm.contains("CLRF CCP1CON ; CCP1 off (deinit)"), "{asm}");
+    assert!(asm.contains("BSF TRISC,2 ; RC2 input (deinit)"), "{asm}");
+    // freq() reads back when it fits in u8; above that it explains.
+    ok("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=250)\nx = m.freq()\n");
+    let e = err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000)\nx = m.freq()\n");
+    assert!(e.contains("1000 Hz") && e.contains("u8"), "{e}");
+}
+
+#[test]
+fn pwm_two_channels_share_timer2() {
+    // RC2 (CCP1) + RC1 (CCP2) at the same freq: one setup, both
+    // channels configured, independent duties.
+    let compiled = ok(concat!(
+        "from machine import PWM, Pin\n",
+        "motor = PWM(Pin(\"RC2\"), freq=1000)\n",
+        "led = PWM(Pin(\"RC1\"), freq=1000)\n",
+        "motor.duty_u8(200)\nled.duty_u16(1000)\n"
+    ));
+    assert_eq!(compiled.asm.matches("MOVWF PR2").count(), 1, "{}", compiled.asm);
+    assert!(compiled.asm.contains("CLRF CCPR1L"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("CLRF CCPR2L"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("MOVWF CCP2CON"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("BCF TRISC,1 ; RC1 output (CCP2 PWM)"), "{}", compiled.asm);
+    // Different frequencies cannot share Timer2.
+    let e = err(concat!(
+        "from machine import PWM, Pin\n",
+        "a = PWM(Pin(\"RC2\"), freq=1000)\nb = PWM(Pin(\"RC1\"), freq=2000)\n"
+    ));
+    assert!(e.contains("share Timer2") && e.contains("1000") && e.contains("2000"), "{e}");
+}
+
+#[test]
+fn pwm_errors_are_clear() {
+    // Servo 50 Hz is below Timer2's floor, and says so.
+    let e = err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=50)\n");
+    assert!(e.contains("line 2") && e.contains("244..=250000"), "{e}");
+    assert!(e.contains("servo"), "{e}");
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000000)\n")
+        .contains("out of range"));
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"))\n")
+        .contains("needs a frequency"));
+    assert!(err("from machine import PWM, Pin\nx = 10\nm = PWM(Pin(\"RC2\"), freq=x)\n")
+        .contains("literal integer"));
+    // Only RC2/RC1 have CCP channels.
+    let e = err("from machine import PWM, Pin\nm = PWM(Pin(\"RB0\"), freq=1000)\n");
+    assert!(e.contains("no PWM channel") && e.contains("RC2") && e.contains("RC1"), "{e}");
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\", Pin.IN), freq=1000)\n")
+        .contains("output"));
+    // Missing import, unknown kwargs, legacy duty=, double duty.
+    assert!(err("m = PWM(Pin(\"RC2\"), freq=1000)\n").contains("from machine import PWM"));
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000, duty=512)\n")
+        .contains("duty_u16="));
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000, speed=1)\n")
+        .contains("unknown PWM argument"));
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000, duty_u8=1, duty_u16=2)\n")
+        .contains("given twice"));
+    // Duty ranges.
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000)\nm.duty_u16(65536)\n")
+        .contains("0..=65535"));
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000)\nm.duty_u8(256)\n")
+        .contains("0..=255"));
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000)\nm.duty_u8(-1)\n")
+        .contains("0..=255"));
+    // Conflicts: digital Pin on RC2 both ways, second PWM on the
+    // same channel, name reuse, PWM as a value.
+    let e = err(concat!(
+        "from machine import PWM, Pin\n",
+        "led = Pin(\"RC2\", Pin.OUT)\nmotor = PWM(Pin(\"RC2\"), freq=1000)\n"
+    ));
+    assert!(e.contains("already used as a digital Pin"), "{e}");
+    let e = err(concat!(
+        "from machine import PWM, Pin\n",
+        "motor = PWM(Pin(\"RC2\"), freq=1000)\nled = Pin(\"RC2\", Pin.OUT)\n"
+    ));
+    assert!(e.contains("already a PWM output"), "{e}");
+    assert!(err(concat!(
+        "from machine import PWM, Pin\n",
+        "a = PWM(Pin(\"RC2\"), freq=1000)\nb = PWM(Pin(\"RC2\"), freq=1000)\n"
+    ))
+    .contains("already has a PWM"));
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000)\nx = m + 1\n")
+        .contains("duty_u8"));
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000)\nm = 5\n")
+        .contains("is a PWM"));
+    assert!(err("PWM = 5\n").contains("built-in"));
+    // Unknown method lists the supported ones; duty as value and
+    // freq(x) as setter are clear errors. Kwargs elsewhere too.
+    let e = err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000)\nm.blink()\n");
+    assert!(e.contains("unknown PWM method") && e.contains(".duty_u8(x)"), "{e}");
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000)\nx = m.duty_u8(1)\n")
+        .contains("statement, not a value"));
+    assert!(err("from machine import PWM, Pin\nm = PWM(Pin(\"RC2\"), freq=1000)\nm.freq(2000)\n")
+        .contains("fixed at construction"));
+    assert!(err(&format!("{HEADER}led = Pin(\"RB0\", Pin.OUT, pull=1)\n"))
+        .contains("keyword"));
+}
+
+#[test]
+fn range_256_ramps_the_whole_u8() {
+    // range(256) and range(a, 256) exit on the counter wrap;
+    // continue still increments first. Other 256s stay errors.
+    let compiled = ok(concat!(
+        "from machine import Pin\nled = Pin(\"RB0\", Pin.OUT)\n",
+        "for i in range(256):\n    if i == 3:\n        continue\n    led.toggle()\n"
+    ));
+    assert!(compiled.asm.contains("range(256) wrapped: done"), "{}", compiled.asm);
+    ok("for i in range(250, 256):\n    pass\n");
+    ok("for i in range(256):\n    break\n");
+    assert!(err("x = 256\n").contains("does not fit in u8"));
+    assert!(err("for i in range(257):\n    pass\n").contains("does not fit in u8"));
+}
+
+#[test]
+fn motor_example_word_count_is_stable() {
+    // ADC potentiometer -> PWM duty example: 103 words.
+    let compiled = ok(include_str!("../examples/motor.py"));
+    assert_eq!(compiled.word_count(), 103);
+    assert!(compiled.asm.contains("PCFG=1110"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("1000 Hz (requested 1000 Hz)"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("CALL __pwm_scale_u8"), "{}", compiled.asm);
 }

@@ -57,6 +57,11 @@ pub fn subwf_w(f: u8) -> u16 {
     0x0200 | (f as u16 & 0x7F)
 }
 
+/// SUBWF f,F: f = f - W, with the same Z/C flag rules as SUBWF f,W.
+pub fn subwf_f(f: u8) -> u16 {
+    0x0280 | (f as u16 & 0x7F)
+}
+
 /// INCF f,F: f = f + 1.
 pub fn incf_f(f: u8) -> u16 {
     0x0A80 | (f as u16 & 0x7F)
@@ -65,6 +70,23 @@ pub fn incf_f(f: u8) -> u16 {
 /// DECFSZ f,F: f = f - 1, skip the next instruction if the result is 0.
 pub fn decfsz_f(f: u8) -> u16 {
     0x0B80 | (f as u16 & 0x7F)
+}
+
+/// DECF f,F: f = f - 1.
+pub fn decf_f(f: u8) -> u16 {
+    0x0380 | (f as u16 & 0x7F)
+}
+
+/// RLF f,F: rotate f left through carry (C becomes the new bit 0,
+/// the old bit 7 lands in C). The PWM duty scaling subroutine
+/// shifts its 16-bit multiplicand with this.
+pub fn rlf_f(f: u8) -> u16 {
+    0x0D80 | (f as u16 & 0x7F)
+}
+
+/// RRF f,F: rotate f right through carry.
+pub fn rrf_f(f: u8) -> u16 {
+    0x0C80 | (f as u16 & 0x7F)
 }
 
 /// BCF f,b: clear bit b of f.

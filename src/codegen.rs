@@ -10,12 +10,18 @@
 //!                 ADCON1 is 0x9F: same f = 0x1F with RP0 = 1
 //!                 (ADFM, ADCS2, PCFG3:0). TRISA/TRISE are
 //!                 0x85/0x89: f = 0x05/0x09 with RP0 = 1.
+//!   0x12          T2CON (Timer2 prescaler + on); PR2 is 0x92,
+//!                 same f with RP0 = 1
+//!   0x15 / 0x17   CCPR1L / CCP1CON (PWM channel 1 on RC2)
+//!   0x1B / 0x1D   CCPR2L / CCP2CON (PWM channel 2 on RC1)
 //!   0x20..=0x5F   user variables, function parameters and the
 //!                 scratch blocks below, allocated in that order
 //!   0x60..=0x6E   main-code expression temporaries (__tmp0, ...)
 //!   0x6F          main-code __cmp, left side of a comparison
 //!   0x70, 0x71    delay counters (shared: the delay never re-enters)
 //!   0x72..=0x79   main-code for-loop limits, one per nesting level
+//!   0x7A..=0x7F   PWM duty scaling scratch (shared like the delay:
+//!                 the scaling subroutine never re-enters)
 //!
 //! Expressions evaluate into W. For `a + b` / `a - b` the left side is
 //! parked in a temporary, the right side is evaluated into W, and one
@@ -39,7 +45,7 @@
 use std::collections::HashMap;
 
 use crate::asm::{self, Assembler};
-use crate::ast::{BinOp, CmpOp, Cond, Expr, Function, Program, Stmt};
+use crate::ast::{BinOp, CmpOp, Cond, Expr, Function, Program, PwmChannel, PwmDuty, Stmt};
 
 const STATUS: u8 = 0x03;
 const RP0: u8 = 5;
@@ -57,6 +63,25 @@ const GO_DONE: u8 = 2; // ADCON0 bit 2
 /// CHS2:CHS0 (bits 5-3) and GO/DONE is set separately, after the
 /// acquisition delay.
 const ADCON0_BASE: u8 = 0b0100_0001;
+
+// PWM / Timer2 registers (bank 0 f; PR2 and TRISC share the f
+// with RP0 = 1).
+const T2CON: u8 = 0x12; // PR2 = 0x92 in bank 1
+const TRISC_F: u8 = 0x07;
+/// CCPxCON value for PWM mode with duty low bits 00:
+/// CCPxM3:CCPxM0 = 1100. The two low duty bits go into bits 5:4.
+const CCP_PWM_MODE: u8 = 0b0000_1100;
+
+// Scratch for __pwm_scale_u8, in the bank-0 bytes above the main
+// for-loop limits. Shared at every call level like the delay
+// counters: the subroutine runs to completion and holds nothing
+// between calls, and its input is evaluated before the CALL.
+const PWM_COUNTER: u8 = 0x7A; // multiply loop counter
+const PWM_LO: u8 = 0x7B; // product low byte
+const PWM_HI: u8 = 0x7C; // product high byte
+const PWM_MC_LO: u8 = 0x7D; // multiplicand low byte
+const PWM_MC_HI: u8 = 0x7E; // multiplicand high byte
+const PWM_MULT: u8 = 0x7F; // multiplier, then the quotient
 
 const FIRST_VAR: u8 = 0x20;
 const LAST_VAR: u8 = 0x5F;
@@ -178,6 +203,24 @@ pub fn generate(program: &Program) -> Result<Assembler, String> {
     {
         gen.delay_subroutine();
     }
+    // The u8 duty scaling subroutine is emitted only when a duty
+    // actually comes from a runtime value; literal duties are
+    // scaled at compile time. Its multiplier is the period count
+    // from the one-time setup (both channels share Timer2, so
+    // there is only ever one period).
+    let scaled_duty = uses_scaled_duty(&program.body)
+        || program.functions.iter().any(|f| uses_scaled_duty(&f.body));
+    if scaled_duty {
+        let period_counts = program
+            .body
+            .iter()
+            .find_map(|stmt| match stmt {
+                Stmt::PwmSetup { pr2, .. } => Some(*pr2 as u16 + 1),
+                _ => None,
+            })
+            .unwrap_or(256);
+        gen.pwm_scale_subroutine(period_counts);
+    }
     Ok(gen.asm)
 }
 
@@ -287,6 +330,7 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
             }
             Stmt::Assign { expr, .. } => in_expr(expr, out),
             Stmt::Discard(expr) => in_expr(expr, out),
+            Stmt::PwmDuty { duty: PwmDuty::ScaledU8(expr), .. } => in_expr(expr, out),
             Stmt::If { cond, then, els } => {
                 in_cond(cond, out);
                 collect_calls(then, out);
@@ -315,6 +359,26 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
             _ => {}
         }
     }
+}
+
+/// Format a frequency stored as milli-Hz for assembly comments:
+/// whole Hz when exact, one decimal otherwise (244.1 Hz).
+fn format_hz(millihz: u32) -> String {
+    if millihz % 1000 == 0 {
+        format!("{}", millihz / 1000)
+    } else {
+        format!("{}.{}", millihz / 1000, (millihz % 1000) / 100)
+    }
+}
+
+fn uses_scaled_duty(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::PwmDuty { duty: PwmDuty::ScaledU8(_), .. } => true,
+        Stmt::If { then, els, .. } => uses_scaled_duty(then) || uses_scaled_duty(els),
+        Stmt::While { body, .. } => uses_scaled_duty(body),
+        Stmt::For { body, .. } => uses_scaled_duty(body),
+        _ => false,
+    })
 }
 
 fn uses_delay(stmts: &[Stmt]) -> bool {
@@ -615,6 +679,177 @@ impl Codegen {
                     .emit("MOVWF ADCON0".to_string(), asm::movwf(ADCON0));
                 Ok(())
             }
+            Stmt::PwmSetup {
+                prescaler,
+                pr2,
+                freq_requested,
+                freq_actual_millihz,
+                channels,
+            } => {
+                // Datasheet order: keep the pins as inputs while
+                // configuring, set the period (PR2, bank 1), duty
+                // 0 in CCPRxL, PWM mode in CCPxCON, Timer2 on with
+                // its prescaler, and only then make the pins
+                // outputs, so the output starts cleanly at 0%.
+                let period_counts = *pr2 as u32 + 1;
+                self.asm.emit(
+                    "BSF STATUS,RP0 ; PWM setup (bank 1)".to_string(),
+                    asm::bsf(STATUS, RP0),
+                );
+                for channel in channels {
+                    self.asm.emit(
+                        format!(
+                            "BSF TRISC,{} ; {} input while configuring CCP{}",
+                            channel.bit, channel.name, channel.channel
+                        ),
+                        asm::bsf(TRISC_F, channel.bit),
+                    );
+                }
+                self.asm.emit(
+                    format!(
+                        "MOVLW {pr2} ; PR2: period {} counts, prescaler {prescaler}, \
+                         {} Hz (requested {freq_requested} Hz)",
+                        period_counts,
+                        format_hz(*freq_actual_millihz)
+                    ),
+                    asm::movlw(*pr2),
+                );
+                self.asm.emit("MOVWF PR2".to_string(), asm::movwf(T2CON));
+                self.asm
+                    .emit("BCF STATUS,RP0".to_string(), asm::bcf(STATUS, RP0));
+                for channel in channels {
+                    self.asm.emit(
+                        format!("CLRF {} ; duty 0", channel.ccprl_name()),
+                        asm::clrf(channel.ccprl_addr()),
+                    );
+                    self.asm.emit(
+                        format!(
+                            "MOVLW 0x{CCP_PWM_MODE:02X} ; {}: PWM mode, duty low bits 00",
+                            channel.ccpcon_name()
+                        ),
+                        asm::movlw(CCP_PWM_MODE),
+                    );
+                    self.asm.emit(
+                        format!("MOVWF {}", channel.ccpcon_name()),
+                        asm::movwf(channel.ccpcon_addr()),
+                    );
+                }
+                // T2CKPS1:T2CKPS0 = 00 (1:1), 01 (1:4) or 10 (1:16);
+                // TMR2ON (bit 2) starts Timer2. The postscaler only
+                // affects the (unused) Timer2 interrupt, so it
+                // stays 1:1.
+                let t2con = 0b0000_0100
+                    | match prescaler {
+                        1 => 0b00,
+                        4 => 0b01,
+                        _ => 0b10, // 16
+                    };
+                self.asm.emit(
+                    format!(
+                        "MOVLW 0x{t2con:02X} ; T2CON: prescaler {prescaler}, TMR2ON=1"
+                    ),
+                    asm::movlw(t2con),
+                );
+                self.asm.emit("MOVWF T2CON".to_string(), asm::movwf(T2CON));
+                self.asm
+                    .emit("BSF STATUS,RP0".to_string(), asm::bsf(STATUS, RP0));
+                for channel in channels {
+                    self.asm.emit(
+                        format!(
+                            "BCF TRISC,{} ; {} output (CCP{} PWM)",
+                            channel.bit, channel.name, channel.channel
+                        ),
+                        asm::bcf(TRISC_F, channel.bit),
+                    );
+                }
+                self.asm
+                    .emit("BCF STATUS,RP0".to_string(), asm::bcf(STATUS, RP0));
+                Ok(())
+            }
+            Stmt::PwmDuty { channel, duty } => {
+                // CCPRxL takes the top 8 duty bits, CCPxCON<5:4>
+                // the low 2. Writing CCPxCON also re-asserts PWM
+                // mode, and the TRISC bit is re-asserted as output
+                // below, so a duty call restarts a channel stopped
+                // with deinit().
+                match duty {
+                    PwmDuty::Literal(duty10) => {
+                        self.asm.emit(
+                            format!(
+                                "MOVLW {} ; {} duty {duty10} (top 8 bits)",
+                                duty10 >> 2,
+                                channel.ccprl_name()
+                            ),
+                            asm::movlw((duty10 >> 2) as u8),
+                        );
+                        self.asm.emit(
+                            format!("MOVWF {}", channel.ccprl_name()),
+                            asm::movwf(channel.ccprl_addr()),
+                        );
+                        let ccpcon = CCP_PWM_MODE | (((duty10 & 0b11) as u8) << 4);
+                        self.asm.emit(
+                            format!(
+                                "MOVLW 0x{ccpcon:02X} ; {}: PWM mode, duty low bits {:02b}",
+                                channel.ccpcon_name(),
+                                duty10 & 0b11
+                            ),
+                            asm::movlw(ccpcon),
+                        );
+                        self.asm.emit(
+                            format!("MOVWF {}", channel.ccpcon_name()),
+                            asm::movwf(channel.ccpcon_addr()),
+                        );
+                    }
+                    PwmDuty::ScaledU8(expr) => {
+                        self.expr(expr, 0)?;
+                        self.asm.call("__pwm_scale_u8");
+                        self.asm.emit(
+                            format!(
+                                "MOVWF {} ; scaled duty 0..=255 -> CCPRxL",
+                                channel.ccprl_name()
+                            ),
+                            asm::movwf(channel.ccprl_addr()),
+                        );
+                        self.asm.emit(
+                            format!(
+                                "MOVLW 0x{CCP_PWM_MODE:02X} ; {}: PWM mode, duty low bits 00",
+                                channel.ccpcon_name()
+                            ),
+                            asm::movlw(CCP_PWM_MODE),
+                        );
+                        self.asm.emit(
+                            format!("MOVWF {}", channel.ccpcon_name()),
+                            asm::movwf(channel.ccpcon_addr()),
+                        );
+                    }
+                }
+                self.pwm_pin_output(*channel);
+                Ok(())
+            }
+            Stmt::PwmDeinit { channel } => {
+                // CCP module off first, then the pin back to input
+                // so it stops driving whatever is connected.
+                self.asm.emit(
+                    format!(
+                        "CLRF {} ; CCP{} off (deinit)",
+                        channel.ccpcon_name(),
+                        channel.channel
+                    ),
+                    asm::clrf(channel.ccpcon_addr()),
+                );
+                self.asm
+                    .emit("BSF STATUS,RP0".to_string(), asm::bsf(STATUS, RP0));
+                self.asm.emit(
+                    format!(
+                        "BSF TRISC,{} ; {} input (deinit)",
+                        channel.bit, channel.name
+                    ),
+                    asm::bsf(TRISC_F, channel.bit),
+                );
+                self.asm
+                    .emit("BCF STATUS,RP0".to_string(), asm::bcf(STATUS, RP0));
+                Ok(())
+            }
             Stmt::Discard(expr) => self.expr(expr, 0),
             Stmt::If { cond, then, els } => {
                 let else_label = self.fresh_label("else");
@@ -670,14 +905,21 @@ impl Codegen {
                 let address = self.var_address(var)?;
                 let depth = self.for_depth;
                 let limit = scratch.for_limit_base + depth as u8;
-                // The bound is evaluated ONCE, before the loop, into a
-                // dedicated slot for this nesting level: changing
-                // variables in the body cannot move the goalposts.
-                self.expr(end, 0)?;
-                self.asm.emit(
-                    format!("MOVWF __for_limit{depth} ; for bound, evaluated once"),
-                    asm::movwf(limit),
-                );
+                // range(256) is the one bound a u8 slot cannot
+                // hold: the counter runs start..=255 and the loop
+                // exits when the increment wraps it to 0 (below),
+                // so there is no bound to evaluate or test.
+                let end_is_256 = matches!(end, Expr::Lit(256));
+                if !end_is_256 {
+                    // The bound is evaluated ONCE, before the loop, into a
+                    // dedicated slot for this nesting level: changing
+                    // variables in the body cannot move the goalposts.
+                    self.expr(end, 0)?;
+                    self.asm.emit(
+                        format!("MOVWF __for_limit{depth} ; for bound, evaluated once"),
+                        asm::movwf(limit),
+                    );
+                }
                 self.expr(start, 0)?;
                 self.asm
                     .emit(format!("MOVWF {var} ; for start"), asm::movwf(address));
@@ -685,21 +927,23 @@ impl Codegen {
                 let start_label = self.fresh_label("for");
                 let end_label = self.fresh_label("endfor");
                 self.asm.label(&start_label);
-                // Test var < bound: SUBWF computes var - bound, and
-                // C = 0 (borrow) exactly when var < bound. If
-                // start >= bound this jumps out immediately and the
-                // body never runs.
-                self.asm
-                    .emit(format!("MOVF {var},W"), asm::movf_w(address));
-                self.asm
-                    .emit("MOVWF __cmp".to_string(), asm::movwf(scratch.cmp));
-                self.asm.emit(
-                    format!("MOVF __for_limit{depth},W"),
-                    asm::movf_w(limit),
-                );
-                self.asm
-                    .emit("SUBWF __cmp,W".to_string(), asm::subwf_w(scratch.cmp));
-                self.skip_jump_if_bit(STATUS, C_FLAG, false, &end_label);
+                if !end_is_256 {
+                    // Test var < bound: SUBWF computes var - bound, and
+                    // C = 0 (borrow) exactly when var < bound. If
+                    // start >= bound this jumps out immediately and the
+                    // body never runs.
+                    self.asm
+                        .emit(format!("MOVF {var},W"), asm::movf_w(address));
+                    self.asm
+                        .emit("MOVWF __cmp".to_string(), asm::movwf(scratch.cmp));
+                    self.asm.emit(
+                        format!("MOVF __for_limit{depth},W"),
+                        asm::movf_w(limit),
+                    );
+                    self.asm
+                        .emit("SUBWF __cmp,W".to_string(), asm::subwf_w(scratch.cmp));
+                    self.skip_jump_if_bit(STATUS, C_FLAG, false, &end_label);
+                }
 
                 // break -> end, continue -> the increment below, so
                 // the counter advances before the bound is re-tested
@@ -721,6 +965,14 @@ impl Codegen {
                 }
                 self.asm
                     .emit(format!("INCF {var},F"), asm::incf_f(address));
+                if end_is_256 {
+                    // Wrapped 255 -> 0: that was the last pass.
+                    self.asm.emit(
+                        "BTFSC STATUS,Z ; range(256) wrapped: done".to_string(),
+                        asm::btfsc(STATUS, Z_FLAG),
+                    );
+                    self.asm.goto(&end_label);
+                }
                 self.asm.goto(&start_label);
                 self.asm.label(&end_label);
                 Ok(())
@@ -1016,6 +1268,160 @@ impl Codegen {
                 .emit(format!("BTFSC {bit_name}"), asm::btfsc(f, b));
         }
         self.asm.goto(false_label);
+    }
+
+    /// Make a PWM pin an output (TRISC lives in bank 1).
+    fn pwm_pin_output(&mut self, channel: PwmChannel) {
+        self.asm
+            .emit("BSF STATUS,RP0".to_string(), asm::bsf(STATUS, RP0));
+        self.asm.emit(
+            format!(
+                "BCF TRISC,{} ; {} output (CCP{} PWM)",
+                channel.bit, channel.name, channel.channel
+            ),
+            asm::bcf(TRISC_F, channel.bit),
+        );
+        self.asm
+            .emit("BCF STATUS,RP0".to_string(), asm::bcf(STATUS, RP0));
+    }
+
+    /// __pwm_scale_u8: W in = duty 0..=255, W out =
+    /// round(W * period_counts / 255), the CCPRxL value for that
+    /// duty (the two low duty bits stay zero). 0 maps to 0 (off)
+    /// and 255 maps to period_counts, whose 10-bit duty
+    /// 4 * period_counts is the whole period: always on.
+    ///
+    /// The PIC16 has no multiply or divide, so this is a shift-add
+    /// 8x8 multiply (value x period_counts, 16-bit product) plus
+    /// a divide-by-255 by repeated subtraction (at most 255
+    /// passes, ~2.5 ms worst case at 4 MHz — fine next to a
+    /// sleep_ms in a control loop, worth knowing in a tight one).
+    /// period_counts is baked in: both channels share Timer2, so
+    /// a program only ever has one period.
+    fn pwm_scale_subroutine(&mut self, period_counts: u16) {
+        self.asm.label("__pwm_scale_u8");
+        if period_counts == 256 {
+            // round(W * 256 / 255) would exceed a byte at W = 255;
+            // the exact CCPRxL for a 256-count period is W itself
+            // (255 -> 255, duty 1020 of 1024, a hair under full).
+            self.asm.emit(
+                "RETURN ; period 256: CCPRxL = duty value".to_string(),
+                asm::return_(),
+            );
+            return;
+        }
+        // Multiplicand = W (16-bit), product = 0, multiplier =
+        // period_counts, 8 passes.
+        self.asm.emit(
+            "MOVWF __pwm_mc_lo".to_string(),
+            asm::movwf(PWM_MC_LO),
+        );
+        self.asm
+            .emit("CLRF __pwm_mc_hi".to_string(), asm::clrf(PWM_MC_HI));
+        self.asm.emit("CLRF __pwm_lo".to_string(), asm::clrf(PWM_LO));
+        self.asm.emit("CLRF __pwm_hi".to_string(), asm::clrf(PWM_HI));
+        self.asm.emit(
+            format!("MOVLW {period_counts} ; period counts (PR2 + 1)"),
+            asm::movlw(period_counts as u8),
+        );
+        self.asm
+            .emit("MOVWF __pwm_mult".to_string(), asm::movwf(PWM_MULT));
+        self.asm.emit("MOVLW 8".to_string(), asm::movlw(8));
+        self.asm
+            .emit("MOVWF __pwm_cnt".to_string(), asm::movwf(PWM_COUNTER));
+        self.asm.label("__pwm_mul_loop");
+        // If the multiplier's low bit is set, product += multiplicand.
+        self.asm.emit(
+            "BTFSS __pwm_mult,0".to_string(),
+            asm::btfss(PWM_MULT, 0),
+        );
+        self.asm.goto("__pwm_mul_skip");
+        self.asm.emit(
+            "MOVF __pwm_mc_lo,W".to_string(),
+            asm::movf_w(PWM_MC_LO),
+        );
+        self.asm
+            .emit("ADDWF __pwm_lo,F".to_string(), asm::addwf_f(PWM_LO));
+        self.asm.emit(
+            "BTFSC STATUS,C ; carry into the high byte".to_string(),
+            asm::btfsc(STATUS, C_FLAG),
+        );
+        self.asm
+            .emit("INCF __pwm_hi,F".to_string(), asm::incf_f(PWM_HI));
+        self.asm.emit(
+            "MOVF __pwm_mc_hi,W".to_string(),
+            asm::movf_w(PWM_MC_HI),
+        );
+        self.asm
+            .emit("ADDWF __pwm_hi,F".to_string(), asm::addwf_f(PWM_HI));
+        self.asm.label("__pwm_mul_skip");
+        // multiplicand <<= 1 (through carry), multiplier >>= 1.
+        self.asm
+            .emit("BCF STATUS,C".to_string(), asm::bcf(STATUS, C_FLAG));
+        self.asm
+            .emit("RLF __pwm_mc_lo,F".to_string(), asm::rlf_f(PWM_MC_LO));
+        self.asm
+            .emit("RLF __pwm_mc_hi,F".to_string(), asm::rlf_f(PWM_MC_HI));
+        self.asm
+            .emit("BCF STATUS,C".to_string(), asm::bcf(STATUS, C_FLAG));
+        self.asm
+            .emit("RRF __pwm_mult,F".to_string(), asm::rrf_f(PWM_MULT));
+        self.asm.emit(
+            "DECFSZ __pwm_cnt,F".to_string(),
+            asm::decfsz_f(PWM_COUNTER),
+        );
+        self.asm.goto("__pwm_mul_loop");
+        // Round to nearest: product += 127 before dividing by 255.
+        self.asm.emit("MOVLW 127".to_string(), asm::movlw(127));
+        self.asm
+            .emit("ADDWF __pwm_lo,F".to_string(), asm::addwf_f(PWM_LO));
+        self.asm.emit(
+            "BTFSC STATUS,C".to_string(),
+            asm::btfsc(STATUS, C_FLAG),
+        );
+        self.asm
+            .emit("INCF __pwm_hi,F".to_string(), asm::incf_f(PWM_HI));
+        // Quotient = product / 255 by repeated subtraction, counted
+        // in __pwm_mult (free now that the multiply is done).
+        self.asm
+            .emit("CLRF __pwm_mult ; quotient".to_string(), asm::clrf(PWM_MULT));
+        self.asm.label("__pwm_div_loop");
+        // Product >= 255 iff the high byte is nonzero, or the low
+        // byte is exactly 255.
+        self.asm
+            .emit("MOVF __pwm_hi,W".to_string(), asm::movf_w(PWM_HI));
+        self.asm.emit(
+            "BTFSS STATUS,Z".to_string(),
+            asm::btfss(STATUS, Z_FLAG),
+        );
+        self.asm.goto("__pwm_div_sub");
+        self.asm.emit("MOVLW 255".to_string(), asm::movlw(255));
+        self.asm
+            .emit("SUBWF __pwm_lo,W".to_string(), asm::subwf_w(PWM_LO));
+        self.asm.emit(
+            "BTFSS STATUS,Z".to_string(),
+            asm::btfss(STATUS, Z_FLAG),
+        );
+        self.asm.goto("__pwm_div_done");
+        self.asm.label("__pwm_div_sub");
+        self.asm.emit("MOVLW 255".to_string(), asm::movlw(255));
+        self.asm
+            .emit("SUBWF __pwm_lo,F".to_string(), asm::subwf_f(PWM_LO));
+        self.asm.emit(
+            "BTFSS STATUS,C ; borrow from the high byte?".to_string(),
+            asm::btfss(STATUS, C_FLAG),
+        );
+        self.asm
+            .emit("DECF __pwm_hi,F".to_string(), asm::decf_f(PWM_HI));
+        self.asm
+            .emit("INCF __pwm_mult,F".to_string(), asm::incf_f(PWM_MULT));
+        self.asm.goto("__pwm_div_loop");
+        self.asm.label("__pwm_div_done");
+        self.asm.emit(
+            "MOVF __pwm_mult,W ; CCPRxL value".to_string(),
+            asm::movf_w(PWM_MULT),
+        );
+        self.asm.emit("RETURN".to_string(), asm::return_());
     }
 
     /// __delay_ms (the delay subroutine): wait roughly W milliseconds at a 4 MHz crystal

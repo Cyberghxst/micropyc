@@ -82,6 +82,55 @@ impl AnalogPin {
     }
 }
 
+/// A PWM output channel of the 16F877A: CCP1 on RC2 or CCP2 on
+/// RC1. Both share Timer2, so both channels always run at the
+/// same frequency; only the duty cycle is per-channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PwmChannel {
+    /// CCP module number: 1 (RC2) or 2 (RC1).
+    pub channel: u8,
+    /// Bit of the pin inside PORTC/TRISC.
+    pub bit: u8,
+    /// Source-level name, "RC2" or "RC1".
+    pub name: &'static str,
+}
+
+impl PwmChannel {
+    /// File-register address of CCPRxL (bank 0): the top 8 bits
+    /// of the 10-bit duty value.
+    pub fn ccprl_addr(self) -> u8 {
+        if self.channel == 1 { 0x15 } else { 0x1B }
+    }
+
+    pub fn ccprl_name(self) -> &'static str {
+        if self.channel == 1 { "CCPR1L" } else { "CCPR2L" }
+    }
+
+    /// File-register address of CCPxCON (bank 0): PWM mode in the
+    /// low nibble (1100), duty low bits in bits 5:4.
+    pub fn ccpcon_addr(self) -> u8 {
+        if self.channel == 1 { 0x17 } else { 0x1D }
+    }
+
+    pub fn ccpcon_name(self) -> &'static str {
+        if self.channel == 1 { "CCP1CON" } else { "CCP2CON" }
+    }
+}
+
+/// How a `duty_u16(...)` / `duty_u8(...)` value reaches the
+/// hardware.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PwmDuty {
+    /// A compile-time duty, already scaled to the 10-bit hardware
+    /// value: 0 = always off, `4 * (PR2 + 1)` = always on.
+    Literal(u16),
+    /// A runtime u8 (0..=255, e.g. an ADC reading or a loop
+    /// counter), scaled by the `__pwm_scale_u8` subroutine to
+    /// `round(value * (PR2 + 1) / 255)` in CCPRxL with the two
+    /// low duty bits zero, so 0 is off and 255 is fully on.
+    ScaledU8(Expr),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Lit(u32),
@@ -156,6 +205,30 @@ pub enum Stmt {
         pins: Vec<AnalogPin>,
         analog_mask: u8,
     },
+    /// One-time PWM setup, emitted once at the start of main when
+    /// the program uses any `machine.PWM`: PR2 and the Timer2
+    /// prescaler for the requested frequency (both CCP channels
+    /// share Timer2), each used channel in PWM mode with duty 0,
+    /// Timer2 on, and the TRISC bits as outputs. `freq_actual` is
+    /// the real frequency in Hz (one decimal kept by the frontend
+    /// as milli-Hz) for the assembly comment: the hardware can
+    /// only hit discrete frequencies, so it may differ a little
+    /// from `freq_requested`.
+    PwmSetup {
+        prescaler: u16,
+        pr2: u8,
+        freq_requested: u32,
+        freq_actual_millihz: u32,
+        channels: Vec<PwmChannel>,
+    },
+    /// `motor.duty_u16(x)` / `motor.duty_u8(x)`, also the initial
+    /// duty from the constructor. Re-asserts PWM mode and the
+    /// TRISC output bit, so it also restarts a channel stopped
+    /// with `deinit()`.
+    PwmDuty { channel: PwmChannel, duty: PwmDuty },
+    /// `motor.deinit()`: CCP module off and the pin back to input,
+    /// so the output stops driving.
+    PwmDeinit { channel: PwmChannel },
     /// An expression evaluated for its side effect, value thrown
     /// away (`sensor.read()` on its own line).
     Discard(Expr),

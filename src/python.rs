@@ -27,7 +27,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    AnalogPin, BinOp, CmpOp, Cond, Expr, Function, Pin, Port, Program, Stmt,
+    AnalogPin, BinOp, CmpOp, Cond, Expr, Function, Pin, Port, Program, PwmChannel,
+    PwmDuty, Stmt,
 };
 
 /// Parse Python-style source into the shared AST.
@@ -405,7 +406,14 @@ enum PyExprKind {
     Not(Box<PyExpr>),
     Compare(Box<PyExpr>, CmpOp, Box<PyExpr>),
     BoolOp(&'static str, Box<PyExpr>, Box<PyExpr>),
-    Call { func: Box<PyExpr>, args: Vec<PyExpr> },
+    Call {
+        func: Box<PyExpr>,
+        args: Vec<PyExpr>,
+        /// `name=value` arguments. Only the PWM constructor accepts
+        /// them (`freq=`, `duty_u16=`, `duty_u8=`); everywhere else
+        /// translation rejects them with a clear error.
+        kwargs: Vec<(String, PyExpr)>,
+    },
     Attr(Box<PyExpr>, String),
 }
 
@@ -1036,20 +1044,46 @@ impl Parser {
                 let line = self.line();
                 self.bump();
                 let mut args = Vec::new();
+                let mut kwargs: Vec<(String, PyExpr)> = Vec::new();
                 if self.peek() != &Tok::Op(")") {
                     loop {
                         if self.peek() == &Tok::Op("*") {
                             return Err(err(line, "*args in calls are not supported"));
                         }
-                        // Keyword argument: name = value
-                        if matches!(self.peek(), Tok::Ident(_))
-                            && self.peek2() == &Tok::Op("=")
-                        {
+                        // Keyword argument: name = value. Parsed
+                        // generically; translation only accepts
+                        // them on the PWM constructor.
+                        if let Tok::Ident(name) = self.peek().clone() {
+                            if self.peek2() == &Tok::Op("=") {
+                                if KEYWORDS.contains(&name.as_str()) {
+                                    return Err(err(
+                                        line,
+                                        format!("'{name}' is a keyword and cannot be a keyword argument"),
+                                    ));
+                                }
+                                self.bump(); // name
+                                self.bump(); // =
+                                if kwargs.iter().any(|(seen, _)| seen == &name) {
+                                    return Err(err(
+                                        line,
+                                        format!("keyword argument '{name}' given twice"),
+                                    ));
+                                }
+                                let value = self.parse_expr()?;
+                                kwargs.push((name, value));
+                                if !self.accept_op(",") {
+                                    break;
+                                }
+                                if self.peek() == &Tok::Op(")") {
+                                    break; // trailing comma
+                                }
+                                continue;
+                            }
+                        }
+                        if !kwargs.is_empty() {
                             return Err(err(
                                 line,
-                                "keyword arguments are not supported \
-                                 (Pin pull=... included: use an external \
-                                 pull-up/pull-down resistor)",
+                                "positional argument after a keyword argument",
                             ));
                         }
                         args.push(self.parse_expr()?);
@@ -1063,7 +1097,7 @@ impl Parser {
                 }
                 self.expect_op(")")?;
                 expr = PyExpr {
-                    kind: PyExprKind::Call { func: Box::new(expr), args },
+                    kind: PyExprKind::Call { func: Box::new(expr), args, kwargs },
                     line,
                 };
             } else {
@@ -1130,7 +1164,7 @@ impl Parser {
 /// Names the frontend reserves for built-ins; user code cannot
 /// declare variables or functions with them.
 const RESERVED: &[&str] = &[
-    "Pin", "ADC", "machine", "time", "print", "range", "sleep", "sleep_ms",
+    "Pin", "ADC", "PWM", "machine", "time", "print", "range", "sleep", "sleep_ms",
     "sleep_us",
 ];
 
@@ -1147,6 +1181,7 @@ const SLEEP_COUNTER: &str = "__py_sleep_i";
 struct Imports {
     pin: bool,     // from machine import Pin
     adc: bool,     // from machine import ADC
+    pwm: bool,     // from machine import PWM
     machine: bool, // import machine
     time: bool,    // import time
     sleep: bool,   // from time import sleep
@@ -1167,7 +1202,7 @@ impl Imports {
                                 line,
                                 format!(
                                     "module '{other}' is not available; only \
-                                     'machine' (Pin, ADC) and 'time' (sleep) exist here"
+                                     'machine' (Pin, ADC, PWM) and 'time' (sleep) exist here"
                                 ),
                             ));
                         }
@@ -1180,11 +1215,12 @@ impl Imports {
                         match name.as_str() {
                             "Pin" => self.pin = true,
                             "ADC" => self.adc = true,
+                            "PWM" => self.pwm = true,
                             _ => {
                                 return Err(err(
                                     line,
                                     format!(
-                                        "'machine' only provides Pin and ADC \
+                                        "'machine' only provides Pin, ADC and PWM \
                                          here, not '{name}'"
                                     ),
                                 ));
@@ -1215,7 +1251,7 @@ impl Imports {
                         line,
                         format!(
                             "module '{other}' is not available; only 'machine' \
-                             (Pin) and 'time' (sleep) exist here"
+                             (Pin, ADC, PWM) and 'time' (sleep) exist here"
                         ),
                     ));
                 }
@@ -1242,14 +1278,54 @@ struct Scope {
     loop_depth: usize,
 }
 
+/// The shared Timer2 configuration behind every PWM channel:
+/// both CCP modules run off Timer2, so a program has exactly one
+/// PWM frequency. Computed from the first `freq=` seen; a second
+/// channel must ask for the same frequency.
+#[derive(Debug, Clone, Copy)]
+struct PwmConfig {
+    freq_requested: u32,
+    prescaler: u16,
+    pr2: u8,
+    /// Real frequency in milli-Hz: 1e9 / ((PR2 + 1) * prescaler)
+    /// at a 4 MHz crystal.
+    freq_actual_millihz: u32,
+}
+
+impl PwmConfig {
+    /// Period length in Timer2 counts, PR2 + 1 (4..=256).
+    fn period_counts(&self) -> u16 {
+        self.pr2 as u16 + 1
+    }
+
+    /// Full-scale 10-bit duty: 4 * period counts = always on.
+    fn duty_steps(&self) -> u16 {
+        4 * self.period_counts()
+    }
+}
+
+/// One named PWM object: its channel plus the shared config
+/// (copied, so methods know the period without a lookup).
+#[derive(Debug, Clone, Copy)]
+struct PwmInfo {
+    channel: PwmChannel,
+    config: PwmConfig,
+}
+
 struct Translator {
     functions: HashMap<String, Vec<String>>, // name -> params
     pins: HashMap<String, (Pin, bool)>,      // name -> (pin, is_output)
     adcs: HashMap<String, AnalogPin>,        // name -> analog pin
+    pwms: HashMap<String, PwmInfo>,          // name -> PWM object
     /// Every distinct analog channel the program reads, in first-
     /// use order. Drives the one-time ADC setup (PCFG + TRIS)
     /// inserted at the start of main after translation.
     adc_channels: Vec<AnalogPin>,
+    /// Every distinct PWM channel the program drives, in first-use
+    /// order, plus the shared Timer2 config. Drives the one-time
+    /// PWM setup inserted at the start of main.
+    pwm_channels: Vec<PwmChannel>,
+    pwm_config: Option<PwmConfig>,
     /// Variables whose slot exists already (a Let was emitted, or a
     /// `for` auto-declared the counter).
     declared: HashSet<String>,
@@ -1311,6 +1387,29 @@ fn const_eval(expr: &PyExpr) -> Option<i64> {
 }
 
 impl Translator {
+    /// Keyword arguments only exist on the PWM constructor
+    /// (`freq=`, `duty_u16=`, `duty_u8=`); everywhere else they
+    /// are a clear error, like `Pin(..., pull=...)` always was.
+    fn reject_kwargs(
+        &self,
+        kwargs: &[(String, PyExpr)],
+        line: usize,
+        what: &str,
+    ) -> Result<(), String> {
+        if let Some((name, _)) = kwargs.first() {
+            return Err(err(
+                line,
+                format!(
+                    "keyword arguments are not supported for {what} \
+                     ('{name}=...' included; only PWM accepts \
+                     freq=/duty_u16=/duty_u8=, and a Pin pull needs \
+                     an external pull-up/pull-down resistor)"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     // -- expressions -------------------------------------------------------
 
     fn expr(&mut self, expr: &PyExpr, scope: &Scope) -> Result<Expr, String> {
@@ -1380,7 +1479,8 @@ impl Translator {
                     match &obj.kind {
                         PyExprKind::Name(name)
                             if self.pins.contains_key(name)
-                                || self.adcs.contains_key(name) =>
+                                || self.adcs.contains_key(name)
+                                || self.pwms.contains_key(name) =>
                         {
                             format!(" (did you mean {name}.{attr}()?)")
                         }
@@ -1388,7 +1488,7 @@ impl Translator {
                     }
                 ),
             )),
-            PyExprKind::Call { func, args } => self.call_expr(func, args, expr.line, scope),
+            PyExprKind::Call { func, args, kwargs } => self.call_expr(func, args, kwargs, expr.line, scope),
         }
     }
 
@@ -1411,6 +1511,15 @@ impl Translator {
                 format!(
                     "ADC '{name}' cannot be used as a value; \
                      read it with {name}.read()"
+                ),
+            ));
+        }
+        if self.pwms.contains_key(name) {
+            return Err(err(
+                line,
+                format!(
+                    "PWM '{name}' cannot be used as a value; \
+                     drive it with {name}.duty_u8(x) or {name}.duty_u16(x)"
                 ),
             ));
         }
@@ -1508,17 +1617,20 @@ impl Translator {
         }
     }
 
-    /// A call used as a value: user function, or pin.value().
+    /// A call used as a value: user function, pin.value(),
+    /// sensor.read() or motor.freq().
     fn call_expr(
         &mut self,
         func: &PyExpr,
         args: &[PyExpr],
+        kwargs: &[(String, PyExpr)],
         line: usize,
         scope: &Scope,
     ) -> Result<Expr, String> {
         match &func.kind {
             PyExprKind::Name(name) => {
                 if let Some(params) = self.functions.get(name).cloned() {
+                    self.reject_kwargs(kwargs, line, "a user function")?;
                     if params.len() != args.len() {
                         return Err(err(
                             line,
@@ -1538,6 +1650,34 @@ impl Translator {
                 Err(self.builtin_call_error(name, line, true))
             }
             PyExprKind::Attr(obj, method) => {
+                self.reject_kwargs(kwargs, line, "a method call")?;
+                if let Some(info) = self.pwm_target(obj, line)? {
+                    return self.pwm_method_expr(info, method, args, line);
+                }
+                // Direct constructor as a value: only .freq() makes
+                // sense, and an initial duty would be a side effect
+                // an expression cannot emit.
+                if let PyExprKind::Call { func: ctor, args: ctor_args, kwargs: ctor_kwargs } =
+                    &obj.kind
+                {
+                    if self.is_pwm_constructor(ctor) {
+                        let via_machine = matches!(&ctor.kind, PyExprKind::Attr(..));
+                        let (info, initial_duty) = self.parse_pwm_constructor(
+                            ctor_args,
+                            ctor_kwargs,
+                            line,
+                            via_machine,
+                        )?;
+                        if initial_duty.is_some() {
+                            return Err(err(
+                                line,
+                                "assign the PWM to a variable first: \
+                                 motor = PWM(Pin(\"RC2\"), freq=1000)",
+                            ));
+                        }
+                        return self.pwm_method_expr(info, method, args, line);
+                    }
+                }
                 if let Some(analog) = self.adc_target(obj, line)? {
                     return self.adc_read_expr(analog, method, args, line);
                 }
@@ -1577,6 +1717,13 @@ impl Translator {
                          sensor = ADC(Pin(\"RA0\"))",
                     ));
                 }
+                if self.is_pwm_constructor(func) {
+                    return Err(err(
+                        line,
+                        "assign the PWM to a variable first: \
+                         motor = PWM(Pin(\"RC2\"), freq=1000)",
+                    ));
+                }
                 Err(err(line, "this expression is not callable"))
             }
             _ => Err(err(line, "this expression is not callable")),
@@ -1610,6 +1757,15 @@ impl Translator {
             "ADC" => err(
                 line,
                 "assign the ADC to a variable first: sensor = ADC(Pin(\"RA0\"))",
+            ),
+            "PWM" if !self.imports.pwm => err(
+                line,
+                "PWM is not imported; add 'from machine import PWM' at the top",
+            ),
+            "PWM" => err(
+                line,
+                "assign the PWM to a variable first: \
+                 motor = PWM(Pin(\"RC2\"), freq=1000)",
             ),
             "sleep" | "sleep_ms" | "sleep_us" if as_value => err(
                 line,
@@ -1789,6 +1945,17 @@ impl Translator {
         }
     }
 
+    fn is_pwm_constructor(&self, func: &PyExpr) -> bool {
+        match &func.kind {
+            PyExprKind::Name(name) => name == "PWM",
+            PyExprKind::Attr(obj, attr) => {
+                attr == "PWM"
+                    && matches!(&obj.kind, PyExprKind::Name(name) if name == "machine")
+            }
+            _ => false,
+        }
+    }
+
     fn is_time_attr(&self, obj: &PyExpr, method: &str) -> bool {
         matches!(&obj.kind, PyExprKind::Name(name) if name == "time")
             && matches!(method, "sleep" | "sleep_ms" | "sleep_us")
@@ -1863,7 +2030,8 @@ impl Translator {
     ) -> Result<Option<(Pin, bool)>, String> {
         match &obj.kind {
             PyExprKind::Name(name) => Ok(self.pins.get(name).copied()),
-            PyExprKind::Call { func, args } if self.is_pin_constructor(func) => {
+            PyExprKind::Call { func, args, kwargs } if self.is_pin_constructor(func) => {
+                self.reject_kwargs(kwargs, line, "Pin")?;
                 let via_machine = matches!(&func.kind, PyExprKind::Attr(..));
                 Ok(Some(self.parse_pin_constructor(args, line, via_machine)?))
             }
@@ -1901,7 +2069,8 @@ impl Translator {
         let arg = &args[0];
         match &arg.kind {
             PyExprKind::Str(name) => parse_analog_pin_name(name, arg.line),
-            PyExprKind::Call { func, args: pin_args } if self.is_pin_constructor(func) => {
+            PyExprKind::Call { func, args: pin_args, kwargs: pin_kwargs } if self.is_pin_constructor(func) => {
+                self.reject_kwargs(pin_kwargs, arg.line, "Pin")?;
                 // The inner Pin is just a pin name here; it does not
                 // need its own import beyond ADC's, but if it is
                 // written machine.Pin the module import is checked
@@ -1953,12 +2122,451 @@ impl Translator {
     ) -> Result<Option<AnalogPin>, String> {
         match &obj.kind {
             PyExprKind::Name(name) => Ok(self.adcs.get(name).copied()),
-            PyExprKind::Call { func, args } if self.is_adc_constructor(func) => {
+            PyExprKind::Call { func, args, kwargs } if self.is_adc_constructor(func) => {
+                self.reject_kwargs(kwargs, line, "ADC")?;
                 let via_machine = matches!(&func.kind, PyExprKind::Attr(..));
                 Ok(Some(self.parse_adc_constructor(args, line, via_machine)?))
             }
             _ => Ok(None),
         }
+    }
+
+    /// If `obj` names a PWM object, return it. A direct
+    /// `PWM(...)` constructor is handled by the caller, which
+    /// must also emit any initial-duty statement.
+    fn pwm_target(
+        &self,
+        obj: &PyExpr,
+        _line: usize,
+    ) -> Result<Option<PwmInfo>, String> {
+        match &obj.kind {
+            PyExprKind::Name(name) => Ok(self.pwms.get(name).copied()),
+            _ => Ok(None),
+        }
+    }
+
+    fn unknown_pwm_method_error(&self, method: &str, line: usize) -> String {
+        err(
+            line,
+            format!(
+                "unknown PWM method '.{method}()'; supported: \
+                 .duty_u16(x), .duty_u8(x), .freq(), .deinit()"
+            ),
+        )
+    }
+
+    /// Parse and validate `PWM(Pin("RC2"), freq=1000, duty_u8=0)`
+    /// (freq may also be the second positional argument), register
+    /// the channel and the shared Timer2 config, and return the
+    /// object plus the optional initial duty as
+    /// `(is_u16, expression)` for the caller to translate in scope.
+    fn parse_pwm_constructor(
+        &mut self,
+        args: &[PyExpr],
+        kwargs: &[(String, PyExpr)],
+        line: usize,
+        via_machine: bool,
+    ) -> Result<(PwmInfo, Option<(bool, PyExpr)>), String> {
+        if via_machine && !self.imports.machine {
+            return Err(err(
+                line,
+                "machine is not imported; add 'import machine' at the top",
+            ));
+        }
+        if !via_machine && !self.imports.pwm {
+            return Err(err(
+                line,
+                "PWM is not imported; add 'from machine import PWM' at the top",
+            ));
+        }
+        if args.is_empty() || args.len() > 2 {
+            return Err(err(
+                line,
+                "PWM needs a pin and a frequency: \
+                 PWM(Pin(\"RC2\"), freq=1000)",
+            ));
+        }
+        // Pin argument: Pin("RC2"), Pin("RC2", Pin.OUT) or "RC2".
+        let pin_arg = &args[0];
+        let pin_name = match &pin_arg.kind {
+            PyExprKind::Str(name) => name.clone(),
+            PyExprKind::Call { func, args: pin_args, kwargs: pin_kwargs }
+                if self.is_pin_constructor(func) =>
+            {
+                self.reject_kwargs(pin_kwargs, pin_arg.line, "Pin")?;
+                if pin_args.is_empty() || pin_args.len() > 2 {
+                    return Err(err(
+                        pin_arg.line,
+                        "PWM needs a pin and a frequency: \
+                         PWM(Pin(\"RC2\"), freq=1000)",
+                    ));
+                }
+                if pin_args.len() == 2 {
+                    let is_out = matches!(
+                        &pin_args[1].kind,
+                        PyExprKind::Attr(obj, mode)
+                            if (matches!(&obj.kind, PyExprKind::Name(n) if n == "Pin")
+                                || self.is_pin_constructor(obj))
+                                && mode == "OUT"
+                    );
+                    if !is_out {
+                        return Err(err(
+                            pin_args[1].line,
+                            "a PWM pin is an output; write \
+                             PWM(Pin(\"RC2\"), freq=1000) or \
+                             PWM(Pin(\"RC2\", Pin.OUT), freq=1000)",
+                        ));
+                    }
+                }
+                match &pin_args[0].kind {
+                    PyExprKind::Str(name) => name.clone(),
+                    _ => {
+                        return Err(err(
+                            pin_args[0].line,
+                            "the pin name must be a string like \"RC2\"",
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(err(
+                    pin_arg.line,
+                    "PWM needs a pin and a frequency: \
+                     PWM(Pin(\"RC2\"), freq=1000) (RC2 is CCP1, RC1 is CCP2)",
+                ));
+            }
+        };
+        let channel = match pin_name.as_str() {
+            "RC2" => PwmChannel { channel: 1, bit: 2, name: "RC2" },
+            "RC1" => PwmChannel { channel: 2, bit: 1, name: "RC1" },
+            other => {
+                return Err(err(
+                    pin_arg.line,
+                    format!(
+                        "pin '{other}' has no PWM channel; PWM outputs are \
+                         RC2 (CCP1) and RC1 (CCP2) on the 16F877A"
+                    ),
+                ));
+            }
+        };
+        // Frequency: second positional or freq=, a literal integer.
+        let mut freq_expr: Option<&PyExpr> = args.get(1);
+        let mut initial_duty: Option<(bool, PyExpr)> = None;
+        for (name, value) in kwargs {
+            match name.as_str() {
+                "freq" => {
+                    if freq_expr.is_some() {
+                        return Err(err(
+                            value.line,
+                            "freq given twice (positional and freq=)",
+                        ));
+                    }
+                    freq_expr = Some(value);
+                }
+                "duty_u16" | "duty_u8" => {
+                    if initial_duty.is_some() {
+                        return Err(err(
+                            value.line,
+                            "initial duty given twice; use duty_u16= or duty_u8=",
+                        ));
+                    }
+                    initial_duty = Some((name == "duty_u16", value.clone()));
+                }
+                "duty" => {
+                    return Err(err(
+                        value.line,
+                        "duty= is not supported; use duty_u16= (0..=65535) \
+                         or duty_u8= (0..=255)",
+                    ));
+                }
+                other => {
+                    return Err(err(
+                        value.line,
+                        format!(
+                            "unknown PWM argument '{other}='; supported: \
+                             freq=, duty_u16=, duty_u8="
+                        ),
+                    ));
+                }
+            }
+        }
+        let Some(freq_expr) = freq_expr else {
+            return Err(err(
+                line,
+                "PWM needs a frequency: PWM(Pin(\"RC2\"), freq=1000) \
+                 (244..=250000 Hz at a 4 MHz crystal)",
+            ));
+        };
+        let Some(freq) = const_eval(freq_expr) else {
+            return Err(err(
+                freq_expr.line,
+                "freq must be a literal integer in Hz, e.g. freq=1000 \
+                 (the Timer2 period is fixed at compile time)",
+            ));
+        };
+        if !(244..=250_000).contains(&freq) {
+            return Err(err(
+                freq_expr.line,
+                format!(
+                    "freq={freq} Hz is out of range: Timer2 PWM at 4 MHz \
+                     covers 244..=250000 Hz{}",
+                    if freq < 244 {
+                        " (a 50 Hz servo signal cannot come from Timer2; \
+                         it needs a software pulse or Timer1, not supported yet)"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+        }
+        let config = pwm_config_for_freq(freq as u32);
+        // Both channels share Timer2: one frequency per program.
+        if let Some(existing) = self.pwm_config {
+            if existing.freq_requested != config.freq_requested {
+                return Err(err(
+                    line,
+                    format!(
+                        "PWM frequency {} Hz conflicts with the {} Hz \
+                         already in use: CCP1 (RC2) and CCP2 (RC1) share \
+                         Timer2, so both channels must use the same freq",
+                        config.freq_requested, existing.freq_requested
+                    ),
+                ));
+            }
+        }
+        // One object per channel, and never on a digital Pin.
+        if self
+            .pwm_channels
+            .iter()
+            .any(|used| used.channel == channel.channel)
+        {
+            return Err(err(
+                line,
+                format!(
+                    "pin {} already has a PWM object (CCP{}); reuse it \
+                     or alias it instead of creating a second one",
+                    channel.name, channel.channel
+                ),
+            ));
+        }
+        if self.pins.values().any(|(pin, _)| pin.name() == channel.name) {
+            return Err(err(
+                line,
+                format!(
+                    "pin {} is already used as a digital Pin; it cannot \
+                     also be a PWM output",
+                    channel.name
+                ),
+            ));
+        }
+        if self.pwm_config.is_none() {
+            self.pwm_config = Some(config);
+        }
+        self.pwm_channels.push(channel);
+        Ok((PwmInfo { channel, config }, initial_duty))
+    }
+
+    /// Translate a duty value into a statement. Literals scale at
+    /// compile time (duty_u16 to the full 10-bit hardware duty,
+    /// duty_u8 through the same mapping the runtime scaling
+    /// uses, so a value means the same duty either way); a
+    /// runtime u8 expression scales in the
+    /// `__pwm_scale_u8` subroutine.
+    fn pwm_duty_stmt(
+        &mut self,
+        info: PwmInfo,
+        is_u16: bool,
+        expr: &PyExpr,
+        scope: &Scope,
+    ) -> Result<Stmt, String> {
+        if matches!(expr.kind, PyExprKind::Float(_)) {
+            return Err(err(
+                expr.line,
+                "duty must be an integer: duty_u16(0..=65535) or \
+                 duty_u8(0..=255)",
+            ));
+        }
+        if let Some(value) = const_eval(expr) {
+            let duty10 = if is_u16 {
+                if !(0..=65535).contains(&value) {
+                    return Err(err(
+                        expr.line,
+                        format!("duty_u16({value}) is out of range 0..=65535"),
+                    ));
+                }
+                // round(value * steps / 65535); 65535 is exactly
+                // full scale (always on), 0 is always off.
+                ((value as u32 * info.config.duty_steps() as u32 + 32767)
+                    / 65535) as u16
+            } else {
+                if !(0..=255).contains(&value) {
+                    return Err(err(
+                        expr.line,
+                        format!("duty_u8({value}) is out of range 0..=255"),
+                    ));
+                }
+                // Same mapping as the runtime scaling: CCPRxL =
+                // round(value * period / 255), low bits zero.
+                let ccprl = (value as u32 * info.config.period_counts() as u32
+                    + 127)
+                    / 255;
+                (ccprl * 4) as u16
+            };
+            return Ok(Stmt::PwmDuty {
+                channel: info.channel,
+                duty: PwmDuty::Literal(duty10),
+            });
+        }
+        // Runtime value: a u8 expression (variable, ADC reading,
+        // call...). duty_u16(variable) scales the same way: the
+        // variable is a u8 fraction of full scale.
+        let value = self.expr(expr, scope)?;
+        Ok(Stmt::PwmDuty {
+            channel: info.channel,
+            duty: PwmDuty::ScaledU8(value),
+        })
+    }
+
+    /// A PWM method used as a value: only `.freq()`.
+    fn pwm_method_expr(
+        &mut self,
+        info: PwmInfo,
+        method: &str,
+        args: &[PyExpr],
+        line: usize,
+    ) -> Result<Expr, String> {
+        match method {
+            "freq" => {
+                if !args.is_empty() {
+                    return Err(err(
+                        line,
+                        "the PWM frequency is fixed at construction \
+                         (both channels share Timer2); .freq() only \
+                         reads it back",
+                    ));
+                }
+                // The real frequency is a compile-time constant,
+                // but variables are u8: above 255 Hz it cannot be
+                // a value here, so say what it is instead.
+                let actual_hz = (info.config.freq_actual_millihz + 500) / 1000;
+                if actual_hz > 255 {
+                    return Err(err(
+                        line,
+                        format!(
+                            ".freq() is {} Hz, which does not fit in a u8 \
+                             variable; it is known at compile time from \
+                             freq={}",
+                            format_millihz(info.config.freq_actual_millihz),
+                            info.config.freq_requested
+                        ),
+                    ));
+                }
+                Ok(Expr::Lit(actual_hz))
+            }
+            "duty_u16" | "duty_u8" | "deinit" => Err(err(
+                line,
+                format!(
+                    ".{method}() is a statement, not a value; \
+                     put it on its own line"
+                ),
+            )),
+            other => Err(self.unknown_pwm_method_error(other, line)),
+        }
+    }
+
+    /// A PWM method as a statement: duty writes and deinit.
+    fn pwm_method_stmt(
+        &mut self,
+        info: PwmInfo,
+        method: &str,
+        args: &[PyExpr],
+        line: usize,
+        scope: &Scope,
+    ) -> Result<Vec<Stmt>, String> {
+        match method {
+            "duty_u16" | "duty_u8" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        line,
+                        format!(".{method}() takes exactly one argument"),
+                    ));
+                }
+                Ok(vec![self.pwm_duty_stmt(
+                    info,
+                    method == "duty_u16",
+                    &args[0],
+                    scope,
+                )?])
+            }
+            "deinit" => {
+                if !args.is_empty() {
+                    return Err(err(line, ".deinit() takes no arguments"));
+                }
+                Ok(vec![Stmt::PwmDeinit { channel: info.channel }])
+            }
+            "freq" => {
+                // Reading and discarding: harmless, emit nothing
+                // (but .freq(x) as a setter is still an error).
+                let _ = self.pwm_method_expr(info, method, args, line)
+                    .or_else(|e| {
+                        if args.is_empty() {
+                            // Above-255 Hz readback only errors as a
+                            // value; discarding it is fine.
+                            Ok(Expr::Lit(0))
+                        } else {
+                            Err(e)
+                        }
+                    })?;
+                Ok(Vec::new())
+            }
+            other => Err(self.unknown_pwm_method_error(other, line)),
+        }
+    }
+}
+
+/// Format milli-Hz like the assembly comments: whole Hz when
+/// exact, one decimal otherwise.
+fn format_millihz(millihz: u32) -> String {
+    if millihz % 1000 == 0 {
+        format!("{}", millihz / 1000)
+    } else {
+        format!("{}.{}", millihz / 1000, (millihz % 1000) / 100)
+    }
+}
+
+/// Pick the Timer2 prescaler (1, 4 or 16) and PR2 for a requested
+/// frequency at a 4 MHz crystal: period counts N = PR2 + 1 in
+/// 4..=256, real frequency 1e6 / (N * prescaler) Hz. Closest
+/// real frequency wins; ties go to the larger N (more duty
+/// resolution). The caller range-checks 244..=250000 Hz, which
+/// is exactly what this search can reach (244.1 Hz at prescaler
+/// 16 / N 256, 250000 Hz at prescaler 1 / N 4).
+fn pwm_config_for_freq(freq_requested: u32) -> PwmConfig {
+    let mut best: Option<(u64, u16, u16)> = None; // (error, N, prescaler)
+    for prescaler in [1u16, 4, 16] {
+        for period_counts in 4..=256u16 {
+            let denom = period_counts as u32 * prescaler as u32;
+            let actual_millihz = (1_000_000_000 + denom / 2) / denom;
+            let error = actual_millihz.abs_diff(freq_requested * 1000) as u64;
+            let better = match best {
+                None => true,
+                Some((best_error, best_n, _)) => {
+                    error < best_error
+                        || (error == best_error && period_counts > best_n)
+                }
+            };
+            if better {
+                best = Some((error, period_counts, prescaler));
+            }
+        }
+    }
+    let (_, period_counts, prescaler) = best.expect("search space is non-empty");
+    let denom = period_counts as u32 * prescaler as u32;
+    PwmConfig {
+        freq_requested,
+        prescaler,
+        pr2: (period_counts - 1) as u8,
+        freq_actual_millihz: (1_000_000_000 + denom / 2) / denom,
     }
 }
 
@@ -2172,7 +2780,7 @@ impl Translator {
         }
 
         // led = Pin("RB0", Pin.OUT)
-        if let PyExprKind::Call { func, args } = &expr.kind {
+        if let PyExprKind::Call { func, args, kwargs } = &expr.kind {
             if self.is_pin_constructor(func) {
                 if scope.params.contains(name) || self.declared.contains(name) {
                     return Err(err(
@@ -2186,8 +2794,29 @@ impl Translator {
                         format!("'{name}' is already an ADC; use another name for the pin"),
                     ));
                 }
+                if self.pwms.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already a PWM; use another name for the pin"),
+                    ));
+                }
+                self.reject_kwargs(kwargs, line, "Pin")?;
                 let via_machine = matches!(&func.kind, PyExprKind::Attr(..));
                 let (pin, output) = self.parse_pin_constructor(args, line, via_machine)?;
+                if self
+                    .pwm_channels
+                    .iter()
+                    .any(|channel| channel.name == pin.name())
+                {
+                    return Err(err(
+                        line,
+                        format!(
+                            "pin {} is already a PWM output; it cannot also \
+                             be a digital Pin",
+                            pin.name()
+                        ),
+                    ));
+                }
                 self.pins.insert(name.to_string(), (pin, output));
                 return Ok(vec![Stmt::PinMode { pin, output }]);
             }
@@ -2205,6 +2834,13 @@ impl Translator {
                         format!("'{name}' is already a pin; use another name for the ADC"),
                     ));
                 }
+                if self.pwms.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already a PWM; use another name for the ADC"),
+                    ));
+                }
+                self.reject_kwargs(kwargs, line, "ADC")?;
                 let via_machine = matches!(&func.kind, PyExprKind::Attr(..));
                 let analog = self.parse_adc_constructor(args, line, via_machine)?;
                 // Same physical pin as digital and analog is a
@@ -2228,6 +2864,50 @@ impl Translator {
                 // main once translation knows all the channels.
                 return Ok(Vec::new());
             }
+            // motor = PWM(Pin("RC2"), freq=1000, duty_u8=0)
+            if self.is_pwm_constructor(func) {
+                if scope.params.contains(name) || self.declared.contains(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already a variable; use another name for the PWM"),
+                    ));
+                }
+                if self.pins.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already a pin; use another name for the PWM"),
+                    ));
+                }
+                if self.adcs.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already an ADC; use another name for the PWM"),
+                    ));
+                }
+                if self.pwms.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "'{name}' is already a PWM; drive it with \
+                             {name}.duty_u8(x) instead of recreating it"
+                        ),
+                    ));
+                }
+                let via_machine = matches!(&func.kind, PyExprKind::Attr(..));
+                let (info, initial_duty) =
+                    self.parse_pwm_constructor(args, kwargs, line, via_machine)?;
+                self.pwms.insert(name.to_string(), info);
+                // The one-time Timer2 setup is inserted at the
+                // start of main once translation knows every
+                // channel; the initial duty (if any) runs here,
+                // where the constructor sits.
+                return match initial_duty {
+                    Some((is_u16, duty_expr)) => {
+                        Ok(vec![self.pwm_duty_stmt(info, is_u16, &duty_expr, scope)?])
+                    }
+                    None => Ok(Vec::new()),
+                };
+            }
         }
         // otro = sensor  (ADC alias, same channel)
         if let PyExprKind::Name(other) = &expr.kind {
@@ -2235,6 +2915,7 @@ impl Translator {
                 if scope.params.contains(name)
                     || self.declared.contains(name)
                     || self.pins.contains_key(name)
+                    || self.pwms.contains_key(name)
                 {
                     return Err(err(
                         line,
@@ -2248,13 +2929,34 @@ impl Translator {
         // led2 = led  (pin alias, no new PinMode needed)
         if let PyExprKind::Name(other) = &expr.kind {
             if let Some(&(pin, output)) = self.pins.get(other) {
-                if scope.params.contains(name) || self.declared.contains(name) {
+                if scope.params.contains(name)
+                    || self.declared.contains(name)
+                    || self.adcs.contains_key(name)
+                    || self.pwms.contains_key(name)
+                {
                     return Err(err(
                         line,
-                        format!("'{name}' is already a variable; use another name for the pin"),
+                        format!("'{name}' is already taken; use another name for the pin"),
                     ));
                 }
                 self.pins.insert(name.to_string(), (pin, output));
+                return Ok(Vec::new());
+            }
+        }
+        // otro = motor  (PWM alias, same channel)
+        if let PyExprKind::Name(other) = &expr.kind {
+            if let Some(&info) = self.pwms.get(other) {
+                if scope.params.contains(name)
+                    || self.declared.contains(name)
+                    || self.pins.contains_key(name)
+                    || self.adcs.contains_key(name)
+                {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already taken; use another name for the PWM"),
+                    ));
+                }
+                self.pwms.insert(name.to_string(), info);
                 return Ok(Vec::new());
             }
         }
@@ -2272,6 +2974,15 @@ impl Translator {
                 line,
                 format!(
                     "'{name}' is an ADC; read it with {name}.read()"
+                ),
+            ));
+        }
+        if self.pwms.contains_key(name) {
+            return Err(err(
+                line,
+                format!(
+                    "'{name}' is a PWM; drive it with {name}.duty_u8(x) \
+                     or {name}.duty_u16(x)"
                 ),
             ));
         }
@@ -2310,6 +3021,12 @@ impl Translator {
                 format!("'{name}' is an ADC; it cannot be used with augmented assignment"),
             ));
         }
+        if self.pwms.contains_key(name) {
+            return Err(err(
+                line,
+                format!("'{name}' is a PWM; it cannot be used with augmented assignment"),
+            ));
+        }
         if !scope.params.contains(name) && !scope.available.contains(name) {
             return Err(err(
                 line,
@@ -2344,11 +3061,12 @@ impl Translator {
         check_user_name(var, line)?;
         if self.pins.contains_key(var)
             || self.adcs.contains_key(var)
+            || self.pwms.contains_key(var)
             || self.functions.contains_key(var)
         {
             return Err(err(
                 line,
-                format!("'{var}' is already a pin/ADC/function; use another loop variable"),
+                format!("'{var}' is already a pin/ADC/PWM/function; use another loop variable"),
             ));
         }
         if scope.active_for.iter().any(|active| active == var) {
@@ -2361,9 +3079,10 @@ impl Translator {
             ));
         }
         let args = match &iter.kind {
-            PyExprKind::Call { func, args }
+            PyExprKind::Call { func, args, kwargs }
                 if matches!(&func.kind, PyExprKind::Name(name) if name == "range") =>
             {
+                self.reject_kwargs(kwargs, line, "range")?;
                 args
             }
             _ => {
@@ -2374,9 +3093,19 @@ impl Translator {
                 ));
             }
         };
+        // range(256) / range(a, 256): the one bound past u8, for
+        // ramps over the whole 0..=255 range. Codegen exits when
+        // the counter wraps; any other 256 is still an error.
+        let end_expr = |translator: &mut Self, arg: &PyExpr| {
+            if const_eval(arg) == Some(256) {
+                Ok(Expr::Lit(256))
+            } else {
+                translator.expr(arg, scope)
+            }
+        };
         let (start, end) = match args.len() {
-            1 => (Expr::Lit(0), self.expr(&args[0], scope)?),
-            2 => (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?),
+            1 => (Expr::Lit(0), end_expr(self, &args[0])?),
+            2 => (self.expr(&args[0], scope)?, end_expr(self, &args[1])?),
             3 => {
                 if const_eval(&args[2]) != Some(1) {
                     return Err(err(
@@ -2384,7 +3113,7 @@ impl Translator {
                         "range() step must be 1 (the counter only counts up by 1)",
                     ));
                 }
-                (self.expr(&args[0], scope)?, self.expr(&args[1], scope)?)
+                (self.expr(&args[0], scope)?, end_expr(self, &args[1])?)
             }
             _ => {
                 return Err(err(
@@ -2415,7 +3144,7 @@ impl Translator {
     /// Expression statements: pin methods, sleep, user calls.
     fn expr_stmt(&mut self, expr: &PyExpr, scope: &mut Scope) -> Result<Vec<Stmt>, String> {
         let line = expr.line;
-        let PyExprKind::Call { func, args } = &expr.kind else {
+        let PyExprKind::Call { func, args, kwargs } = &expr.kind else {
             return Err(err(
                 line,
                 "this expression has no effect; assign it or call something",
@@ -2424,6 +3153,7 @@ impl Translator {
         match &func.kind {
             PyExprKind::Name(name) => {
                 if self.functions.contains_key(name) {
+                    self.reject_kwargs(kwargs, line, "a user function")?;
                     let params = self.functions[name].clone();
                     if params.len() != args.len() {
                         return Err(err(
@@ -2450,11 +3180,13 @@ impl Translator {
                     if !imported {
                         return Err(self.builtin_call_error(name, line, false));
                     }
+                    self.reject_kwargs(kwargs, line, "sleep")?;
                     return self.sleep_stmt(name, args, line, scope);
                 }
                 Err(self.builtin_call_error(name, line, false))
             }
             PyExprKind::Attr(obj, method) => {
+                self.reject_kwargs(kwargs, line, "a method call")?;
                 // time.sleep(...) / time.sleep_ms(...)
                 if matches!(&obj.kind, PyExprKind::Name(name) if name == "time")
                     && matches!(method.as_str(), "sleep" | "sleep_ms" | "sleep_us")
@@ -2467,6 +3199,34 @@ impl Translator {
                     }
                     return self.sleep_stmt(method, args, line, scope);
                 }
+                // PWM methods: motor.duty_u8(x), motor.deinit(), ...
+                if let Some(info) = self.pwm_target(obj, line)? {
+                    return self.pwm_method_stmt(info, method, args, line, scope);
+                }
+                // Direct constructor: PWM(Pin("RC2"), freq=1000).duty_u8(128)
+                if let PyExprKind::Call { func: ctor, args: ctor_args, kwargs: ctor_kwargs } =
+                    &obj.kind
+                {
+                    if self.is_pwm_constructor(ctor) {
+                        let via_machine = matches!(&ctor.kind, PyExprKind::Attr(..));
+                        let (info, initial_duty) = self.parse_pwm_constructor(
+                            ctor_args,
+                            ctor_kwargs,
+                            line,
+                            via_machine,
+                        )?;
+                        let mut stmts = Vec::new();
+                        if let Some((is_u16, duty_expr)) = initial_duty {
+                            stmts.push(self.pwm_duty_stmt(
+                                info, is_u16, &duty_expr, scope,
+                            )?);
+                        }
+                        stmts.extend(
+                            self.pwm_method_stmt(info, method, args, line, scope)?,
+                        );
+                        return Ok(stmts);
+                    }
+                }
                 // ADC read as a statement: convert and discard.
                 if let Some(analog) = self.adc_target(obj, line)? {
                     let read = self.adc_read_expr(analog, method, args, line)?;
@@ -2474,6 +3234,20 @@ impl Translator {
                 }
                 // Pin methods: led.on(), Pin("RB0", Pin.OUT).on(), ...
                 if let Some((pin, output)) = self.pin_target(obj, line)? {
+                    if self
+                        .pwm_channels
+                        .iter()
+                        .any(|channel| channel.name == pin.name())
+                    {
+                        return Err(err(
+                            line,
+                            format!(
+                                "pin {} is already a PWM output; it cannot \
+                                 also be a digital Pin",
+                                pin.name()
+                            ),
+                        ));
+                    }
                     let mut stmts = Vec::new();
                     if matches!(&obj.kind, PyExprKind::Call { .. }) {
                         // Direct constructor: set the mode first.
@@ -2490,16 +3264,17 @@ impl Translator {
                         return Err(err(
                             line,
                             format!(
-                                "undefined name '{name}' (is it a pin or ADC? \
-                                 create it first: {name} = Pin(\"RB0\", Pin.OUT) \
-                                 or {name} = ADC(Pin(\"RA0\")))"
+                                "undefined name '{name}' (is it a pin, ADC or PWM? \
+                                 create it first: {name} = Pin(\"RB0\", Pin.OUT), \
+                                 {name} = ADC(Pin(\"RA0\")) or \
+                                 {name} = PWM(Pin(\"RC2\"), freq=1000))"
                             ),
                         ));
                     }
                     return Err(err(
                         line,
                         format!(
-                            "'{name}' is not a pin or ADC, so it has no method '.{method}()'"
+                            "'{name}' is not a pin, ADC or PWM, so it has no method '.{method}()'"
                         ),
                     ));
                 }
@@ -2707,7 +3482,7 @@ fn check_recursion(defs: &[&PyStmt]) -> Result<(), String> {
     fn collect_calls(stmts: &[PyStmt], names: &HashSet<&str>, out: &mut Vec<String>) {
         fn in_expr(expr: &PyExpr, names: &HashSet<&str>, out: &mut Vec<String>) {
             match &expr.kind {
-                PyExprKind::Call { func, args } => {
+                PyExprKind::Call { func, args, kwargs } => {
                     if let PyExprKind::Name(name) = &func.kind {
                         if names.contains(name.as_str()) {
                             out.push(name.clone());
@@ -2716,6 +3491,9 @@ fn check_recursion(defs: &[&PyStmt]) -> Result<(), String> {
                     in_expr(func, names, out);
                     for arg in args {
                         in_expr(arg, names, out);
+                    }
+                    for (_, value) in kwargs {
+                        in_expr(value, names, out);
                     }
                 }
                 PyExprKind::Bin(left, _, right) | PyExprKind::BoolOp(_, left, right) => {
@@ -2826,7 +3604,10 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
         functions: HashMap::new(),
         pins: HashMap::new(),
         adcs: HashMap::new(),
+        pwms: HashMap::new(),
         adc_channels: Vec::new(),
+        pwm_channels: Vec::new(),
+        pwm_config: None,
         declared: HashSet::new(),
         imports: Imports::default(),
     };
@@ -2881,12 +3662,16 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
     for adc_name in translator.adcs.keys() {
         globals.remove(adc_name);
     }
+    for pwm_name in translator.pwms.keys() {
+        globals.remove(pwm_name);
+    }
 
     // Then each function body, with globals and the final imports
     // visible, and a private copy of the pin map (a pin created
     // inside one function does not leak into the next).
     let main_pins = translator.pins.clone();
     let main_adcs = translator.adcs.clone();
+    let main_pwms = translator.pwms.clone();
     let mut functions = Vec::new();
     for stmt in defs {
         let PyStmtKind::Def { name, params, body } = &stmt.kind else {
@@ -2894,6 +3679,7 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
         };
         translator.pins = main_pins.clone();
         translator.adcs = main_adcs.clone();
+        translator.pwms = main_pwms.clone();
         translator.imports = final_imports.clone();
         let mut scope = Scope {
             in_function: true,
@@ -2909,6 +3695,25 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
             body,
             line: stmt.line,
         });
+    }
+
+    // One-time PWM setup at the very start of main, now that
+    // every channel the program drives (main + functions) is
+    // known. Programs without PWM get no setup statement, so
+    // their .hex is unchanged. (Inserted before the ADC setup
+    // below, which then lands in front of it; the two modules
+    // are independent, so the order does not matter.)
+    if let Some(config) = translator.pwm_config {
+        body.insert(
+            0,
+            Stmt::PwmSetup {
+                prescaler: config.prescaler,
+                pr2: config.pr2,
+                freq_requested: config.freq_requested,
+                freq_actual_millihz: config.freq_actual_millihz,
+                channels: translator.pwm_channels.clone(),
+            },
+        );
     }
 
     // One-time ADC setup at the very start of main, now that every

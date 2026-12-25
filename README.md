@@ -160,6 +160,76 @@ while True:
   impedancia carga mal el sample-and-hold en los ~20 µs de
   adquisición y la lectura sale baja o inestable.
 
+### PWM: `machine.PWM`
+
+```python
+from machine import PWM, Pin
+import time
+
+motor = PWM(Pin("RC2"), freq=1000, duty_u16=32768)
+while True:
+    for i in range(256):       # rampa 0..255
+        motor.duty_u8(i)
+        time.sleep_ms(10)
+```
+
+- Solo hay dos salidas PWM en el 16F877A: **RC2 (CCP1)** y
+  **RC1 (CCP2)**. Pedir otro pin es error que lo dice. También se
+  vale `PWM("RC2", freq=1000)`, la frecuencia posicional
+  `PWM(Pin("RC2"), 1000)`, aliasar (`otro = motor`) y usar los dos
+  canales a la vez. El mismo pin no puede ser `Pin` digital y PWM,
+  y no puede haber dos objetos PWM en el mismo canal.
+- **`freq=` es obligatoria y literal** (entero en Hz): el periodo
+  de Timer2 se fija al compilar. A 4 MHz el rango posible es
+  **244 a 250000 Hz**. Ojo con el servo clásico: **50 Hz no sale
+  de Timer2** (su piso es ~244 Hz); un servo necesita otra técnica
+  (pulso por software o Timer1), todavía no soportada, y pedir
+  `freq=50` es error que lo explica. micropyc elige solo el
+  prescaler (1, 4 o 16) y `PR2` que más se acercan a la
+  frecuencia pedida con la mayor resolución de duty; la
+  frecuencia real puede diferir un poco de la pedida y el `.asm`
+  la dice: `PR2: period 250 counts, prescaler 4, 1000 Hz
+  (requested 1000 Hz)`. Por ejemplo, `freq=244` da 244.1 Hz
+  reales y `freq=3906` da 3906.2 Hz.
+- **Los dos canales comparten Timer2**, así que RC1 y RC2 siempre
+  van a la **misma frecuencia**; solo el duty es independiente.
+  Crear el segundo canal con otra `freq` es error que lo explica.
+  La configuración se emite **una sola vez** al inicio del
+  programa: pines como entrada mientras se configura, `PR2`,
+  duty 0, modo PWM en `CCPxCON`, Timer2 encendido y recién
+  entonces los pines como salida, para que la salida arranque
+  limpia en 0 %.
+- **Duty**, en dos sabores estilo MicroPython:
+  - `motor.duty_u16(x)`: `x` literal de **0 a 65535** se escala a
+    los **10 bits** completos del hardware (0 = siempre apagado,
+    65535 = siempre encendido, sin glitches en los extremos).
+  - `motor.duty_u8(x)`: `x` de **0 a 255**, pensado para
+    variables y para el ADC: el valor de un sensor va directo,
+    `motor.duty_u8(sensor.read())`. Con variable, una subrutina
+    del compilador lo escala a `CCPRxL` (el PIC16 no multiplica
+    ni divide: es multiplicación por sumas y desplazamientos más
+    división entre 255 por restas, hasta ~2.5 ms en el peor caso;
+    tenlo en cuenta en lazos muy apretados). 0 apaga y 255 es
+    encendido total, exactos. `duty_u16(variable)` escala igual,
+    porque la variable es `u8`: es una fracción de 0 a 255 del
+    total. Un literal `duty_u8` usa el mismo mapeo que la
+    variable, para que un valor signifique lo mismo de las dos
+    formas.
+  - Duty inicial en el constructor: `duty_u16=` o `duty_u8=`
+    (uno solo). Sin duty inicial, arranca en 0 %.
+- `motor.freq()` lee la frecuencia real, pero solo cabe en una
+  variable `u8` si es de 255 Hz o menos; arriba de eso es error
+  que te dice cuántos Hz son (ya los sabes al compilar).
+  Cambiar la frecuencia después no se vale: es fija desde el
+  constructor, porque Timer2 es compartido.
+- `motor.deinit()` apaga el módulo CCP y deja el pin como
+  entrada, para que deje de manejar lo que tenga conectado.
+  Volver a llamar `duty_u8`/`duty_u16` lo rearranca.
+- **Hardware**: el pin del PIC no puede alimentar un motor.
+  Para motor DC usa transistor (con diodo en paralelo al motor
+  para el pico inductivo) o un driver; para un LED, su
+  resistencia de siempre, y el PWM se ve como brillo.
+
 ### Tiempo: `time.sleep`
 
 ```python
@@ -228,7 +298,10 @@ for i in range(1, 5):     # 1, 2, 3, 4
 ```
 
 - `for` solo acepta `range(n)` o `range(a, b)`, contando de 1 en 1
-  (el `range` con paso distinto de 1 es error). El límite se evalúa
+  (el `range` con paso distinto de 1 es error). El único fin que
+  pasa de `u8` es `range(256)` (o `range(a, 256)`): recorre
+  0..255 y sale cuando el contador envuelve a 0, justo para
+  rampas de duty o brillo. El límite se evalúa
   **una sola vez** antes del lazo. Se pueden anidar `for` con
   variables distintas (hasta 8 niveles en el código principal, 4
   dentro de una función); reusar la variable del lazo que envuelve
@@ -256,7 +329,7 @@ for i in range(1, 5):     # 1, 2, 3, 4
   existente la modifica. Solo los parámetros son privados. Si un
   lazo principal llama a una función, no reutilices el nombre de su
   contador dentro de la función.
-- Imports: solo `machine` (con `Pin` y `ADC`) y `time` (con `sleep`,
+- Imports: solo `machine` (con `Pin`, `ADC` y `PWM`) y `time` (con `sleep`,
   `sleep_ms`, `sleep_us`), en el nivel superior. Otro módulo es
   error claro. Sin alias (`import time as t` no se vale).
 
@@ -275,6 +348,10 @@ import que no existe, etc.
 | `boton.value()` | `MOVLW 0` / `BTFSC PORTB,1` / `MOVLW 1` |
 | `sensor = ADC(Pin("RA0"))` | setup único al inicio: `ADCON1` (PCFG) + `TRISA,0` entrada + `ADON=1` |
 | `sensor.read()` | `ADCON0` con canal + espera ~20 µs + `GO/DONE` + polling + `MOVF ADRESH,W` |
+| `motor = PWM(Pin("RC2"), freq=1000)` | setup único: `PR2` + prescaler de Timer2, `CCP1CON` modo PWM, `TRISC,2` salida |
+| `motor.duty_u16(32768)` | literal escalado a 10 bits: `CCPR1L` + bits bajos en `CCP1CON<5:4>` |
+| `motor.duty_u8(i)` | `CALL __pwm_scale_u8` (escala 0..255 a `CCPR1L`) + `MOVWF CCPR1L` |
+| `motor.deinit()` | `CLRF CCP1CON` + `TRISC,2` como entrada |
 | `led.value(x)` | comparación + `BSF`/`BCF` |
 | `time.sleep(0.5)` | `MOVLW 250` + `CALL __delay_ms`, dos veces |
 | `time.sleep_ms(x)` | lazo `for` oculto con delay de 1 ms por vuelta |
@@ -306,6 +383,9 @@ import que no existe, etc.
 - `examples/sensor.py` — potenciómetro o LDR en RA0 con
   `ADC(Pin("RA0"))`: barra de 4 LEDs en RB0–RB3 según el valor
   leído (100 palabras).
+- `examples/motor.py` — potenciómetro en RA0 controla un motor
+  DC (o el brillo de un LED) con PWM en RC2 a 1000 Hz: el valor
+  del ADC va directo a `duty_u8` (103 palabras).
 
 ## El IDE
 
@@ -325,11 +405,11 @@ Lo que trae la página (tema oscuro, todo incrustado en el binario, sin
 CDN):
 
 - Editor con números de línea y resaltado de sintaxis Python:
-  palabras clave (`def`, `while`, `Pin`, `ADC`, `time`...), strings,
+  palabras clave (`def`, `while`, `Pin`, `ADC`, `PWM`, `time`...), strings,
   comentarios `#`, números y pines `RB0`–`RD7`. `Tab` inserta 4
   espacios.
 - Selector de ejemplos: blink, button, counter, sequence, for,
-  funciones, busqueda y sensor, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
+  funciones, busqueda, sensor y motor, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
   cargarlos el archivo queda como «blink.py (ejemplo)» y **Guardar**
   te pide un nombre, para guardar tu copia sin tocar el ejemplo.
 - **Compilar** (o `Ctrl+Enter`) compila el código Python. Muestra el
@@ -428,13 +508,13 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
 
 ## Ejercicios siguientes sugeridos
 
-1. **PWM**: velocidad de motor DC o posición de servo con el
-   módulo CCP (`PWM("RC2", ...)`).
-2. **UART / `print` por serial**: que el PIC hable por el puerto
+1. **UART / `print` por serial**: que el PIC hable por el puerto
    serie para depurar valores sin mirar LEDs.
-3. **Multiplicación completa** `x * y` por sumas repetidas en una
+2. **Multiplicación completa** `x * y` por sumas repetidas en una
    subrutina del compilador, para sentir por qué los PIC chicos no
    traen instrucción de multiplicar.
+3. **Servo a 50 Hz**: pulso por software o con Timer1, ya que
+   Timer2/PWM no baja de ~244 Hz.
 4. ~~**Ponerle nombre** al proyecto y al IDE~~ — hecho el 2026-12-24:
    **micropyc** y **micropyc-ide**.
 5. ~~**`break`/`continue` y `and`/`or`**~~ — hecho el 2026-12-24:
@@ -443,3 +523,7 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
 6. ~~**ADC**: leer sensores analógicos~~ — hecho el 2026-12-24:
    `ADC(Pin("RA0"))`, `read()` de 0 a 255, setup único con PCFG
    según los canales usados y ejemplo `sensor.py`.
+7. ~~**PWM**: velocidad de motor DC con el módulo CCP~~ — hecho el
+   2026-12-24: `PWM(Pin("RC2"), freq=1000)`, `duty_u16` literal a
+   10 bits, `duty_u8` variable escalado por subrutina, dos canales
+   compartiendo Timer2 y ejemplo `motor.py` (ADC → PWM).
