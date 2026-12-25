@@ -79,6 +79,46 @@ pub fn iorwf_f(f: u8) -> u16 {
     0x0480 | (f as u16 & 0x7F)
 }
 
+/// IORWF f,W: W = f OR W (bitwise `|`).
+pub fn iorwf_w(f: u8) -> u16 {
+    0x0400 | (f as u16 & 0x7F)
+}
+
+/// ANDWF f,W: W = f AND W (bitwise `&`).
+pub fn andwf_w(f: u8) -> u16 {
+    0x0500 | (f as u16 & 0x7F)
+}
+
+/// ANDWF f,F: f = f AND W (`&=` in place).
+pub fn andwf_f(f: u8) -> u16 {
+    0x0580 | (f as u16 & 0x7F)
+}
+
+/// XORWF f,W: W = f XOR W (bitwise `^`).
+pub fn xorwf_w(f: u8) -> u16 {
+    0x0600 | (f as u16 & 0x7F)
+}
+
+/// XORWF f,F: f = f XOR W (`^=` in place).
+pub fn xorwf_f(f: u8) -> u16 {
+    0x0680 | (f as u16 & 0x7F)
+}
+
+/// ANDLW k: W = W AND k.
+pub fn andlw(k: u8) -> u16 {
+    0x3900 | k as u16
+}
+
+/// IORLW k: W = W OR k.
+pub fn iorlw(k: u8) -> u16 {
+    0x3800 | k as u16
+}
+
+/// XORLW k: W = W XOR k. With k = 0xFF this is `~x` in u8.
+pub fn xorlw(k: u8) -> u16 {
+    0x3A00 | k as u16
+}
+
 /// INCF f,F: f = f + 1.
 pub fn incf_f(f: u8) -> u16 {
     0x0A80 | (f as u16 & 0x7F)

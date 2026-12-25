@@ -152,11 +152,12 @@ fn variables_arithmetic_and_u8() {
     assert!(err("x = y + 1\n").contains("undefined variable 'y'"));
     assert!(err("x = x + 1\n").contains("undefined variable 'x'"));
     assert!(err("x += 1\n").contains("undefined variable 'x'"));
-    // Multiplication/division of variables: clear errors, no silent wrap.
-    assert!(err("x = 3\ny = 4\nz = x * y\n").contains("no multiply instruction"));
-    assert!(err("x = 10\ny = x // 2\n").contains("no divide instruction"));
-    assert!(err("x = 10\ny = x % 3\n").contains("no divide instruction"));
-    assert!(err("x = 3\ny = x * 100\n").contains("small constants"));
+    // Multiplication/division of variables go through the
+    // __mul16/__div16 subroutines now (see tests/operators.rs).
+    assert!(ok("x = 3\ny = 4\nz = x * y\n").asm.contains("__mul16"));
+    assert!(ok("x = 10\ny = x // 2\n").asm.contains("__div16"));
+    assert!(ok("x = 10\ny = x % 3\n").asm.contains("__div16"));
+    ok("x = 3\ny = x * 100\n");
     // Floats/None outside their one allowed place. Strings are
     // fixed-size values now (see tests/strings.rs).
     assert!(err("x = 1.5\n").contains("only allowed in time.sleep"));
@@ -181,7 +182,7 @@ fn conditions_if_elif_else_while() {
     ));
     ok("x = 1\nif x: x = 2\n"); // inline suite
     ok("x = 1\nif x and x == 1:\n    x = 2\n");
-    assert!(err("x = 1\nif 0 < x < 5:\n    x = 2\n").contains("chained"));
+    ok("x = 1\nif 0 < x < 5:\n    x = 2\n"); // chained (see operators.rs)
     assert!(err("x = 1\ny = x < 5\n").contains("if/while condition"));
     assert!(err("else:\n    pass\n").contains("without a matching 'if'"));
 }

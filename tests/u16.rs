@@ -307,11 +307,12 @@ fn arithmetic_carry_and_wrap() {
     assert_eq!(run_u16("a = u16(300)\nb = a * 3\n", "b"), 900);
     assert_eq!(run_u16("a = u16(300)\nb = 3 * a\n", "b"), 900);
     assert_eq!(run_u16("a = 5000\nb = -a\n", "b"), 60536);
-    // No variable multiply/divide yet, with clear errors.
-    assert!(err("a = 1000\nb = 2000\nc = a * b\n").contains("multiply"));
-    assert!(err("a = 1000\nb = a * 17\n").contains("16"));
-    assert!(err("a = 1000\nb = a // 2\n").contains("divide"));
-    assert!(err("a = 1000\nb = a % 2\n").contains("divide"));
+    // Variable multiply/divide go through __mul16/__div16
+    // now (see tests/operators.rs for the full matrix).
+    assert_eq!(run_u16("a = 1000\nb = 2000\nc = a * b\n", "c"), 33920);
+    assert_eq!(run_u16("a = 1000\nb = a * 17\n", "b"), 17000);
+    assert_eq!(run_u16("a = 1000\nb = a // 2\n", "b"), 500);
+    assert_eq!(run_u16("a = 1000\nb = a % 7\n", "b"), 6);
 }
 
 #[test]

@@ -36,6 +36,20 @@
 //!                 the PWM scaling, and its argument is fully
 //!                 evaluated before the CALL).
 //!
+//! Variable-by-variable `*`, `//` and `%` call the shared
+//! `__mul16` / `__div16` shift subroutines (the PIC16 has no
+//! multiply/divide instruction). Their 8-byte scratch block
+//! (__arith_a/b/r pairs + counter) is carved out of the
+//! variable space after the variables, parameters, call-level
+//! scratch and the u16 return slot, and only when a program
+//! actually multiplies or divides runtime values, so other
+//! programs keep identical addresses. Operands are fully
+//! evaluated before the inputs are loaded, so the subroutines
+//! never nest inside themselves; a user-function call inside
+//! an operand finishes before the CALL. Division by zero at
+//! runtime saturates the quotient to the width's maximum and
+//! leaves the dividend as the remainder.
+//!
 //! u16 variables take two contiguous bytes (low, high) in the
 //! variable space; u16 expressions evaluate into temporary pairs
 //! (__tmp0/__tmp1, __tmp2/__tmp3, ...) in the same scratch area,
@@ -66,7 +80,7 @@ use std::collections::HashMap;
 use crate::asm::{self, Assembler};
 use crate::ast::{
     BinOp, CallArg, CmpOp, Cond, Expr, Expr16, Function, Program, PwmChannel, PwmDuty,
-    Stmt,
+    ShiftDir, Stmt,
 };
 
 const STATUS: u8 = 0x03;
@@ -187,6 +201,9 @@ pub fn generate(program: &Program) -> Result<Assembler, String> {
         scratch: vec![MAIN_SCRATCH],
         current_level: 0,
         ret_hi: None,
+        arith_base: None,
+        arith_mul: false,
+        arith_div: false,
     };
 
     // Allocate every variable and parameter up front: a call in
@@ -248,6 +265,32 @@ pub fn generate(program: &Program) -> Result<Assembler, String> {
         })?);
     }
 
+    // Multiply/divide scratch, only when used (see module docs).
+    let (arith_mul, arith_div) = {
+        let (m1, d1) = uses_arith(&program.body);
+        let (mut m, mut d) = (m1, d1);
+        for function in &program.functions {
+            let (fm, fd) = uses_arith(&function.body);
+            m |= fm;
+            d |= fd;
+        }
+        (m, d)
+    };
+    gen.arith_mul = arith_mul;
+    gen.arith_div = arith_div;
+    if arith_mul || arith_div {
+        if gen.next_var as usize + 7 > LAST_VAR as usize {
+            return Err(
+                "not enough RAM for the multiply/divide scratch \
+                 (8 bytes): bank 0 variable space is exhausted; \
+                 use fewer variables or shorter lists/strings"
+                    .to_string(),
+            );
+        }
+        gen.arith_base = Some(gen.next_var);
+        gen.next_var += 8;
+    }
+
     // Reset vector: jump over the interrupt vector at 0x0004.
     gen.asm.goto("main");
     gen.asm.label("main");
@@ -298,6 +341,12 @@ pub fn generate(program: &Program) -> Result<Assembler, String> {
     }
     if print_dec {
         gen.uart_print_u16_subroutine();
+    }
+    if gen.arith_mul {
+        gen.mul16_subroutine();
+    }
+    if gen.arith_div {
+        gen.div16_subroutine();
     }
     Ok(gen.asm)
 }
@@ -385,6 +434,11 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
             }
             Expr::Index { index, .. } => in_expr(index, out),
             Expr::LowByte(inner) => in_expr16(inner, out),
+            Expr::Invert(inner) => in_expr(inner, out),
+            Expr::Shift { left, count, .. } => {
+                in_expr(left, out);
+                in_expr16(count, out);
+            }
             _ => {}
         }
     }
@@ -402,6 +456,11 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
                 in_expr16(right, out);
             }
             Expr16::MulConst(inner, _) => in_expr16(inner, out),
+            Expr16::Invert(inner) => in_expr16(inner, out),
+            Expr16::Shift { left, count, .. } => {
+                in_expr16(left, out);
+                in_expr16(count, out);
+            }
             Expr16::Call { name, args, .. } => {
                 out.push(name);
                 for arg in args {
@@ -554,6 +613,171 @@ fn uses_delay(stmts: &[Stmt]) -> bool {
     })
 }
 
+/// Does this block multiply / divide runtime values anywhere
+/// (so the __mul16 / __div16 subroutine and its scratch block
+/// are needed)? Walks every expression position, like
+/// `collect_calls`.
+fn uses_arith(stmts: &[Stmt]) -> (bool, bool) {
+    fn in_expr(expr: &Expr, out: &mut (bool, bool)) {
+        match expr {
+            Expr::Bin(left, op, right) => {
+                match op {
+                    BinOp::Mul => out.0 = true,
+                    BinOp::FloorDiv | BinOp::Mod => out.1 = true,
+                    _ => {}
+                }
+                in_expr(left, out);
+                in_expr(right, out);
+            }
+            Expr::Invert(inner) => in_expr(inner, out),
+            Expr::Shift { left, count, .. } => {
+                in_expr(left, out);
+                in_expr16(count, out);
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    in_arg(arg, out);
+                }
+            }
+            Expr::Index { index, .. } => in_expr(index, out),
+            Expr::LowByte(inner) => in_expr16(inner, out),
+            _ => {}
+        }
+    }
+    fn in_arg(arg: &CallArg, out: &mut (bool, bool)) {
+        match arg {
+            CallArg::U8(expr) => in_expr(expr, out),
+            CallArg::U16(expr) => in_expr16(expr, out),
+        }
+    }
+    fn in_expr16(expr: &Expr16, out: &mut (bool, bool)) {
+        match expr {
+            Expr16::FromU8(inner) => in_expr(inner, out),
+            Expr16::Bin(left, op, right) => {
+                match op {
+                    BinOp::Mul => out.0 = true,
+                    BinOp::FloorDiv | BinOp::Mod => out.1 = true,
+                    _ => {}
+                }
+                in_expr16(left, out);
+                in_expr16(right, out);
+            }
+            Expr16::MulConst(inner, _) => in_expr16(inner, out),
+            Expr16::Invert(inner) => in_expr16(inner, out),
+            Expr16::Shift { left, count, .. } => {
+                in_expr16(left, out);
+                in_expr16(count, out);
+            }
+            Expr16::Call { args, .. } => {
+                for arg in args {
+                    in_arg(arg, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn in_cond(cond: &Cond, out: &mut (bool, bool)) {
+        match cond {
+            Cond::Cmp(left, _, right) => {
+                in_expr(left, out);
+                in_expr(right, out);
+            }
+            Cond::Cmp16(left, _, right) => {
+                in_expr16(left, out);
+                in_expr16(right, out);
+            }
+            Cond::And(left, right) | Cond::Or(left, right) => {
+                in_cond(left, out);
+                in_cond(right, out);
+            }
+            Cond::True | Cond::False => {}
+        }
+    }
+    let mut out = (false, false);
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { init, .. } => {
+                if let Some(expr) = init {
+                    in_expr(expr, &mut out);
+                }
+            }
+            Stmt::Assign { expr, .. } => in_expr(expr, &mut out),
+            Stmt::Let16 { init, .. } => {
+                if let Some(expr) = init {
+                    in_expr16(expr, &mut out);
+                }
+            }
+            Stmt::Assign16 { expr, .. } => in_expr16(expr, &mut out),
+            Stmt::LetArray { inits, .. } | Stmt::AssignArray { inits, .. } => {
+                for init in inits {
+                    in_expr(init, &mut out);
+                }
+            }
+            Stmt::AssignIndex { index, expr, .. }
+            | Stmt::AugAssignIndex { index, expr, .. } => {
+                in_expr(index, &mut out);
+                in_expr(expr, &mut out);
+            }
+            Stmt::Discard(expr) => in_expr(expr, &mut out),
+            Stmt::UartWriteByte(expr) => in_expr(expr, &mut out),
+            Stmt::UartPrintDec(expr) => in_expr16(expr, &mut out),
+            Stmt::Discard16(expr) => in_expr16(expr, &mut out),
+            Stmt::PwmDuty { duty: PwmDuty::ScaledU8(expr), .. } => {
+                in_expr(expr, &mut out)
+            }
+            Stmt::PwmDuty { duty: PwmDuty::ScaledU16(expr), .. } => {
+                in_expr16(expr, &mut out)
+            }
+            Stmt::If { cond, then, els } => {
+                in_cond(cond, &mut out);
+                let (m, d) = uses_arith(then);
+                out.0 |= m;
+                out.1 |= d;
+                let (m, d) = uses_arith(els);
+                out.0 |= m;
+                out.1 |= d;
+            }
+            Stmt::While { cond, body } => {
+                in_cond(cond, &mut out);
+                let (m, d) = uses_arith(body);
+                out.0 |= m;
+                out.1 |= d;
+            }
+            Stmt::For { start, end, body, .. } => {
+                in_expr(start, &mut out);
+                in_expr(end, &mut out);
+                let (m, d) = uses_arith(body);
+                out.0 |= m;
+                out.1 |= d;
+            }
+            Stmt::For16 { start, end, body, .. } => {
+                in_expr16(start, &mut out);
+                in_expr16(end, &mut out);
+                let (m, d) = uses_arith(body);
+                out.0 |= m;
+                out.1 |= d;
+            }
+            Stmt::Call { args, .. } => {
+                for arg in args {
+                    in_arg(arg, &mut out);
+                }
+            }
+            Stmt::Return { expr, .. } => {
+                if let Some(expr) = expr {
+                    in_expr(expr, &mut out);
+                }
+            }
+            Stmt::Return16 { expr, .. } => {
+                if let Some(expr) = expr {
+                    in_expr16(expr, &mut out);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Jump targets of one enclosing loop, for `break`/`continue`.
 /// Only the innermost loop is reachable, exactly like Python.
 struct LoopLabels {
@@ -594,6 +818,14 @@ struct Codegen {
     /// (the low byte travels in W). Allocated only when some
     /// function returns u16.
     ret_hi: Option<u8>,
+    /// Base of the 8-byte __mul16/__div16 scratch block
+    /// (a pair, b pair, result/remainder pair, counter, and
+    /// the division remainder's 17th bit),
+    /// allocated only when the program multiplies or divides
+    /// runtime values.
+    arith_base: Option<u8>,
+    arith_mul: bool,
+    arith_div: bool,
 }
 
 impl Codegen {
@@ -1022,6 +1254,34 @@ impl Codegen {
                         self.asm.emit(
                             format!("SUBWF INDF,F ; {name}[index] -= value"),
                             asm::subwf_f(INDF),
+                        );
+                    }
+                    BinOp::And => {
+                        self.asm.emit(
+                            format!("ANDWF INDF,F ; {name}[index] &= value"),
+                            asm::andwf_f(INDF),
+                        );
+                    }
+                    BinOp::Or => {
+                        self.asm.emit(
+                            format!("IORWF INDF,F ; {name}[index] |= value"),
+                            asm::iorwf_f(INDF),
+                        );
+                    }
+                    BinOp::Xor => {
+                        self.asm.emit(
+                            format!("XORWF INDF,F ; {name}[index] ^= value"),
+                            asm::xorwf_f(INDF),
+                        );
+                    }
+                    // *=, //=, %=, <<=, >>= on elements desugar
+                    // in the frontend to a plain indexed
+                    // assignment, so they never reach here.
+                    BinOp::Mul | BinOp::FloorDiv | BinOp::Mod => {
+                        return Err(
+                            "internal: augmented multiply/divide on a \
+                             list element was not desugared"
+                                .to_string(),
                         );
                     }
                 }
@@ -1762,6 +2022,52 @@ impl Codegen {
         }
     }
 
+    /// One logical shift step on a single byte slot: carry
+    /// cleared first so a zero shifts in.
+    fn shift_byte(&mut self, slot: u8, dir: ShiftDir, symbol: &str) {
+        self.asm
+            .emit("BCF STATUS,C".to_string(), asm::bcf(STATUS, C_FLAG));
+        match dir {
+            ShiftDir::Left => self.asm.emit(
+                format!("RLF {},F ; {symbol}", self.slot_name(slot)),
+                asm::rlf_f(slot),
+            ),
+            ShiftDir::Right => self.asm.emit(
+                format!("RRF {},F ; {symbol}", self.slot_name(slot)),
+                asm::rrf_f(slot),
+            ),
+        }
+    }
+
+    /// One logical shift step on a u16 pair: the carry chains
+    /// low -> high going left, high -> low going right.
+    fn shift_pair(&mut self, lo: u8, hi: u8, dir: ShiftDir, symbol: &str) {
+        self.asm
+            .emit("BCF STATUS,C".to_string(), asm::bcf(STATUS, C_FLAG));
+        match dir {
+            ShiftDir::Left => {
+                self.asm.emit(
+                    format!("RLF {},F ; {symbol} low", self.slot_name(lo)),
+                    asm::rlf_f(lo),
+                );
+                self.asm.emit(
+                    format!("RLF {},F ; {symbol} high", self.slot_name(hi)),
+                    asm::rlf_f(hi),
+                );
+            }
+            ShiftDir::Right => {
+                self.asm.emit(
+                    format!("RRF {},F ; {symbol} high", self.slot_name(hi)),
+                    asm::rrf_f(hi),
+                );
+                self.asm.emit(
+                    format!("RRF {},F ; {symbol} low", self.slot_name(lo)),
+                    asm::rrf_f(lo),
+                );
+            }
+        }
+    }
+
     /// Evaluate an expression into W. `depth` picks the temporary used
     /// to park the left side of a binary operation.
     fn expr(&mut self, expr: &Expr, depth: u8) -> Result<(), String> {
@@ -1868,12 +2174,180 @@ impl Codegen {
                         self.asm
                             .emit(format!("ADDWF __tmp{depth},W"), asm::addwf_w(temp));
                     }
-                    // SUBWF f,W computes f - W = left - right. 
+                    // SUBWF f,W computes f - W = left - right.
                     BinOp::Sub => {
                         self.asm
                             .emit(format!("SUBWF __tmp{depth},W"), asm::subwf_w(temp));
                     }
+                    BinOp::And => {
+                        self.asm
+                            .emit(format!("ANDWF __tmp{depth},W ; &"), asm::andwf_w(temp));
+                    }
+                    BinOp::Or => {
+                        self.asm
+                            .emit(format!("IORWF __tmp{depth},W ; |"), asm::iorwf_w(temp));
+                    }
+                    BinOp::Xor => {
+                        self.asm
+                            .emit(format!("XORWF __tmp{depth},W ; ^"), asm::xorwf_w(temp));
+                    }
+                    // Variable-by-variable *, //, %: both operands
+                    // are evaluated (left parked, right in W)
+                    // before the __arith_* inputs load, so the
+                    // subroutine never nests inside itself. The
+                    // u8 operands promote to 16 bits with a zero
+                    // high byte and the result wraps in u8.
+                    BinOp::Mul | BinOp::FloorDiv | BinOp::Mod => {
+                        let a_lo = self.arith_slot(0)?;
+                        let a_hi = self.arith_slot(1)?;
+                        let b_lo = self.arith_slot(2)?;
+                        let b_hi = self.arith_slot(3)?;
+                        let r_lo = self.arith_slot(4)?;
+                        self.asm.emit(
+                            "MOVWF __arith_b_lo".to_string(),
+                            asm::movwf(b_lo),
+                        );
+                        self.asm.emit(
+                            "CLRF __arith_b_hi".to_string(),
+                            asm::clrf(b_hi),
+                        );
+                        self.asm.emit(
+                            format!("MOVF __tmp{depth},W"),
+                            asm::movf_w(temp),
+                        );
+                        self.asm.emit(
+                            "MOVWF __arith_a_lo".to_string(),
+                            asm::movwf(a_lo),
+                        );
+                        self.asm.emit(
+                            "CLRF __arith_a_hi".to_string(),
+                            asm::clrf(a_hi),
+                        );
+                        match op {
+                            BinOp::Mul => {
+                                self.asm.call("__mul16");
+                                self.asm.emit(
+                                    "MOVF __arith_r_lo,W ; product low byte"
+                                        .to_string(),
+                                    asm::movf_w(r_lo),
+                                );
+                            }
+                            BinOp::FloorDiv => {
+                                self.asm.call("__div16");
+                                self.asm.emit(
+                                    "MOVF __arith_a_lo,W ; quotient"
+                                        .to_string(),
+                                    asm::movf_w(a_lo),
+                                );
+                            }
+                            _ => {
+                                self.asm.call("__div16");
+                                self.asm.emit(
+                                    "MOVF __arith_r_lo,W ; remainder"
+                                        .to_string(),
+                                    asm::movf_w(r_lo),
+                                );
+                            }
+                        }
+                    }
                 }
+                Ok(())
+            }
+            Expr::Invert(inner) => {
+                self.expr(inner, depth)?;
+                self.asm.emit(
+                    "XORLW 255 ; ~x in u8".to_string(),
+                    asm::xorlw(0xFF),
+                );
+                Ok(())
+            }
+            Expr::Shift { left, dir, count } => {
+                let scratch = self.scratch();
+                if depth >= scratch.temp_count {
+                    return Err("expression nested too deeply".to_string());
+                }
+                let temp = scratch.temp_base + depth;
+                self.expr(left, depth)?;
+                self.asm
+                    .emit(format!("MOVWF __tmp{depth}"), asm::movwf(temp));
+                let symbol = if *dir == ShiftDir::Left { "<<" } else { ">>" };
+                match count.as_ref() {
+                    // Literal count: unroll, or clear past the
+                    // width (x << 8 is 0 in u8).
+                    Expr16::Lit(n) => {
+                        if *n >= 8 {
+                            self.asm.emit(
+                                format!("CLRF __tmp{depth} ; {symbol} {n}: past u8 width"),
+                                asm::clrf(temp),
+                            );
+                        } else {
+                            for _ in 0..*n {
+                                self.shift_byte(temp, *dir, symbol);
+                            }
+                        }
+                    }
+                    // Variable count: cap first (8 or more, or
+                    // any high byte, gives 0), then loop the
+                    // count down. The count pair sits above
+                    // this depth's parked temporary.
+                    _ => {
+                        let pair_depth = depth / 2 + 1;
+                        let (c_lo, c_hi) = self.expr16(count, pair_depth)?;
+                        let zero_label = self.fresh_label("shift_zero");
+                        let loop_label = self.fresh_label("shift_loop");
+                        let done_label = self.fresh_label("shift_done");
+                        self.asm.emit(
+                            format!("MOVF {},W ; shift count high", self.slot_name(c_hi)),
+                            asm::movf_w(c_hi),
+                        );
+                        self.asm.emit(
+                            "BTFSS STATUS,Z ; count >= 256: result 0".to_string(),
+                            asm::btfss(STATUS, Z_FLAG),
+                        );
+                        self.asm.goto(&zero_label);
+                        self.asm.emit(
+                            "MOVLW 8".to_string(),
+                            asm::movlw(8),
+                        );
+                        self.asm.emit(
+                            format!("SUBWF {},W ; count - 8", self.slot_name(c_lo)),
+                            asm::subwf_w(c_lo),
+                        );
+                        self.asm.emit(
+                            "BTFSC STATUS,C ; count >= 8: result 0".to_string(),
+                            asm::btfsc(STATUS, C_FLAG),
+                        );
+                        self.asm.goto(&zero_label);
+                        self.asm.emit(
+                            format!("MOVF {},W", self.slot_name(c_lo)),
+                            asm::movf_w(c_lo),
+                        );
+                        self.asm.emit(
+                            "BTFSC STATUS,Z ; count 0: unchanged".to_string(),
+                            asm::btfsc(STATUS, Z_FLAG),
+                        );
+                        self.asm.goto(&done_label);
+                        self.asm.label(&loop_label);
+                        self.shift_byte(temp, *dir, symbol);
+                        self.asm.emit(
+                            format!("DECFSZ {},F ; shift count down", self.slot_name(c_lo)),
+                            asm::decfsz_f(c_lo),
+                        );
+                        self.asm.goto(&loop_label);
+                        self.asm.goto(&done_label);
+                        self.asm.label(&zero_label);
+                        self.asm.emit(
+                            format!("CLRF __tmp{depth} ; shifted past u8 width"),
+                            asm::clrf(temp),
+                        );
+                        self.asm.label(&done_label);
+                        self.asm.emit("NOP ; shift done".to_string(), asm::nop());
+                    }
+                }
+                self.asm.emit(
+                    format!("MOVF __tmp{depth},W ; {symbol} result"),
+                    asm::movf_w(temp),
+                );
                 Ok(())
             }
             // The return value arrives in W, exactly where an
@@ -2124,38 +2598,159 @@ impl Codegen {
                         self.add_pair(left_lo, left_hi, right_lo, right_hi);
                     }
                     BinOp::Sub => {
-                        // Low byte first; borrow (C = 0) decrements
-                        // the high byte before its subtraction.
+                        self.sub_pair(left_lo, left_hi, right_lo, right_hi);
+                    }
+                    // Bitwise operators work byte by byte.
+                    BinOp::And | BinOp::Or | BinOp::Xor => {
+                        let (mnemonic, symbol) = match op {
+                            BinOp::And => ("ANDWF", "&"),
+                            BinOp::Or => ("IORWF", "|"),
+                            _ => ("XORWF", "^"),
+                        };
+                        for (dst, src_byte, half) in [
+                            (left_lo, right_lo, "low"),
+                            (left_hi, right_hi, "high"),
+                        ] {
+                            self.asm.emit(
+                                format!("MOVF {},W", self.slot_name(src_byte)),
+                                asm::movf_w(src_byte),
+                            );
+                            let word = match op {
+                                BinOp::And => asm::andwf_f(dst),
+                                BinOp::Or => asm::iorwf_f(dst),
+                                _ => asm::xorwf_f(dst),
+                            };
+                            self.asm.emit(
+                                format!(
+                                    "{mnemonic} {},F ; {symbol} {half}",
+                                    self.slot_name(dst)
+                                ),
+                                word,
+                            );
+                        }
+                    }
+                    // Variable-by-variable *, //, % through the
+                    // shared subroutines; operands are fully
+                    // evaluated into pairs before the __arith_*
+                    // inputs load, so they never nest.
+                    BinOp::Mul | BinOp::FloorDiv | BinOp::Mod => {
+                        let a_lo = self.arith_slot(0)?;
+                        let a_hi = self.arith_slot(1)?;
+                        let b_lo = self.arith_slot(2)?;
+                        let b_hi = self.arith_slot(3)?;
+                        let r_lo = self.arith_slot(4)?;
+                        let r_hi = self.arith_slot(5)?;
+                        self.copy_pair(a_lo, a_hi, left_lo, left_hi);
+                        self.copy_pair(b_lo, b_hi, right_lo, right_hi);
+                        match op {
+                            BinOp::Mul => {
+                                self.asm.call("__mul16");
+                                self.copy_pair(left_lo, left_hi, r_lo, r_hi);
+                            }
+                            BinOp::FloorDiv => {
+                                self.asm.call("__div16");
+                                self.copy_pair(left_lo, left_hi, a_lo, a_hi);
+                            }
+                            _ => {
+                                self.asm.call("__div16");
+                                self.copy_pair(left_lo, left_hi, r_lo, r_hi);
+                            }
+                        }
+                    }
+                }
+                Ok((lo, hi))
+            }
+            Expr16::Invert(inner) => {
+                let (inner_lo, inner_hi) = self.expr16(inner, pair_depth)?;
+                for slot in [inner_lo, inner_hi] {
+                    self.asm.emit(
+                        format!("MOVF {},W", self.slot_name(slot)),
+                        asm::movf_w(slot),
+                    );
+                    self.asm.emit(
+                        "XORLW 255 ; ~x in u16".to_string(),
+                        asm::xorlw(0xFF),
+                    );
+                    self.asm.emit(
+                        format!("MOVWF {}", self.slot_name(slot)),
+                        asm::movwf(slot),
+                    );
+                }
+                Ok((lo, hi))
+            }
+            Expr16::Shift { left, dir, count } => {
+                let (left_lo, left_hi) = self.expr16(left, pair_depth)?;
+                let symbol = if *dir == ShiftDir::Left { "<<" } else { ">>" };
+                match count.as_ref() {
+                    Expr16::Lit(n) => {
+                        if *n >= 16 {
+                            self.asm.emit(
+                                format!("CLRF {lo_name} ; {symbol} {n}: past u16 width"),
+                                asm::clrf(left_lo),
+                            );
+                            self.asm.emit(
+                                format!("CLRF {hi_name}"),
+                                asm::clrf(left_hi),
+                            );
+                        } else {
+                            for _ in 0..*n {
+                                self.shift_pair(left_lo, left_hi, *dir, symbol);
+                            }
+                        }
+                    }
+                    _ => {
+                        let (c_lo, c_hi) =
+                            self.expr16(count, pair_depth + 1)?;
+                        let zero_label = self.fresh_label("shift16_zero");
+                        let loop_label = self.fresh_label("shift16_loop");
+                        let done_label = self.fresh_label("shift16_done");
                         self.asm.emit(
-                            format!(
-                                "MOVF __tmp{},W",
-                                right_lo - scratch.temp_base
-                            ),
-                            asm::movf_w(right_lo),
+                            format!("MOVF {},W ; shift count high", self.slot_name(c_hi)),
+                            asm::movf_w(c_hi),
                         );
                         self.asm.emit(
-                            format!("SUBWF {lo_name},F ; u16 low - low"),
-                            asm::subwf_f(left_lo),
+                            "BTFSS STATUS,Z ; count >= 256: result 0".to_string(),
+                            asm::btfss(STATUS, Z_FLAG),
+                        );
+                        self.asm.goto(&zero_label);
+                        self.asm.emit("MOVLW 16".to_string(), asm::movlw(16));
+                        self.asm.emit(
+                            format!("SUBWF {},W ; count - 16", self.slot_name(c_lo)),
+                            asm::subwf_w(c_lo),
                         );
                         self.asm.emit(
-                            "BTFSS STATUS,C ; borrow from high byte?".to_string(),
-                            asm::btfss(STATUS, C_FLAG),
+                            "BTFSC STATUS,C ; count >= 16: result 0".to_string(),
+                            asm::btfsc(STATUS, C_FLAG),
+                        );
+                        self.asm.goto(&zero_label);
+                        self.asm.emit(
+                            format!("MOVF {},W", self.slot_name(c_lo)),
+                            asm::movf_w(c_lo),
                         );
                         self.asm.emit(
-                            format!("DECF {hi_name},F"),
-                            asm::decf_f(left_hi),
+                            "BTFSC STATUS,Z ; count 0: unchanged".to_string(),
+                            asm::btfsc(STATUS, Z_FLAG),
+                        );
+                        self.asm.goto(&done_label);
+                        self.asm.label(&loop_label);
+                        self.shift_pair(left_lo, left_hi, *dir, symbol);
+                        self.asm.emit(
+                            format!("DECFSZ {},F ; shift count down", self.slot_name(c_lo)),
+                            asm::decfsz_f(c_lo),
+                        );
+                        self.asm.goto(&loop_label);
+                        self.asm.goto(&done_label);
+                        self.asm.label(&zero_label);
+                        self.asm.emit(
+                            format!("CLRF {lo_name} ; shifted past u16 width"),
+                            asm::clrf(left_lo),
                         );
                         self.asm.emit(
-                            format!(
-                                "MOVF __tmp{},W",
-                                right_hi - scratch.temp_base
-                            ),
-                            asm::movf_w(right_hi),
+                            format!("CLRF {hi_name}"),
+                            asm::clrf(left_hi),
                         );
-                        self.asm.emit(
-                            format!("SUBWF {hi_name},F ; u16 high - high"),
-                            asm::subwf_f(left_hi),
-                        );
+                        self.asm.label(&done_label);
+                        self.asm.emit("NOP ; shift done".to_string(), asm::nop());
                     }
                 }
                 Ok((lo, hi))
@@ -2190,16 +2785,44 @@ impl Codegen {
         }
     }
 
+    /// Display name of a scratch slot for the listing:
+    /// __tmpN for expression temporaries, __arith_* for the
+    /// multiply/divide block.
+    fn slot_name(&self, address: u8) -> String {
+        if let Some(base) = self.arith_base {
+            if (base..base + 8).contains(&address) {
+                return [
+                    "__arith_a_lo",
+                    "__arith_a_hi",
+                    "__arith_b_lo",
+                    "__arith_b_hi",
+                    "__arith_r_lo",
+                    "__arith_r_hi",
+                    "__arith_cnt",
+                    "__arith_tmp",
+                ][(address - base) as usize]
+                    .to_string();
+            }
+        }
+        format!("__tmp{}", address - self.scratch().temp_base)
+    }
+
+    /// One __arith_* slot address by offset (0=a_lo .. 7=tmp).
+    fn arith_slot(&self, offset: u8) -> Result<u8, String> {
+        self.arith_base
+            .map(|base| base + offset)
+            .ok_or_else(|| "multiply/divide without arith scratch".to_string())
+    }
+
     /// dst pair += src pair, with carry from low to high.
     /// INCF does not touch C, so the carry test stays valid.
     fn add_pair(&mut self, dst_lo: u8, dst_hi: u8, src_lo: u8, src_hi: u8) {
-        let temp_base = self.scratch().temp_base;
         self.asm.emit(
-            format!("MOVF __tmp{},W", src_lo - temp_base),
+            format!("MOVF {},W", self.slot_name(src_lo)),
             asm::movf_w(src_lo),
         );
         self.asm.emit(
-            format!("ADDWF __tmp{},F ; u16 low + low", dst_lo - temp_base),
+            format!("ADDWF {},F ; u16 low + low", self.slot_name(dst_lo)),
             asm::addwf_f(dst_lo),
         );
         self.asm.emit(
@@ -2207,16 +2830,68 @@ impl Codegen {
             asm::btfsc(STATUS, C_FLAG),
         );
         self.asm.emit(
-            format!("INCF __tmp{},F", dst_hi - temp_base),
+            format!("INCF {},F", self.slot_name(dst_hi)),
             asm::incf_f(dst_hi),
         );
         self.asm.emit(
-            format!("MOVF __tmp{},W", src_hi - temp_base),
+            format!("MOVF {},W", self.slot_name(src_hi)),
             asm::movf_w(src_hi),
         );
         self.asm.emit(
-            format!("ADDWF __tmp{},F ; u16 high + high", dst_hi - temp_base),
+            format!("ADDWF {},F ; u16 high + high", self.slot_name(dst_hi)),
             asm::addwf_f(dst_hi),
+        );
+    }
+
+    /// dst pair -= src pair, with borrow from low to high.
+    /// The value is exact; the final C flag is NOT a reliable
+    /// borrow indicator (the DECF-then-subtract high byte can
+    /// mask it), so callers must not test it — __div16
+    /// compares before subtracting for exactly this reason.
+    fn sub_pair(&mut self, dst_lo: u8, dst_hi: u8, src_lo: u8, src_hi: u8) {
+        self.asm.emit(
+            format!("MOVF {},W", self.slot_name(src_lo)),
+            asm::movf_w(src_lo),
+        );
+        self.asm.emit(
+            format!("SUBWF {},F ; u16 low - low", self.slot_name(dst_lo)),
+            asm::subwf_f(dst_lo),
+        );
+        self.asm.emit(
+            "BTFSS STATUS,C ; borrow from high byte?".to_string(),
+            asm::btfss(STATUS, C_FLAG),
+        );
+        self.asm.emit(
+            format!("DECF {},F", self.slot_name(dst_hi)),
+            asm::decf_f(dst_hi),
+        );
+        self.asm.emit(
+            format!("MOVF {},W", self.slot_name(src_hi)),
+            asm::movf_w(src_hi),
+        );
+        self.asm.emit(
+            format!("SUBWF {},F ; u16 high - high", self.slot_name(dst_hi)),
+            asm::subwf_f(dst_hi),
+        );
+    }
+
+    /// Copy a pair of slots (low, high) into another pair.
+    fn copy_pair(&mut self, dst_lo: u8, dst_hi: u8, src_lo: u8, src_hi: u8) {
+        self.asm.emit(
+            format!("MOVF {},W", self.slot_name(src_lo)),
+            asm::movf_w(src_lo),
+        );
+        self.asm.emit(
+            format!("MOVWF {}", self.slot_name(dst_lo)),
+            asm::movwf(dst_lo),
+        );
+        self.asm.emit(
+            format!("MOVF {},W", self.slot_name(src_hi)),
+            asm::movf_w(src_hi),
+        );
+        self.asm.emit(
+            format!("MOVWF {}", self.slot_name(dst_hi)),
+            asm::movwf(dst_hi),
         );
     }
 
@@ -2814,6 +3489,172 @@ impl Codegen {
         self.asm.label(&skip_label);
         // The skip label attaches to the next digit's CLRF (or
         // the ones digit): no NOP needed.
+    }
+
+    /// __mul16: __arith_r = __arith_a * __arith_b (low 16
+    /// bits, wrapping), shift-and-add over 16 passes: when
+    /// the multiplier's low bit is set the multiplicand joins
+    /// the product, then multiplicand <<= 1 and multiplier
+    /// >>= 1. Inputs are loaded by the caller after both
+    /// operands evaluated, so it never nests. Verified by
+    /// simulating the emitted code in tests/operators.rs.
+    fn mul16_subroutine(&mut self) {
+        let a_lo = self.arith_slot(0).expect("arith scratch allocated");
+        let a_hi = self.arith_slot(1).expect("arith scratch allocated");
+        let b_lo = self.arith_slot(2).expect("arith scratch allocated");
+        let b_hi = self.arith_slot(3).expect("arith scratch allocated");
+        let r_lo = self.arith_slot(4).expect("arith scratch allocated");
+        let r_hi = self.arith_slot(5).expect("arith scratch allocated");
+        let cnt = self.arith_slot(6).expect("arith scratch allocated");
+        self.asm.label("__mul16");
+        self.asm.emit("CLRF __arith_r_lo ; product".to_string(), asm::clrf(r_lo));
+        self.asm.emit("CLRF __arith_r_hi".to_string(), asm::clrf(r_hi));
+        self.asm.emit("MOVLW 16".to_string(), asm::movlw(16));
+        self.asm.emit("MOVWF __arith_cnt".to_string(), asm::movwf(cnt));
+        self.asm.label("__mul16_loop");
+        self.asm.emit(
+            "BTFSS __arith_b_lo,0 ; multiplier bit set?".to_string(),
+            asm::btfss(b_lo, 0),
+        );
+        self.asm.goto("__mul16_skip");
+        self.add_pair(r_lo, r_hi, a_lo, a_hi);
+        self.asm.label("__mul16_skip");
+        self.shift_pair(a_lo, a_hi, ShiftDir::Left, "<<");
+        self.shift_pair(b_lo, b_hi, ShiftDir::Right, ">>");
+        self.asm.emit(
+            "DECFSZ __arith_cnt,F".to_string(),
+            asm::decfsz_f(cnt),
+        );
+        self.asm.goto("__mul16_loop");
+        self.asm.emit("RETURN".to_string(), asm::return_());
+    }
+
+    /// __div16: __arith_a = __arith_a // __arith_b (quotient,
+    /// in place) and __arith_r = __arith_a % __arith_b
+    /// (remainder), restoring division over 16 passes: shift
+    /// remainder:dividend left one bit, and when the
+    /// remainder reaches the divisor subtract it and set the
+    /// quotient bit. The remainder is 17 bits wide during
+    /// the shift (its top bit lands in __arith_tmp): with a
+    /// divisor past 32767 the shifted remainder can pass
+    /// 65535, and a 16-bit remainder would lose that bit.
+    /// The compare comes before the subtraction because the
+    /// 16-bit subtract's final carry is not a reliable
+    /// borrow flag. A zero divisor is always "reached", so
+    /// the quotient saturates to 65535 and the remainder is
+    /// the dividend: documented behaviour, never a hang.
+    /// Verified by simulating the emitted code in
+    /// tests/operators.rs.
+    fn div16_subroutine(&mut self) {
+        let a_lo = self.arith_slot(0).expect("arith scratch allocated");
+        let a_hi = self.arith_slot(1).expect("arith scratch allocated");
+        let b_lo = self.arith_slot(2).expect("arith scratch allocated");
+        let b_hi = self.arith_slot(3).expect("arith scratch allocated");
+        let r_lo = self.arith_slot(4).expect("arith scratch allocated");
+        let r_hi = self.arith_slot(5).expect("arith scratch allocated");
+        let cnt = self.arith_slot(6).expect("arith scratch allocated");
+        let tmp = self.arith_slot(7).expect("arith scratch allocated");
+        self.asm.label("__div16");
+        self.asm.emit("CLRF __arith_r_lo ; remainder".to_string(), asm::clrf(r_lo));
+        self.asm.emit("CLRF __arith_r_hi".to_string(), asm::clrf(r_hi));
+        self.asm.emit("MOVLW 16".to_string(), asm::movlw(16));
+        self.asm.emit("MOVWF __arith_cnt".to_string(), asm::movwf(cnt));
+        self.asm.label("__div16_loop");
+        // Shift the 33-bit remainder:dividend left by one:
+        // dividend low, dividend high, remainder low,
+        // remainder high, carry chaining through; the bit
+        // that falls out of the remainder is its 17th bit.
+        self.asm.emit("BCF STATUS,C".to_string(), asm::bcf(STATUS, C_FLAG));
+        self.asm.emit(
+            "RLF __arith_a_lo,F ; dividend <<= 1".to_string(),
+            asm::rlf_f(a_lo),
+        );
+        self.asm.emit(
+            "RLF __arith_a_hi,F".to_string(),
+            asm::rlf_f(a_hi),
+        );
+        self.asm.emit(
+            "RLF __arith_r_lo,F ; remainder takes the bit".to_string(),
+            asm::rlf_f(r_lo),
+        );
+        self.asm.emit(
+            "RLF __arith_r_hi,F".to_string(),
+            asm::rlf_f(r_hi),
+        );
+        self.asm.emit(
+            "CLRF __arith_tmp ; remainder bit 16".to_string(),
+            asm::clrf(tmp),
+        );
+        self.asm.emit(
+            "BTFSC STATUS,C ; carry out of the remainder?".to_string(),
+            asm::btfsc(STATUS, C_FLAG),
+        );
+        self.asm.emit(
+            "INCF __arith_tmp,F".to_string(),
+            asm::incf_f(tmp),
+        );
+        // Remainder >= divisor? A set 17th bit decides it
+        // alone (65536 beats any divisor); otherwise compare
+        // high bytes, then low bytes.
+        self.asm.emit(
+            "MOVF __arith_tmp,W".to_string(),
+            asm::movf_w(tmp),
+        );
+        self.asm.emit(
+            "BTFSS STATUS,Z ; bit 16 set: subtract".to_string(),
+            asm::btfss(STATUS, Z_FLAG),
+        );
+        self.asm.goto("__div16_sub");
+        self.asm.emit(
+            "MOVF __arith_b_hi,W".to_string(),
+            asm::movf_w(b_hi),
+        );
+        self.asm.emit(
+            "SUBWF __arith_r_hi,W ; remainder high - divisor high"
+                .to_string(),
+            asm::subwf_w(r_hi),
+        );
+        self.asm.emit(
+            "BTFSS STATUS,C ; remainder high < divisor high"
+                .to_string(),
+            asm::btfss(STATUS, C_FLAG),
+        );
+        self.asm.goto("__div16_next");
+        self.asm.emit(
+            "BTFSC STATUS,Z ; high bytes equal: compare low"
+                .to_string(),
+            asm::btfsc(STATUS, Z_FLAG),
+        );
+        self.asm.goto("__div16_cmp_lo");
+        self.asm.goto("__div16_sub");
+        self.asm.label("__div16_cmp_lo");
+        self.asm.emit(
+            "MOVF __arith_b_lo,W".to_string(),
+            asm::movf_w(b_lo),
+        );
+        self.asm.emit(
+            "SUBWF __arith_r_lo,W ; remainder low - divisor low"
+                .to_string(),
+            asm::subwf_w(r_lo),
+        );
+        self.asm.emit(
+            "BTFSS STATUS,C ; remainder < divisor".to_string(),
+            asm::btfss(STATUS, C_FLAG),
+        );
+        self.asm.goto("__div16_next");
+        self.asm.label("__div16_sub");
+        self.sub_pair(r_lo, r_hi, b_lo, b_hi);
+        self.asm.emit(
+            "BSF __arith_a_lo,0 ; quotient bit".to_string(),
+            asm::bsf(a_lo, 0),
+        );
+        self.asm.label("__div16_next");
+        self.asm.emit(
+            "DECFSZ __arith_cnt,F".to_string(),
+            asm::decfsz_f(cnt),
+        );
+        self.asm.goto("__div16_loop");
+        self.asm.emit("RETURN".to_string(), asm::return_());
     }
 
     /// __delay_ms (the delay subroutine): wait roughly W milliseconds at a 4 MHz crystal

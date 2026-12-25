@@ -146,6 +146,17 @@ pub enum Expr {
     /// 8 bits of the 10-bit result, left-justified in ADRESH).
     AdcRead(AnalogPin),
     Bin(Box<Expr>, BinOp, Box<Expr>),
+    /// `~x` — bitwise invert inside the u8 width (255 - x).
+    Invert(Box<Expr>),
+    /// `x << n` / `x >> n` in u8: the result width is the
+    /// left side's, so the count travels as a u16 expression
+    /// (a u16 count is allowed; shifting by 8 or more gives
+    /// 0, checked at runtime for a variable count).
+    Shift {
+        left: Box<Expr>,
+        dir: ShiftDir,
+        count: Box<Expr16>,
+    },
     /// `data[i]` / `message[i]` — one element/character code
     /// of a fixed-size list/tuple/string.
     /// `name` is the array's base variable; codegen knows its
@@ -202,6 +213,16 @@ pub enum Expr16 {
     /// 10-bit result 0..=1023.
     AdcRead(AnalogPin),
     Bin(Box<Expr16>, BinOp, Box<Expr16>),
+    /// `~counter` — bitwise invert inside the u16 width
+    /// (65535 - counter).
+    Invert(Box<Expr16>),
+    /// `counter << n` / `counter >> n` in u16; shifting by
+    /// 16 or more gives 0.
+    Shift {
+        left: Box<Expr16>,
+        dir: ShiftDir,
+        count: Box<Expr16>,
+    },
     /// `counter * 3`: a small constant factor (0..=16) as
     /// repeated 16-bit addition of the operand, evaluated once.
     MulConst(Box<Expr16>, u16),
@@ -214,10 +235,37 @@ pub enum Expr16 {
     },
 }
 
+/// Binary operators that work at both widths. `Mul`,
+/// `FloorDiv` and `Mod` with two runtime operands go through
+/// the shared `__mul16` / `__div16` shift subroutines (the
+/// PIC16 has no multiply/divide instruction); division by
+/// zero at runtime saturates the quotient to the width's
+/// maximum and leaves the dividend as the remainder, so it
+/// never hangs (a literal zero divisor is a compile error).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BinOp {
     Add,
     Sub,
+    /// Bitwise `&`.
+    And,
+    /// Bitwise `|`.
+    Or,
+    /// Bitwise `^`.
+    Xor,
+    /// `*` variable by variable (wraps in the result width).
+    Mul,
+    /// `//` floor division (unsigned, so plain division).
+    FloorDiv,
+    /// `%` remainder.
+    Mod,
+}
+
+/// Shift direction for `<<` / `>>` (logical shifts; the
+/// values are unsigned, so zeros shift in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShiftDir {
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -274,8 +322,10 @@ pub enum Stmt {
     /// then the value is evaluated, so `data[i] = data[j]`
     /// and an index expression with a call are safe.
     AssignIndex { name: String, index: Expr, expr: Expr },
-    /// `data[i] += expr` / `-=`: index evaluated once, then
-    /// INDF is updated in place.
+    /// `data[i] += expr` / `-=` / `&=` / `|=` / `^=`: index
+    /// evaluated once, then INDF is updated in place. (Other
+    /// augmented operators on elements desugar in the
+    /// frontend to a plain indexed assignment.)
     AugAssignIndex { name: String, index: Expr, op: BinOp, expr: Expr },
     /// `Pin("RD0", Pin.OUT)` / `Pin("RB1", Pin.IN)`
     PinMode { pin: Pin, output: bool },

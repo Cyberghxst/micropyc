@@ -360,19 +360,21 @@ of more than 60 seconds is an error: use a loop.
   overflows silently like the hardware (255 + 1 = 0). A literal
   greater than 255 declares a **`u16`** variable (0–65535, two
   bytes); see the next section.
-- Operators `+` and `-` between expressions, with parentheses and
-  Python precedence. Literals in decimal, `0x` hex, `0b` binary,
-  `0o` octal and with `_` (`1_000`).
+- Operators `+`, `-`, `*`, `//`, `%`, `**`, `&`, `|`, `^`, `~`,
+  `<<` and `>>` between expressions, with parentheses and Python
+  precedence (full table in *Operators* below). Literals in
+  decimal, `0x` hex, `0b` binary, `0o` octal and with `_`
+  (`1_000`).
 - Expressions of pure literals fold exactly at compile time:
   `x = 10 // 3` is 3 and `x = 200 + 100 - 100` is 200. If the
   result passes 255, the variable is born `u16`: `x = 300` and
   `x = 200 + 100` declare a `u16` worth 300. Past 65535
   (`x = 65536`) it is an error.
-- **Multiplication**: the PIC16 has no multiply instruction.
-  `x * 3` (variable by a small constant, 0–16) becomes repeated
-  additions; `x * y` is a clear error. **Division/modulo** of
-  variables does not exist either (`x // 2` is an error); between
-  literals it folds.
+- **Multiplication and division**: the PIC16 has no multiply or
+  divide instruction, so `x * y`, `x // y` and `x % y` compile to
+  shift subroutines (`__mul16`/`__div16`), emitted only when used;
+  `x * 3` (small constant, 0–16) stays repeated additions. See
+  *Operators* below for widths, division by zero and limits.
 - Comparisons `==`, `!=`, `<`, `>`, `<=`, `>=` in conditions.
   `True`/`False`, `not`, and a bare condition: `if button.value():`
   and `if x:` mean "not zero". **`and`/`or`** in `if`/`elif`/`while`
@@ -382,7 +384,11 @@ of more than 60 seconds is an error: use a loop.
   in `x == 1 or mark()` the function is only called if `x` is not 1.
   As a **value** it is not allowed (`x = a and b` is an error: in
   Python that returns an operand, not a boolean; assign inside an
-  `if`). No chained comparisons (`0 < x < 5`).
+  `if`). Chained comparisons work: `0 < x < 5` is `0 < x and
+  x < 5` with the same short-circuit (a call in the middle is an
+  error, since it would run twice; store it in a variable first).
+  The ternary `a if cond else b` does not exist: assign inside an
+  `if`/`else` instead.
 - Floats only exist inside `time.sleep(...)`. No dicts: every
   variable is a `u8` or a `u16`, except fixed-size lists, tuples and
   strings (see below). `print()` sends over the UART (see *UART
@@ -413,12 +419,13 @@ low = u8(counter)           # explicit conversion: low byte
   **0 to 65535**: an out-of-range literal (`x = 65536`, `u16(-1)`)
   is a clear error. There is no sign: subtraction wraps, `0 - 1` is
   65535 and `65535 + 1` is 0, just as `u8` wraps at 255.
-- **Operations.** `+`, `-`, `+=`, `-=`, `*=` and multiplication by
-  a small constant (`counter * 3`, 0–16, repeated additions with
-  carry) work in 16 bits, mixing `u8` and literals with
-  **promotion**: `counter + x` with `x` a `u8` computes in `u16`.
-  Multiplying two variables and dividing still do not exist, with
-  the same clear error as always. Comparisons
+- **Operations.** `+`, `-`, `*`, `//`, `%`, `**`, `&`, `|`, `^`,
+  `~`, `<<`, `>>` and the augmented forms work in 16 bits, mixing
+  `u8` and literals with **promotion**: `counter + x` with `x` a
+  `u8` computes in `u16`, and `counter * x` too. A small-constant
+  multiply (`counter * 3`, 0–16) stays repeated additions with
+  carry; the rest goes through the shift subroutines (see
+  *Operators*). Comparisons
   `== != < > <= >=` compare the high byte first and then the low,
   also with promotion (`counter > 255`, `255 < counter`), and the
   bare condition works (`if counter:`, `if not counter:`). In
@@ -476,6 +483,85 @@ low = u8(counter)           # explicit conversion: low byte
 Example in `examples/u16.py` (potentiometer on RA0 with
 `read_u16()` and a 512 threshold, a sample counter to 1000,
 163 words), also in the IDE selector.
+
+### Operators
+
+```python
+percent = (value >> 2) * 100 // 255   # ADC 0..1023 -> 0..100
+rest = value % 100
+mask = (1 << bits) - 1                # bits low bits set
+led.value((mask >> 2) & 1)            # take one bit out
+inverted = ~mask & 0x0F               # flip inside the width
+square = x ** 2
+```
+
+- **Widths and wrapping.** Every operator works in `u8` and in
+  `u16`, and the result wraps in its width like the hardware:
+  `255 * 255` in a `u8` is 1, `65535 * 2` in a `u16` is 65534.
+  When the context asks for `u16` (assigning to a `u16` variable,
+  returning `u16`, or one operand already `u16`), the operation
+  **promotes** and the full result survives: `total = x * y` with
+  `x`/`y` at 255 gives 65025. Watch the wrap when scaling: an ADC
+  reading times 100 passes 65535, so the example shifts down to
+  0..255 first. `~` flips inside the width: `~x` is `255 - x` in
+  `u8` and `65535 - a` in `u16`. Negative constants work as masks
+  truncated to the width: `x & -1` is `x`, `x & ~0x0F` keeps the
+  high nibble.
+- **Multiply/divide subroutines.** The PIC16 has no multiply or
+  divide instruction: variable `*` compiles to `__mul16`
+  (shift-and-add over 16 passes) and `//`/`%` to `__div16`
+  (restoring division, 17-bit remainder so divisors past 32767
+  work). Each is emitted **only if the program uses it**, and
+  together they reserve an **8-byte scratch block** in bank 0
+  (`__arith_*`) after the variables; if it does not fit, the error
+  says so. Multiplication by a small constant (0–16) on a plain
+  variable stays repeated additions with no subroutine, as before.
+  Both subroutines cost one hardware stack level, like the delay.
+  Timing at 4 MHz: a multiply or divide takes roughly
+  16 passes of ~15 instructions, about 250 µs worst case.
+- **Division by zero.** A literal zero divisor (`x // 0`, `x % 0`)
+  is a compile error. A zero that only shows up at runtime never
+  hangs the PIC: the quotient **saturates** to the width maximum
+  (255 in `u8`, 65535 in `u16`) and the remainder is the dividend
+  (`x % 0` is `x`). If that is not what your program wants, check
+  the divisor first. `/` is float division in Python and stays
+  rejected, with an error pointing at `//`.
+- **Shifts.** `<<` and `>>` are logical (zeros enter). A literal
+  count unrolls into that many `RLF`/`RRF`; a variable count loops
+  and is **capped at the width**: shifting a `u8` by 8 or more, or
+  a `u16` by 16 or more, gives 0, exactly like Python on bounded
+  ints. The count can be `u8` or `u16` and never widens the
+  result; a negative literal count is an error. Augmented forms
+  all work: `&= |= ^= <<= >>= *= //= %= **=`, on variables, class
+  fields, module variables and list elements (`data[i] &= 0x0F`).
+- **Power.** `x ** n` only with a **literal exponent 0–8**: it
+  desugars to repeated multiplication (`x ** 0` is 1, `x ** 2` is
+  `x * x`), inheriting the width and wrap of `*`. A variable,
+  negative or larger exponent is a clear error (use a loop with
+  `*=`); a call as the base is too, since it would run once per
+  factor. Pure literals fold right-associatively like Python:
+  `2 ** 3 ** 2` is 512.
+- **Precedence** is Python's, tightest first:
+
+  | Operators | Notes |
+  |---|---|
+  | `**` | right-associative; tighter than a unary on its left (`-2 ** 2` is `-(2 ** 2)`) |
+  | `~`, unary `-`/`+` | `~x + 2` is `(~x) + 2` |
+  | `*`, `//`, `%` | `/` rejected (float division) |
+  | `+`, `-` | |
+  | `<<`, `>>` | `x + 1 << 3` is `(x + 1) << 3` |
+  | `&` | |
+  | `^` | |
+  | `\|` | `x & 1 == 1` compares `(x & 1)` |
+  | comparisons | chainable: `0 < x < 10` |
+  | `not` | |
+  | `and` | short-circuit, conditions only |
+  | `or` | short-circuit, conditions only |
+
+Example in `examples/operators.py` (potentiometer on RA0 to a
+percentage with `*`/`//`, remainder with `%`, an LED bar built
+with `<<` and read out bit by bit with `>>`/`&`, printed over
+UART, 614 words), also in the IDE selector.
 
 ### Control flow and functions
 
@@ -889,6 +975,14 @@ character, 215 words), also in the IDE selector.
 | `uart.write("hi")` | `MOVLW 'h'` + `CALL __uart_putc`, per character |
 | `uart.any()` | `MOVLW 0` / `BTFSC PIR1,RCIF` / `MOVLW 1` |
 | `code = uart.readchar()` | poll `RCIF` (clearing OERR via CREN, discarding FERR bytes) + `MOVF RCREG,W` |
+| `z = x * y` | operands into `__arith_a`/`__arith_b` + `CALL __mul16` (shift-and-add) + result from `__arith_r` |
+| `z = x // y` / `z = x % y` | `CALL __div16` (restoring division); quotient in `__arith_a`, remainder in `__arith_r` |
+| `y = x & 0x0F` / `x \| y` / `x ^ y` | `ANDWF` / `IORWF` / `XORWF` with the parked operand (byte by byte in `u16`) |
+| `y = ~x` | `XORLW 255` (both bytes in `u16`) |
+| `y = x << 3` | `BCF STATUS,C` + `RLF` three times (literal count unrolls) |
+| `y = x << n` | count capped at the width + a `RLF` loop decrementing it |
+| `y = x ** 2` | `x * x`: repeated addition if it fits the small-constant path, else `CALL __mul16` |
+| `if 0 < x < 10:` | two comparisons joined by a short-circuit jump |
 
 ### Python examples
 
@@ -927,6 +1021,10 @@ character, 215 words), also in the IDE selector.
 - `examples/uart.py` — serial console at 9600 baud: greeting,
   ADC value printed every second, `"on"`/`"off"` commands received
   over UART lighting the LED on RB0 (650 words).
+- `examples/operators.py` — operators: potentiometer on RA0 to a
+  percentage with `*`/`//`, remainder with `%`, a 4-LED bar built
+  with `<<` and read out with `>>`/`&`, printed over UART
+  (614 words).
 - `examples/libraries/main.py` — imports: a local `utilities.py`
   library next to main plus the standard `lib/leds.py`, module
   constants and an unused function excluded (100 words). Compile
@@ -1051,9 +1149,12 @@ a time, which is plenty for a single local user.
   `u8` elements, not `u16`. `for` loops nest up to 8 `u8` levels in
   the main code and 4 inside a function (each `u16` level takes two
   limit slots).
-- Multiplication only by a small constant (0–16) on a variable; no
-  division/modulo of variables. `and`/`or` only in conditions, not
-  as a value. No recursion.
+- `**` only with a literal exponent 0–8; `/` (float division)
+  rejected in favour of `//`; division by zero at runtime
+  saturates the quotient and keeps the dividend as remainder.
+  Multiply/divide reserve an 8-byte scratch block in bank 0.
+  `and`/`or` only in conditions, not as a value, and no ternary
+  `a if cond else b`. No recursion.
 - Watch the hardware stack: the 16F877A stores only 8 return
   addresses, and the delay already uses one level, so very deep call
   chains are your responsibility.
@@ -1075,9 +1176,11 @@ a time, which is plenty for a single local user.
    `UART(1, baudrate=9600)` on RC6/RC7, `print` with decimal
    conversion, `write`/`writechar`/`any`/`readchar`, and the
    `uart.py` example (commands over serial).
-2. **Full multiplication** `x * y` by repeated additions in a
-   compiler subroutine, to feel why small PICs do not carry a
-   multiply instruction.
+2. ~~**Full multiplication** `x * y`~~ — done on 2026-12-25, with
+   the whole operator set: `__mul16`/`__div16` shift subroutines
+   for `*`, `//` and `%`, bitwise `& | ^ ~`, shifts `<< >>`,
+   `**` with a small literal exponent and chained comparisons
+   (the `operators.py` example).
 3. **50 Hz servo**: a software pulse or with Timer1, since
    Timer2/PWM does not go below ~244 Hz.
 4. ~~**Name** the project and the IDE~~ — done on 2026-12-24:

@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::{
     AnalogPin, BinOp, CallArg, CmpOp, Cond, Expr, Expr16, Function, Pin, Port, Program,
-    PwmChannel, PwmDuty, Stmt,
+    PwmChannel, PwmDuty, ShiftDir, Stmt,
 };
 
 /// Parse Python-style source into the shared AST. Imports of user
@@ -381,19 +381,38 @@ fn tokenize_line(
                 i += 1;
             }
             _ => {
-                // Two-character operators first, then single ones.
+                // Three-character operators first (`<<=`, `//=`),
+                // then two-character ones, then single ones.
+                let three: String = chars[i..].iter().take(3).collect();
+                let op3 = match three.as_str() {
+                    "<<=" => Some("<<="),
+                    ">>=" => Some(">>="),
+                    "//=" => Some("//="),
+                    "**=" => Some("**="),
+                    _ => None,
+                };
+                if let Some(op) = op3 {
+                    push(tokens, Tok::Op(op));
+                    i += 3;
+                    continue;
+                }
                 let two: String = chars[i..].iter().take(2).collect();
                 let op = match two.as_str() {
                     "==" => Some("=="),
                     "!=" => Some("!="),
                     "<=" => Some("<="),
                     ">=" => Some(">="),
+                    "<<" => Some("<<"),
+                    ">>" => Some(">>"),
                     "//" => Some("//"),
                     "+=" => Some("+="),
                     "-=" => Some("-="),
                     "*=" => Some("*="),
                     "/=" => Some("/="),
                     "%=" => Some("%="),
+                    "&=" => Some("&="),
+                    "|=" => Some("|="),
+                    "^=" => Some("^="),
                     "**" => Some("**"),
                     "->" => Some("->"),
                     _ => None,
@@ -409,6 +428,10 @@ fn tokenize_line(
                     '*' => "*",
                     '/' => "/",
                     '%' => "%",
+                    '&' => "&",
+                    '|' => "|",
+                    '^' => "^",
+                    '~' => "~",
                     ',' => ",",
                     ':' => ":",
                     '.' => ".",
@@ -504,7 +527,14 @@ enum PyBinOp {
     Div,
     FloorDiv,
     Mod,
+    Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
+
 
 #[derive(Debug, Clone)]
 struct PyExpr {
@@ -522,6 +552,8 @@ enum PyExprKind {
     Name(String),
     Bin(Box<PyExpr>, PyBinOp, Box<PyExpr>),
     Neg(Box<PyExpr>),
+    /// `~x` bitwise invert (width decided at translation).
+    Invert(Box<PyExpr>),
     Not(Box<PyExpr>),
     Compare(Box<PyExpr>, CmpOp, Box<PyExpr>),
     BoolOp(&'static str, Box<PyExpr>, Box<PyExpr>),
@@ -1091,7 +1123,14 @@ impl Parser {
             Tok::Op("-=") => Some(PyBinOp::Sub),
             Tok::Op("*=") => Some(PyBinOp::Mul),
             Tok::Op("/=") => Some(PyBinOp::Div),
+            Tok::Op("//=") => Some(PyBinOp::FloorDiv),
             Tok::Op("%=") => Some(PyBinOp::Mod),
+            Tok::Op("**=") => Some(PyBinOp::Pow),
+            Tok::Op("&=") => Some(PyBinOp::BitAnd),
+            Tok::Op("|=") => Some(PyBinOp::BitOr),
+            Tok::Op("^=") => Some(PyBinOp::BitXor),
+            Tok::Op("<<=") => Some(PyBinOp::Shl),
+            Tok::Op(">>=") => Some(PyBinOp::Shr),
             _ => None,
         };
         if self.peek() == &Tok::Op("=") || aug_op.is_some() {
@@ -1265,7 +1304,20 @@ impl Parser {
     // -- expressions, loosest binding first -------------------------------
 
     fn parse_expr(&mut self) -> Result<PyExpr, String> {
-        self.parse_or()
+        let expr = self.parse_or()?;
+        // `a if cond else b`: a conditional expression would
+        // need statement-level branching to materialise into a
+        // u8/u16 slot (the condition compares through the same
+        // temporaries an enclosing expression parks values in),
+        // so it stays out, with the way around it.
+        if self.peek() == &Tok::Ident("if".to_string()) {
+            return Err(err(
+                self.line(),
+                "conditional expressions (a if cond else b) are not \
+                 supported; assign inside an if/else instead",
+            ));
+        }
+        Ok(expr)
     }
 
     fn parse_or(&mut self) -> Result<PyExpr, String> {
@@ -1306,40 +1358,141 @@ impl Parser {
         self.parse_comparison()
     }
 
+    /// Comparisons, including chained ones: `0 < x < 10` is
+    /// `(0 < x) and (x < 10)` with the usual short-circuit.
+    /// The middle operand is evaluated twice in that
+    /// desugaring, so a call there (a pin read, readchar(),
+    /// a user function) is rejected instead of silently
+    /// running twice: assign it to a variable first.
     fn parse_comparison(&mut self) -> Result<PyExpr, String> {
-        let left = self.parse_arith()?;
-        let op = match self.peek() {
-            Tok::Op("==") => Some(CmpOp::Eq),
-            Tok::Op("!=") => Some(CmpOp::Ne),
-            Tok::Op("<") => Some(CmpOp::Lt),
-            Tok::Op(">") => Some(CmpOp::Gt),
-            Tok::Op("<=") => Some(CmpOp::Le),
-            Tok::Op(">=") => Some(CmpOp::Ge),
-            Tok::Ident(word) if word == "in" || word == "is" => {
+        let first = self.parse_bitor()?;
+        let mut operands = vec![first];
+        let mut ops: Vec<(CmpOp, usize)> = Vec::new();
+        loop {
+            let op = match self.peek() {
+                Tok::Op("==") => Some(CmpOp::Eq),
+                Tok::Op("!=") => Some(CmpOp::Ne),
+                Tok::Op("<") => Some(CmpOp::Lt),
+                Tok::Op(">") => Some(CmpOp::Gt),
+                Tok::Op("<=") => Some(CmpOp::Le),
+                Tok::Op(">=") => Some(CmpOp::Ge),
+                Tok::Ident(word) if word == "in" || word == "is" => {
+                    return Err(err(
+                        self.line(),
+                        format!("'{word}' comparisons are not supported"),
+                    ));
+                }
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            let line = self.line();
+            self.bump();
+            ops.push((op, line));
+            operands.push(self.parse_bitor()?);
+        }
+        if ops.is_empty() {
+            return Ok(operands.pop().unwrap());
+        }
+        // Middle operands run twice in the desugaring.
+        for middle in &operands[1..operands.len() - 1] {
+            if expr_has_call(middle) {
                 return Err(err(
-                    self.line(),
-                    format!("'{word}' comparisons are not supported"),
+                    middle.line,
+                    "the middle of a chained comparison cannot be a \
+                     call (it would run twice); assign it to a \
+                     variable first: value = ... then 0 < value < 10",
                 ));
             }
-            _ => None,
-        };
-        let Some(op) = op else { return Ok(left) };
-        let line = self.line();
-        self.bump();
-        let right = self.parse_arith()?;
-        if matches!(
-            self.peek(),
-            Tok::Op("==" | "!=" | "<" | ">" | "<=" | ">=")
-        ) {
-            return Err(err(
-                self.line(),
-                "chained comparisons (a < b < c) are not supported; split them",
-            ));
         }
-        Ok(PyExpr {
-            kind: PyExprKind::Compare(Box::new(left), op, Box::new(right)),
-            line,
-        })
+        let mut result: Option<PyExpr> = None;
+        for (index, (op, line)) in ops.into_iter().enumerate() {
+            let compare = PyExpr {
+                kind: PyExprKind::Compare(
+                    Box::new(operands[index].clone()),
+                    op,
+                    Box::new(operands[index + 1].clone()),
+                ),
+                line,
+            };
+            result = Some(match result {
+                None => compare,
+                Some(prev) => PyExpr {
+                    kind: PyExprKind::BoolOp(
+                        "and",
+                        Box::new(prev),
+                        Box::new(compare),
+                    ),
+                    line,
+                },
+            });
+        }
+        Ok(result.unwrap())
+    }
+
+    // Python precedence below comparisons, loosest first:
+    // `|` < `^` < `&` < `<<`/`>>` < `+`/`-` < `*`/`//`/`%`
+    // < unary `-`/`~` < `**` (right-associative, and binding
+    // tighter than a unary on its left: -2 ** 2 is -(2 ** 2)).
+
+    fn parse_bitor(&mut self) -> Result<PyExpr, String> {
+        let mut left = self.parse_bitxor()?;
+        while self.peek() == &Tok::Op("|") {
+            let line = self.line();
+            self.bump();
+            let right = self.parse_bitxor()?;
+            left = PyExpr {
+                kind: PyExprKind::Bin(Box::new(left), PyBinOp::BitOr, Box::new(right)),
+                line,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<PyExpr, String> {
+        let mut left = self.parse_bitand()?;
+        while self.peek() == &Tok::Op("^") {
+            let line = self.line();
+            self.bump();
+            let right = self.parse_bitand()?;
+            left = PyExpr {
+                kind: PyExprKind::Bin(Box::new(left), PyBinOp::BitXor, Box::new(right)),
+                line,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_bitand(&mut self) -> Result<PyExpr, String> {
+        let mut left = self.parse_shift()?;
+        while self.peek() == &Tok::Op("&") {
+            let line = self.line();
+            self.bump();
+            let right = self.parse_shift()?;
+            left = PyExpr {
+                kind: PyExprKind::Bin(Box::new(left), PyBinOp::BitAnd, Box::new(right)),
+                line,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_shift(&mut self) -> Result<PyExpr, String> {
+        let mut left = self.parse_arith()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Op("<<") => PyBinOp::Shl,
+                Tok::Op(">>") => PyBinOp::Shr,
+                _ => break,
+            };
+            let line = self.line();
+            self.bump();
+            let right = self.parse_arith()?;
+            left = PyExpr {
+                kind: PyExprKind::Bin(Box::new(left), op, Box::new(right)),
+                line,
+            };
+        }
+        Ok(left)
     }
 
     fn parse_arith(&mut self) -> Result<PyExpr, String> {
@@ -1369,9 +1522,6 @@ impl Parser {
                 Tok::Op("/") => PyBinOp::Div,
                 Tok::Op("//") => PyBinOp::FloorDiv,
                 Tok::Op("%") => PyBinOp::Mod,
-                Tok::Op("**") => {
-                    return Err(err(self.line(), "'**' (power) is not supported"));
-                }
                 _ => break,
             };
             let line = self.line();
@@ -1394,7 +1544,28 @@ impl Parser {
         if self.accept_op("+") {
             return self.parse_factor();
         }
-        self.parse_postfix()
+        if self.accept_op("~") {
+            let inner = self.parse_factor()?;
+            return Ok(PyExpr { kind: PyExprKind::Invert(Box::new(inner)), line });
+        }
+        self.parse_power()
+    }
+
+    /// `x ** n`: right-associative, and the exponent is a
+    /// factor so `2 ** -1` parses (translation rejects the
+    /// negative exponent: the result would be a float).
+    fn parse_power(&mut self) -> Result<PyExpr, String> {
+        let left = self.parse_postfix()?;
+        if self.peek() == &Tok::Op("**") {
+            let line = self.line();
+            self.bump();
+            let right = self.parse_factor()?;
+            return Ok(PyExpr {
+                kind: PyExprKind::Bin(Box::new(left), PyBinOp::Pow, Box::new(right)),
+                line,
+            });
+        }
+        Ok(left)
     }
 
     fn parse_postfix(&mut self) -> Result<PyExpr, String> {
@@ -1896,8 +2067,41 @@ fn check_user_name(name: &str, line: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Does this expression contain a call anywhere? Used where
+/// an operand would be evaluated twice by a desugaring
+/// (chained comparisons, `x ** 2`): a pin read or readchar()
+/// must not silently run twice.
+fn expr_has_call(expr: &PyExpr) -> bool {
+    match &expr.kind {
+        PyExprKind::Call { .. } => true,
+        PyExprKind::Bin(left, _, right) => {
+            expr_has_call(left) || expr_has_call(right)
+        }
+        PyExprKind::Neg(inner)
+        | PyExprKind::Invert(inner)
+        | PyExprKind::Not(inner) => expr_has_call(inner),
+        PyExprKind::Compare(left, _, right) => {
+            expr_has_call(left) || expr_has_call(right)
+        }
+        PyExprKind::BoolOp(_, left, right) => {
+            expr_has_call(left) || expr_has_call(right)
+        }
+        PyExprKind::Attr(obj, _) => expr_has_call(obj),
+        PyExprKind::Index(obj, index) => {
+            expr_has_call(obj) || expr_has_call(index)
+        }
+        PyExprKind::List(items) | PyExprKind::Tuple(items) => {
+            items.iter().any(expr_has_call)
+        }
+        _ => false,
+    }
+}
+
 /// Constant-fold a pure literal expression, Python-exact (i64).
 /// Returns None for anything that reads a variable/pin or calls.
+/// `~x` deliberately does not fold here: its result depends on
+/// the width (~0 is 255 in u8, 65535 in u16), so translation
+/// handles it per context instead of Python's -1.
 fn const_eval(expr: &PyExpr) -> Option<i64> {
     match &expr.kind {
         PyExprKind::Int(value) => Some(*value),
@@ -1907,14 +2111,38 @@ fn const_eval(expr: &PyExpr) -> Option<i64> {
         PyExprKind::Bin(left, op, right) => {
             let (a, b) = (const_eval(left)?, const_eval(right)?);
             match op {
-                PyBinOp::Add => Some(a + b),
-                PyBinOp::Sub => Some(a - b),
-                PyBinOp::Mul => Some(a * b),
+                PyBinOp::Add => a.checked_add(b),
+                PyBinOp::Sub => a.checked_sub(b),
+                PyBinOp::Mul => a.checked_mul(b),
                 PyBinOp::Div | PyBinOp::FloorDiv => {
                     if b == 0 { None } else { Some(a.div_euclid(b)) }
                 }
                 PyBinOp::Mod => {
                     if b == 0 { None } else { Some(a.rem_euclid(b)) }
+                }
+                PyBinOp::Pow => {
+                    if (0..=62).contains(&b) {
+                        a.checked_pow(b as u32)
+                    } else {
+                        None
+                    }
+                }
+                PyBinOp::BitAnd => Some(a & b),
+                PyBinOp::BitOr => Some(a | b),
+                PyBinOp::BitXor => Some(a ^ b),
+                PyBinOp::Shl => {
+                    if (0..=62).contains(&b) {
+                        a.checked_shl(b as u32)
+                    } else {
+                        None
+                    }
+                }
+                PyBinOp::Shr => {
+                    if (0..=62).contains(&b) {
+                        Some(a >> b)
+                    } else {
+                        None
+                    }
                 }
             }
         }
@@ -1932,6 +2160,102 @@ fn const_eval(expr: &PyExpr) -> Option<i64> {
         }
         _ => None,
     }
+}
+
+/// Map a Python binary operator to the AST operator of the
+/// same meaning. Div/Pow/shifts never reach here (they error
+/// or desugar first); they map to Add only to stay total.
+fn map_binop(op: PyBinOp) -> BinOp {
+    match op {
+        PyBinOp::Add => BinOp::Add,
+        PyBinOp::Sub => BinOp::Sub,
+        PyBinOp::BitAnd => BinOp::And,
+        PyBinOp::BitOr => BinOp::Or,
+        PyBinOp::BitXor => BinOp::Xor,
+        PyBinOp::Mul => BinOp::Mul,
+        PyBinOp::FloorDiv => BinOp::FloorDiv,
+        PyBinOp::Mod => BinOp::Mod,
+        PyBinOp::Div | PyBinOp::Pow | PyBinOp::Shl | PyBinOp::Shr => BinOp::Add,
+    }
+}
+
+/// A literal zero divisor is a compile error. A variable
+/// divisor that turns out zero at runtime saturates the
+/// quotient to the width's maximum (255 / 65535) and leaves
+/// the dividend as the remainder: documented, never a hang.
+fn check_divisor(right: &PyExpr, op: PyBinOp, line: usize) -> Result<(), String> {
+    if const_eval(right) == Some(0) {
+        return Err(err(
+            line,
+            format!(
+                "{} by zero: the divisor is the literal 0",
+                if op == PyBinOp::Mod { "modulo" } else { "division" }
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `x ** n` desugars to repeated multiplication, so it
+/// inherits the width/wrap rules of `*`. The exponent must
+/// be a small literal (0..=8): a variable exponent would be
+/// a loop, and a negative one a float. The base is evaluated
+/// once per factor in the desugaring, so a call there is
+/// rejected instead of running several times.
+fn pow_desugar(base: &PyExpr, exponent: &PyExpr, line: usize) -> Result<PyExpr, String> {
+    let Some(exp) = const_eval(exponent) else {
+        return Err(err(
+            line,
+            "'**' needs a small literal exponent (x ** 2, x ** 3): \
+             a variable exponent would be a loop; write it with \
+             a for and *= instead",
+        ));
+    };
+    if exp < 0 {
+        return Err(err(
+            line,
+            format!(
+                "negative exponent ({exp}) would give a float, and \
+                 there are no floats here; use // for division"
+            ),
+        ));
+    }
+    if exp > 8 {
+        return Err(err(
+            line,
+            format!(
+                "exponent {exp} is too large for '**' here \
+                 (0..=8, repeated multiplication); use a loop \
+                 with *= for bigger powers"
+            ),
+        ));
+    }
+    if exp == 1 {
+        return Ok(base.clone());
+    }
+    if expr_has_call(base) {
+        return Err(err(
+            line,
+            "the base of '**' cannot be a call (it would run \
+             once per factor); assign it to a variable first: \
+             value = ... then value ** 2",
+        ));
+    }
+    if exp == 0 {
+        return Ok(PyExpr { kind: PyExprKind::Int(1), line });
+    }
+    let mut result = base.clone();
+    for _ in 1..exp {
+        result = PyExpr {
+            kind: PyExprKind::Bin(
+                Box::new(result),
+                PyBinOp::Mul,
+                Box::new(base.clone()),
+            ),
+            line,
+        };
+    }
+    Ok(result)
 }
 
 /// The bytes of a string literal. Characters are single u8 codes
@@ -2643,10 +2967,17 @@ impl Translator {
                 }
                 _ => false,
             },
-            PyExprKind::Bin(left, _, right) => {
-                self.is_u16_expr(left, scope) || self.is_u16_expr(right, scope)
+            // Shifts and power take the left side's width: the
+            // count/exponent may be u16 without widening the
+            // result (`x << counter` stays u8, `x ** 2` too).
+            PyExprKind::Bin(left, op, right) => {
+                self.is_u16_expr(left, scope)
+                    || (!matches!(op, PyBinOp::Shl | PyBinOp::Shr | PyBinOp::Pow)
+                        && self.is_u16_expr(right, scope))
             }
-            PyExprKind::Neg(inner) => self.is_u16_expr(inner, scope),
+            PyExprKind::Neg(inner) | PyExprKind::Invert(inner) => {
+                self.is_u16_expr(inner, scope)
+            }
             _ => false,
         }
     }
@@ -2750,54 +3081,72 @@ impl Translator {
                     ));
                 }
                 match op {
-                    PyBinOp::Add | PyBinOp::Sub => Ok(Expr16::Bin(
-                        Box::new(self.expr16(left, scope)?),
-                        if *op == PyBinOp::Add {
-                            BinOp::Add
-                        } else {
-                            BinOp::Sub
-                        },
-                        Box::new(self.expr16(right, scope)?),
+                    PyBinOp::Add
+                    | PyBinOp::Sub
+                    | PyBinOp::BitAnd
+                    | PyBinOp::BitOr
+                    | PyBinOp::BitXor => Ok(Expr16::Bin(
+                        Box::new(self.expr16_masked(left, scope, *op)?),
+                        map_binop(*op),
+                        Box::new(self.expr16_masked(right, scope, *op)?),
                     )),
                     PyBinOp::Mul => {
-                        // Small constant factor, repeated 16-bit
-                        // addition of the operand evaluated once.
-                        let (factor, var_side) =
-                            match (const_eval(left), const_eval(right)) {
-                                (Some(k), _) => (k, right),
-                                (_, Some(k)) => (k, left),
-                                _ => {
-                                    return Err(err(
-                                        expr.line,
-                                        "multiplication of two variables is not \
-                                         supported (the PIC16 has no multiply \
-                                         instruction); multiply by a small \
-                                         constant or add in a loop",
-                                    ));
-                                }
-                            };
-                        if !(0..=16).contains(&factor) {
-                            return Err(err(
-                                expr.line,
-                                format!(
-                                    "multiplication by {factor} is not supported; \
-                                     only small constants (0..=16) become \
-                                     repeated addition"
-                                ),
+                        // Small constant factor stays repeated
+                        // 16-bit addition of the operand evaluated
+                        // once (the code this always generated);
+                        // anything else is the __mul16 subroutine.
+                        let small = match (const_eval(left), const_eval(right)) {
+                            (Some(k), _) if (0..=16).contains(&k) => {
+                                Some((k, right))
+                            }
+                            (_, Some(k)) if (0..=16).contains(&k) => {
+                                Some((k, left))
+                            }
+                            _ => None,
+                        };
+                        if let Some((factor, var_side)) = small {
+                            let operand = self.expr16(var_side, scope)?;
+                            if factor == 1 {
+                                return Ok(operand);
+                            }
+                            return Ok(Expr16::MulConst(
+                                Box::new(operand),
+                                factor as u16,
                             ));
                         }
-                        let operand = self.expr16(var_side, scope)?;
-                        if factor == 1 {
-                            return Ok(operand);
-                        }
-                        Ok(Expr16::MulConst(Box::new(operand), factor as u16))
+                        Ok(Expr16::Bin(
+                            Box::new(self.expr16(left, scope)?),
+                            BinOp::Mul,
+                            Box::new(self.expr16(right, scope)?),
+                        ))
                     }
-                    PyBinOp::Div | PyBinOp::FloorDiv | PyBinOp::Mod => Err(err(
+                    PyBinOp::FloorDiv | PyBinOp::Mod => {
+                        check_divisor(right, *op, expr.line)?;
+                        Ok(Expr16::Bin(
+                            Box::new(self.expr16(left, scope)?),
+                            map_binop(*op),
+                            Box::new(self.expr16(right, scope)?),
+                        ))
+                    }
+                    PyBinOp::Div => Err(err(
                         expr.line,
-                        "division/modulo of variables is not supported \
-                         (the PIC16 has no divide instruction); \
-                         constant expressions like 1000 // 3 do fold",
+                        "'/' is float division and there are no floats \
+                         here; use '//' for integer division: \
+                         value // 10",
                     )),
+                    PyBinOp::Shl | PyBinOp::Shr => Ok(Expr16::Shift {
+                        left: Box::new(self.expr16(left, scope)?),
+                        dir: if *op == PyBinOp::Shl {
+                            ShiftDir::Left
+                        } else {
+                            ShiftDir::Right
+                        },
+                        count: Box::new(self.shift_count(right, scope, expr.line)?),
+                    }),
+                    PyBinOp::Pow => {
+                        let synthetic = pow_desugar(left, right, expr.line)?;
+                        self.expr16(&synthetic, scope)
+                    }
                 }
             }
             PyExprKind::Neg(inner) => Ok(Expr16::Bin(
@@ -2805,6 +3154,17 @@ impl Translator {
                 BinOp::Sub,
                 Box::new(self.expr16(inner, scope)?),
             )),
+            PyExprKind::Invert(inner) => {
+                // ~x inside the u16 width; a constant folds to
+                // 65535 - x (~0 is 65535, ~-1 is 0 like Python).
+                if let Some(value) = const_eval(inner) {
+                    let inverted = -value - 1;
+                    if (0..=65535).contains(&inverted) {
+                        return Ok(Expr16::Lit(inverted as u16));
+                    }
+                }
+                Ok(Expr16::Invert(Box::new(self.expr16(inner, scope)?)))
+            }
             // Plain u8 shapes promote; invalid shapes (strings,
             // lists, comparisons, floats) error inside expr().
             _ => Ok(Expr16::FromU8(Box::new(self.expr(expr, scope)?))),
@@ -2930,6 +3290,17 @@ impl Translator {
                     BinOp::Sub,
                     Box::new(inner),
                 ))
+            }
+            PyExprKind::Invert(inner) => {
+                // ~x inside the u8 width; a constant folds to
+                // 255 - x (~0 is 255, ~-1 is 0 like Python).
+                if let Some(value) = const_eval(inner) {
+                    let inverted = -value - 1;
+                    if (0..=255).contains(&inverted) {
+                        return Ok(Expr::Lit(inverted as u32));
+                    }
+                }
+                Ok(Expr::Invert(Box::new(self.expr(inner, scope)?)))
             }
             PyExprKind::Not(_) => Err(err(
                 expr.line,
@@ -3102,83 +3473,158 @@ impl Translator {
             ));
         }
         match op {
-            PyBinOp::Add | PyBinOp::Sub => {
-                let left = self.expr(left, scope)?;
-                let right = self.expr(right, scope)?;
-                Ok(Expr::Bin(
-                    Box::new(left),
-                    if op == PyBinOp::Add { BinOp::Add } else { BinOp::Sub },
-                    Box::new(right),
-                ))
+            PyBinOp::Add
+            | PyBinOp::Sub
+            | PyBinOp::BitAnd
+            | PyBinOp::BitOr
+            | PyBinOp::BitXor => {
+                let left = self.expr_masked(left, scope, op)?;
+                let right = self.expr_masked(right, scope, op)?;
+                Ok(Expr::Bin(Box::new(left), map_binop(op), Box::new(right)))
             }
             PyBinOp::Mul => {
                 // The PIC16 has no multiply instruction. A small
-                // constant factor becomes repeated addition of a
-                // plain variable; anything else is a clear error.
-                let (factor, var_side) = match (const_eval(left), const_eval(right)) {
-                    (Some(k), _) => (k, right),
-                    (_, Some(k)) => (k, left),
-                    _ => {
-                        return Err(err(
-                            line,
-                            "multiplication of two variables is not supported \
-                             (the PIC16 has no multiply instruction); \
-                             multiply by a small constant or add in a loop",
-                        ));
-                    }
+                // constant factor on a plain variable stays
+                // repeated addition (the code this always
+                // generated); anything else is the __mul16
+                // subroutine, wrapping in u8.
+                let small = match (const_eval(left), const_eval(right)) {
+                    (Some(k), _) if (0..=16).contains(&k) => Some((k, right)),
+                    (_, Some(k)) if (0..=16).contains(&k) => Some((k, left)),
+                    _ => None,
                 };
-                if !(0..=16).contains(&factor) {
-                    return Err(err(
-                        line,
-                        format!(
-                            "multiplication by {factor} is not supported; \
-                             only small constants (0..=16) become repeated addition"
-                        ),
-                    ));
-                }
-                let var = match &var_side.kind {
-                    PyExprKind::Name(name)
-                        if (scope.params.contains(name)
-                            || scope.available.contains(name))
-                            && self.array_info(name, scope).is_none() =>
-                    {
-                        Expr::Var(name.clone())
+                if let Some((factor, var_side)) = small {
+                    let plain = match &var_side.kind {
+                        PyExprKind::Name(name)
+                            if (scope.params.contains(name)
+                                || scope.available.contains(name))
+                                && self.array_info(name, scope).is_none() =>
+                        {
+                            Some(Expr::Var(name.clone()))
+                        }
+                        // data[i] * 3: repeated addition re-reads
+                        // the element, so the index must be a
+                        // literal or a plain variable (no call
+                        // side effects).
+                        PyExprKind::Index(obj, index)
+                            if const_eval(index).is_some()
+                                || matches!(&index.kind, PyExprKind::Name(n)
+                                    if scope.params.contains(n)
+                                        || scope.available.contains(n)) =>
+                        {
+                            Some(self.index_read(obj, index, line, scope)?)
+                        }
+                        _ => None,
+                    };
+                    if let Some(var) = plain {
+                        if factor == 0 {
+                            return Ok(Expr::Lit(0));
+                        }
+                        let mut result = var.clone();
+                        for _ in 1..factor {
+                            result = Expr::Bin(
+                                Box::new(result),
+                                BinOp::Add,
+                                Box::new(var.clone()),
+                            );
+                        }
+                        return Ok(result);
                     }
-                    // data[i] * 3: repeated addition re-reads the
-                    // element, so the index must be a literal or a
-                    // plain variable (no call side effects).
-                    PyExprKind::Index(obj, index)
-                        if const_eval(index).is_some()
-                            || matches!(&index.kind, PyExprKind::Name(n)
-                                if scope.params.contains(n)
-                                    || scope.available.contains(n)) =>
-                    {
-                        self.index_read(obj, index, line, scope)?
-                    }
-                    _ => {
-                        return Err(err(
-                            line,
-                            "multiplication only supports a plain variable \
-                             (or data[i]) times a small constant, e.g. x * 3",
-                        ));
-                    }
-                };
-                if factor == 0 {
-                    return Ok(Expr::Lit(0));
                 }
-                let mut result = var.clone();
-                for _ in 1..factor {
-                    result = Expr::Bin(Box::new(result), BinOp::Add, Box::new(var.clone()));
-                }
-                Ok(result)
+                let left = self.expr(left, scope)?;
+                let right = self.expr(right, scope)?;
+                Ok(Expr::Bin(Box::new(left), BinOp::Mul, Box::new(right)))
             }
-            PyBinOp::Div | PyBinOp::FloorDiv | PyBinOp::Mod => Err(err(
+            PyBinOp::FloorDiv | PyBinOp::Mod => {
+                check_divisor(right, op, line)?;
+                let left = self.expr(left, scope)?;
+                let right = self.expr(right, scope)?;
+                Ok(Expr::Bin(Box::new(left), map_binop(op), Box::new(right)))
+            }
+            PyBinOp::Div => Err(err(
                 line,
-                "division/modulo of variables is not supported \
-                 (the PIC16 has no divide instruction); \
-                 constant expressions like 10 // 3 do fold",
+                "'/' is float division and there are no floats \
+                 here; use '//' for integer division: value // 10",
             )),
+            PyBinOp::Shl | PyBinOp::Shr => Ok(Expr::Shift {
+                left: Box::new(self.expr(left, scope)?),
+                dir: if op == PyBinOp::Shl {
+                    ShiftDir::Left
+                } else {
+                    ShiftDir::Right
+                },
+                count: Box::new(self.shift_count(right, scope, line)?),
+            }),
+            PyBinOp::Pow => {
+                let synthetic = pow_desugar(left, right, line)?;
+                self.expr(&synthetic, scope)
+            }
         }
+    }
+
+    /// One operand of a bitwise operator: a negative constant
+    /// is a two's-complement mask truncated to the width
+    /// (`x & -1` is x, `x & ~0x0F` clears the low nibble),
+    /// everything else translates normally.
+    fn expr_masked(
+        &mut self,
+        expr: &PyExpr,
+        scope: &Scope,
+        op: PyBinOp,
+    ) -> Result<Expr, String> {
+        if matches!(op, PyBinOp::BitAnd | PyBinOp::BitOr | PyBinOp::BitXor) {
+            if let Some(value) = const_eval(expr) {
+                if value < 0 {
+                    return Ok(Expr::Lit(value.rem_euclid(256) as u32));
+                }
+            }
+        }
+        self.expr(expr, scope)
+    }
+
+    /// The u16 twin of `expr_masked`.
+    fn expr16_masked(
+        &mut self,
+        expr: &PyExpr,
+        scope: &Scope,
+        op: PyBinOp,
+    ) -> Result<Expr16, String> {
+        if matches!(op, PyBinOp::BitAnd | PyBinOp::BitOr | PyBinOp::BitXor) {
+            if let Some(value) = const_eval(expr) {
+                if value < 0 {
+                    return Ok(Expr16::Lit(value.rem_euclid(65536) as u16));
+                }
+            }
+        }
+        self.expr16(expr, scope)
+    }
+
+    /// A shift count as a u16 expression: a negative literal
+    /// is an error (Python raises too), a huge literal caps
+    /// at 255 (any count past the width already gives 0, and
+    /// the left side still evaluates for its side effects).
+    fn shift_count(
+        &mut self,
+        expr: &PyExpr,
+        scope: &Scope,
+        line: usize,
+    ) -> Result<Expr16, String> {
+        if let Some(value) = const_eval(expr) {
+            if value < 0 {
+                return Err(err(
+                    line,
+                    format!(
+                        "negative shift count ({value}): shifting \
+                         by a negative amount is an error, like \
+                         in Python"
+                    ),
+                ));
+            }
+            if value > 255 {
+                return Ok(Expr16::Lit(255));
+            }
+        }
+        self.expr16(expr, scope)
     }
 
     /// Lists/tuples/strings cannot travel through parameters or
@@ -6062,6 +6508,57 @@ impl Translator {
                 ),
             ));
         }
+        // *=, //=, %=, <<=, >>=, **= on an element desugar to
+        // data[i] = data[i] <op> expr, which reads the index
+        // twice; a call in the index would run twice, so that
+        // shape asks for a variable first. (+=, -=, &=, |=, ^=
+        // update INDF in place and evaluate the index once.)
+        if let Some(op) = aug_op {
+            if matches!(
+                op,
+                PyBinOp::Mul
+                    | PyBinOp::Div
+                    | PyBinOp::FloorDiv
+                    | PyBinOp::Mod
+                    | PyBinOp::Pow
+                    | PyBinOp::Shl
+                    | PyBinOp::Shr
+            ) {
+                if expr_has_call(index) {
+                    return Err(err(
+                        line,
+                        "augmented assignment on a list element \
+                         cannot have a call in the index (it \
+                         would run twice); assign the index to a \
+                         variable first",
+                    ));
+                }
+                let synthetic = PyExpr {
+                    kind: PyExprKind::Bin(
+                        Box::new(PyExpr {
+                            kind: PyExprKind::Index(
+                                Box::new(PyExpr {
+                                    kind: PyExprKind::Name(name.clone()),
+                                    line,
+                                }),
+                                Box::new(index.clone()),
+                            ),
+                            line,
+                        }),
+                        op,
+                        Box::new(expr.clone()),
+                    ),
+                    line,
+                };
+                let index = self.index_expr(name, info.len, index, scope)?;
+                let value = self.expr(&synthetic, scope)?;
+                return Ok(vec![Stmt::AssignIndex {
+                    name: info.canonical,
+                    index,
+                    expr: value,
+                }]);
+            }
+        }
         let index = self.index_expr(name, info.len, index, scope)?;
         if self.is_u16_expr(expr, scope) {
             return Err(err(
@@ -6071,29 +6568,27 @@ impl Translator {
                  keep the value in a u16 variable",
             ));
         }
-        let value = self.expr(expr, scope)?;
+        // data[i] &= -1: a negative constant is a mask
+        // truncated to u8, like in a bitwise expression.
+        let value = match (aug_op, const_eval(expr)) {
+            (
+                Some(PyBinOp::BitAnd | PyBinOp::BitOr | PyBinOp::BitXor),
+                Some(mask),
+            ) if mask < 0 => Expr::Lit(mask.rem_euclid(256) as u32),
+            _ => self.expr(expr, scope)?,
+        };
         match aug_op {
             None => Ok(vec![Stmt::AssignIndex {
                 name: info.canonical,
                 index,
                 expr: value,
             }]),
-            Some(PyBinOp::Add) => Ok(vec![Stmt::AugAssignIndex {
+            Some(op) => Ok(vec![Stmt::AugAssignIndex {
                 name: info.canonical,
                 index,
-                op: BinOp::Add,
+                op: map_binop(op),
                 expr: value,
             }]),
-            Some(PyBinOp::Sub) => Ok(vec![Stmt::AugAssignIndex {
-                name: info.canonical,
-                index,
-                op: BinOp::Sub,
-                expr: value,
-            }]),
-            Some(_) => Err(err(
-                line,
-                "only += and -= are supported on list elements                  (data[i] += 1); write data[i] = data[i] * 3 style                  expressions out in full",
-            )),
         }
     }
 
@@ -6317,7 +6812,10 @@ impl Translator {
         // a u8 target rejects a u16 value.
         let target16 = scope.params16.contains(name)
             || (!scope.params.contains(name) && self.vars16.contains(name));
-        if !target16 && self.is_u16_expr(expr, scope) {
+        if !target16
+            && !matches!(op, PyBinOp::Shl | PyBinOp::Shr)
+            && self.is_u16_expr(expr, scope)
+        {
             return Err(err(
                 line,
                 format!(
@@ -8864,10 +9362,14 @@ fn expr_is_u16_shape(expr: &PyExpr) -> bool {
             PyExprKind::Attr(_, method) => method == "read_u16",
             _ => false,
         },
-        PyExprKind::Bin(left, _, right) => {
-            expr_is_u16_shape(left) || expr_is_u16_shape(right)
+        PyExprKind::Bin(left, op, right) => {
+            expr_is_u16_shape(left)
+                || (!matches!(op, PyBinOp::Shl | PyBinOp::Shr | PyBinOp::Pow)
+                    && expr_is_u16_shape(right))
         }
-        PyExprKind::Neg(inner) => expr_is_u16_shape(inner),
+        PyExprKind::Neg(inner) | PyExprKind::Invert(inner) => {
+            expr_is_u16_shape(inner)
+        }
         _ => false,
     }
 }
@@ -10450,11 +10952,14 @@ fn expr_u16_known(
     }
     match &expr.kind {
         PyExprKind::Name(name) => known.contains(name),
-        PyExprKind::Bin(left, _, right) => {
+        PyExprKind::Bin(left, op, right) => {
             expr_u16_known(left, known, fn_return16)
-                || expr_u16_known(right, known, fn_return16)
+                || (!matches!(op, PyBinOp::Shl | PyBinOp::Shr | PyBinOp::Pow)
+                    && expr_u16_known(right, known, fn_return16))
         }
-        PyExprKind::Neg(inner) => expr_u16_known(inner, known, fn_return16),
+        PyExprKind::Neg(inner) | PyExprKind::Invert(inner) => {
+            expr_u16_known(inner, known, fn_return16)
+        }
         PyExprKind::Call { func, .. } => match &func.kind {
             PyExprKind::Name(name) => fn_return16.contains(name),
             _ => false,
