@@ -41,9 +41,9 @@ lexer -> parser -> AST -> codegen -> Intel HEX
 
 > Nota histórica: el proyecto nació como **pic-compiler**, con una
 > sintaxis propia estilo BDFD (`$funcion[campo;campo]`); esa sintaxis se
-> retiró y el proyecto se renombró a **micropyc** el 2026-12-24, para
-> enfocar el desarrollo solo en la sintaxis estilo MicroPython. (El
-> repositorio en GitHub aún se llama `pic-compiler`.)
+> retiró, el proyecto pasó a solo sintaxis estilo MicroPython y se
+> renombró a **micropyc** el 2026-12-24, incluido el repositorio en
+> GitHub.
 
 ## Cómo correrlo
 
