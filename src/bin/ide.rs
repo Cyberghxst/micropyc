@@ -7,9 +7,11 @@
 //!
 //! Endpoints:
 //!   GET  /              -> the IDE page
-//!   POST /compile       -> body is raw .pic source; JSON reply with
+//!   POST /compile       -> body is raw source (Python/MicroPython
+//!                          style or $function[...] style, detected
+//!                          from the content); JSON reply with
 //!                          {ok, asm, hex, words} or {ok:false, error}
-//!   GET  /files         -> JSON {files:[...]} listing ./proyectos/*.pic
+//!   GET  /files         -> JSON {files:[...]} listing ./proyectos/*.py|*.pic
 //!   GET  /file?name=x   -> contents of ./proyectos/x (text/plain)
 //!   POST /file?name=x   -> body is source; writes ./proyectos/x
 //!   anything else       -> 404
@@ -30,11 +32,15 @@ use std::time::Duration;
 const ADDR: &str = "127.0.0.1:7878";
 /// User programs, relative to the server's working directory.
 const PROJECTS_DIR: &str = "proyectos";
-/// Refuse absurd bodies; a .pic program is a few KB at most.
+/// Refuse absurd bodies; a program is a few KB at most.
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_HEADER: usize = 64 * 1024;
 
 const IDE_HTML: &str = include_str!("../../assets/ide.html");
+const EXAMPLE_BLINK_PY: &str = include_str!("../../examples/blink.py");
+const EXAMPLE_BUTTON_PY: &str = include_str!("../../examples/button.py");
+const EXAMPLE_COUNTER_PY: &str = include_str!("../../examples/counter.py");
+const EXAMPLE_FUNCIONES_PY: &str = include_str!("../../examples/funciones.py");
 const EXAMPLE_BLINK: &str = include_str!("../../examples/blink.pic");
 const EXAMPLE_COUNTER: &str = include_str!("../../examples/counter.pic");
 const EXAMPLE_SEQUENCE: &str = include_str!("../../examples/sequence.pic");
@@ -78,7 +84,13 @@ fn main() {
 /// The IDE page with the example sources injected as a JSON object.
 fn ide_page() -> String {
     let examples = format!(
-        "{{\"blink\":{},\"counter\":{},\"sequence\":{},\"button\":{},\"for\":{},\"funciones\":{}}}",
+        "{{\"blink.py\":{},\"button.py\":{},\"counter.py\":{},\"funciones.py\":{},\
+         \"blink.pic\":{},\"counter.pic\":{},\"sequence.pic\":{},\"button.pic\":{},\
+         \"for.pic\":{},\"funciones.pic\":{}}}",
+        json_string(EXAMPLE_BLINK_PY),
+        json_string(EXAMPLE_BUTTON_PY),
+        json_string(EXAMPLE_COUNTER_PY),
+        json_string(EXAMPLE_FUNCIONES_PY),
         json_string(EXAMPLE_BLINK),
         json_string(EXAMPLE_COUNTER),
         json_string(EXAMPLE_SEQUENCE),
@@ -114,12 +126,13 @@ fn json_error(message: &str) -> String {
 }
 
 /// Strict filename check for ./proyectos/: only [A-Za-z0-9._-]+ ending
-/// in `.pic`, no path separators, no leading dot, no `..` anywhere.
-/// Anything else is rejected, so a name can never escape the folder.
+/// in `.py` or `.pic`, no path separators, no leading dot, no `..`
+/// anywhere. Anything else is rejected, so a name can never escape
+/// the folder.
 fn valid_filename(name: &str) -> bool {
     !name.is_empty()
-        && name.len() > ".pic".len()
-        && name.ends_with(".pic")
+        && name.len() > ".py".len()
+        && (name.ends_with(".py") || name.ends_with(".pic"))
         && !name.starts_with('.')
         && !name.contains("..")
         && name
@@ -165,7 +178,7 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<String> {
     })
 }
 
-/// Sorted names of the *.pic files in ./proyectos/ (empty if the
+/// Sorted names of the *.py/*.pic files in ./proyectos/ (empty if the
 /// folder is missing or unreadable).
 fn list_project_files() -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -401,8 +414,11 @@ mod tests {
     }
 
     #[test]
-    fn valid_filename_accepts_plain_pic_names() {
-        for name in ["a.pic", "blink.pic", "mi-programa_2.pic", "A1.B2.pic"] {
+    fn valid_filename_accepts_plain_program_names() {
+        for name in [
+            "a.pic", "blink.pic", "mi-programa_2.pic", "A1.B2.pic",
+            "a.py", "blink.py", "mi-programa_2.py",
+        ] {
             assert!(valid_filename(name), "{name} should be valid");
         }
     }
@@ -421,6 +437,8 @@ mod tests {
             "sin-extension",
             "programa.txt",
             "programa.PIC",
+            "programa.PY",
+            ".py",
             "con espacios.pic",
             "con%20espacios.pic",
             "ñandú.pic",
@@ -450,7 +468,9 @@ mod tests {
     fn ide_page_embeds_examples() {
         let page = ide_page();
         assert!(!page.contains("__EXAMPLES_JSON__"));
-        assert!(page.contains("$pinMode[RB0;output]")); // blink
+        assert!(page.contains("from machine import Pin")); // blink.py
+        assert!(page.contains("def parpadeo(veces):")); // funciones.py
+        assert!(page.contains("$pinMode[RB0;output]")); // blink.pic
         assert!(page.contains("$while[$get[x]<10;")); // counter
         assert!(page.contains("$getPin[RB1]==1")); // button
         assert!(page.contains("$for[i;0;5;")); // for

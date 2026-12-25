@@ -1,5 +1,12 @@
-//! pic-compiler: a tiny language that compiles to PIC16F877A
-//! machine code, with the assembler/encoder built in.
+//! pic-compiler: compiles to PIC16F877A machine code, with the
+//! assembler/encoder built in. Two frontends share one backend:
+//!
+//! - Python / MicroPython style (`.py`): `from machine import Pin`,
+//!   `led.on()`, `time.sleep(0.5)` — see [`python`]. This is the
+//!   main syntax; it compiles to a .hex, it does not run an
+//!   interpreter on the PIC.
+//! - The original BDFD-style `$function[field;field]` language
+//!   (`.pic`), still fully supported.
 //!
 //! Pipeline: lexer -> parser -> AST -> codegen -> Intel HEX.
 //! No external tools (no gpasm, no SDCC) are needed at any step.
@@ -10,6 +17,7 @@ pub mod codegen;
 pub mod hex;
 pub mod lexer;
 pub mod parser;
+pub mod python;
 
 /// Configuration word for the PIC16F877A, written at word address
 /// 0x2007 in the .hex file.
@@ -44,10 +52,54 @@ impl Compiled {
     }
 }
 
-/// Compile `.pic` source text into assembly listing + Intel HEX.
-pub fn compile(source: &str) -> Result<Compiled, String> {
-    let tokens = lexer::lex(source)?;
-    let program = parser::parse(tokens)?;
+/// Which frontend a source file uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Syntax {
+    /// Python / MicroPython style (`.py`).
+    Python,
+    /// BDFD-style `$function[field;field]` (`.pic`).
+    Pic,
+}
+
+/// Guess the syntax of a source text, for callers without a filename
+/// (the IDE). The CLI does not guess: it uses the file extension.
+///
+/// Rule: a `$name[` call anywhere means `.pic` — the Python lexer
+/// rejects `$`, so that marker is unambiguous. Everything else is
+/// Python, the main syntax (imports, `Pin(`, `def ...:`, ... all
+/// land there). A file that mixes both is rejected by whichever
+/// frontend runs, with a line number.
+pub fn detect_syntax(source: &str) -> Syntax {
+    for raw_line in source.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'$'
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                && line[i..].contains('[')
+            {
+                return Syntax::Pic;
+            }
+        }
+    }
+    Syntax::Python
+}
+
+/// Compile source text with an explicit syntax into assembly
+/// listing + Intel HEX.
+pub fn compile_with_syntax(source: &str, syntax: Syntax) -> Result<Compiled, String> {
+    let program = match syntax {
+        Syntax::Python => python::parse_python(source)?,
+        Syntax::Pic => {
+            let tokens = lexer::lex(source)?;
+            parser::parse(tokens)?
+        }
+    };
     let assembler = codegen::generate(&program)?;
     let words = assembler.resolve()?;
 
@@ -64,10 +116,26 @@ pub fn compile(source: &str) -> Result<Compiled, String> {
     Ok(Compiled { asm, hex, words })
 }
 
-/// Compile `.pic` source text held in memory (used by the IDE server,
-/// which receives code over HTTP instead of from a file). Same pipeline
-/// and same errors as [`compile`]; the result carries the `.asm` text,
-/// the `.hex` text, and the program words (see [`Compiled::word_count`]).
+/// Compile Python / MicroPython-style source (`.py`).
+pub fn compile_python(source: &str) -> Result<Compiled, String> {
+    compile_with_syntax(source, Syntax::Python)
+}
+
+/// Compile BDFD-style `$function[...]` source (`.pic`).
+pub fn compile_pic(source: &str) -> Result<Compiled, String> {
+    compile_with_syntax(source, Syntax::Pic)
+}
+
+/// Compile source text, detecting the syntax with [`detect_syntax`].
+pub fn compile(source: &str) -> Result<Compiled, String> {
+    compile_with_syntax(source, detect_syntax(source))
+}
+
+/// Compile source text held in memory (used by the IDE server, which
+/// receives code over HTTP instead of from a file, so the syntax is
+/// detected from the content). Same pipeline and same errors as
+/// [`compile`]; the result carries the `.asm` text, the `.hex`
+/// text, and the program words (see [`Compiled::word_count`]).
 pub fn compile_source(source: &str) -> Result<Compiled, String> {
     compile(source)
 }
