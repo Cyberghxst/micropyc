@@ -38,6 +38,7 @@ fn python_examples_compile() {
         ("for.py", include_str!("../examples/for.py")),
         ("funciones.py", include_str!("../examples/funciones.py")),
         ("busqueda.py", include_str!("../examples/busqueda.py")),
+        ("sensor.py", include_str!("../examples/sensor.py")),
     ] {
         let compiled = compile(source)
             .unwrap_or_else(|e| panic!("{name} should compile: {e}"));
@@ -65,7 +66,7 @@ fn dollar_syntax_is_rejected_with_a_clear_error() {
 #[test]
 fn imports_are_validated() {
     assert!(err("import os\n").contains("only"));
-    assert!(err("from machine import ADC\n").contains("only provides Pin"));
+    assert!(err("from machine import PWM\n").contains("only provides Pin and ADC"));
     assert!(err("from time import ticks_ms\n").contains("only provides"));
     assert!(err("import time as t\n").contains("aliases"));
     // Use without import points at the missing import.
@@ -421,4 +422,193 @@ fn reserved_names_cannot_be_redefined() {
     assert!(err("def print(x):\n    pass\n").contains("built-in"));
     assert!(err("__py_sleep_i = 0\n").contains("reserved"));
     assert!(err("class Led:\n    pass\n").contains("not supported"));
+}
+
+
+#[test]
+fn adc_spec_example_compiles() {
+    // The exact shape Jeff asked for.
+    let source = concat!(
+        "from machine import ADC, Pin\nimport time\n\n",
+        "sensor = ADC(Pin(\"RA0\"))\nled = Pin(\"RB0\", Pin.OUT)\n\n",
+        "while True:\n    valor = sensor.read()\n",
+        "    if valor > 128:\n        led.on()\n    else:\n",
+        "        led.off()\n    time.sleep_ms(100)\n"
+    );
+    let compiled = ok(source);
+    // One-time setup: PCFG=1110 leaves only AN0 analog.
+    assert_eq!(compiled.asm.matches("MOVWF ADCON1").count(), 1, "{}", compiled.asm);
+    assert!(compiled.asm.contains("PCFG=1110 (AN0 analog"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("BSF TRISA,0"), "{}", compiled.asm);
+    // Per-read: channel select, acquisition, GO, poll, ADRESH.
+    assert!(compiled.asm.contains("ADCON0: AN0 (RA0), Fosc/8, ADON=1"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("acquisition ~20 us"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("BSF ADCON0,GO/DONE"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("BTFSC ADCON0,GO/DONE"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("MOVF ADRESH,W"), "{}", compiled.asm);
+    // Programs without ADC get no setup at all.
+    let blink = ok(include_str!("../examples/blink.py"));
+    assert!(!blink.asm.contains("ADCON"), "{}", blink.asm);
+}
+
+#[test]
+fn adc_channel_selection_per_pin() {
+    // AN0-AN7 = RA0 RA1 RA2 RA3 RA5 RE0 RE1 RE2; ADCON0 carries
+    // ADCS=01 (Fosc/8), CHS=channel, ADON=1.
+    for (pin, channel, tris) in [
+        ("RA0", 0, "BSF TRISA,0"),
+        ("RA1", 1, "BSF TRISA,1"),
+        ("RA2", 2, "BSF TRISA,2"),
+        ("RA3", 3, "BSF TRISA,3"),
+        ("RA5", 4, "BSF TRISA,5"),
+        ("RE0", 5, "BSF TRISE,0"),
+        ("RE1", 6, "BSF TRISE,1"),
+        ("RE2", 7, "BSF TRISE,2"),
+    ] {
+        let compiled = ok(&format!(
+            "from machine import ADC, Pin\nsensor = ADC(Pin(\"{pin}\"))\nx = sensor.read()\n"
+        ));
+        let adcon0 = 0x41u8 | (channel << 3);
+        assert!(
+            compiled.asm.contains(&format!("MOVLW 0x{adcon0:02X} ; ADCON0: AN{channel} ({pin})")),
+            "{pin}: {}",
+            compiled.asm
+        );
+        assert!(compiled.asm.contains(tris), "{pin}: {}", compiled.asm);
+    }
+    // Alternative forms: ADC("RA0"), Pin.IN inside, machine.ADC,
+    // alias, and a direct constructor read.
+    ok("from machine import ADC\nsensor = ADC(\"RA0\")\nx = sensor.read()\n");
+    ok("from machine import ADC, Pin\nsensor = ADC(Pin(\"RA0\", Pin.IN))\nx = sensor.read()\n");
+    ok("import machine\nsensor = machine.ADC(machine.Pin(\"RE1\"))\nx = sensor.read()\n");
+    ok("from machine import ADC, Pin\nsensor = ADC(Pin(\"RA0\"))\notro = sensor\nx = otro.read()\n");
+    ok("from machine import ADC, Pin\nx = ADC(Pin(\"RA0\")).read()\n");
+}
+
+#[test]
+fn adc_setup_once_and_pcfg_choice() {
+    // Two ADCs, two channels: one setup, channel switched per read.
+    // RA0+RE2 forces PCFG=0000 (all eight analog, Vref=VDD/VSS).
+    let compiled = ok(concat!(
+        "from machine import ADC, Pin\n",
+        "a = ADC(Pin(\"RA0\"))\nb = ADC(Pin(\"RE2\"))\n",
+        "x = a.read()\ny = b.read()\nz = a.read()\n"
+    ));
+    assert_eq!(compiled.asm.matches("MOVWF ADCON1").count(), 1, "{}", compiled.asm);
+    assert!(compiled.asm.contains("PCFG=0000"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("BSF TRISA,0"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("BSF TRISE,2"), "{}", compiled.asm);
+    assert_eq!(compiled.asm.matches("AN0 (RA0)").count(), 2, "{}", compiled.asm);
+    assert_eq!(compiled.asm.matches("AN7 (RE2)").count(), 1, "{}", compiled.asm);
+    // PCFG keeps as few unused pins analog as hardware allows:
+    // RA0+RA1 -> 0100 (AN0/AN1/AN3), RE0 alone -> 1001 (AN0-AN5),
+    // RA5+RE0 -> 1001, RA0 alone -> 1110 (only AN0).
+    let pcfg = |pins: &[&str]| {
+        let mut src = String::from("from machine import ADC, Pin\n");
+        for (i, pin) in pins.iter().enumerate() {
+            src += &format!("s{i} = ADC(Pin(\"{pin}\"))\nx{i} = s{i}.read()\n");
+        }
+        let compiled = ok(&src);
+        compiled
+            .asm
+            .split("PCFG=")
+            .nth(1)
+            .unwrap()
+            .chars()
+            .take(4)
+            .collect::<String>()
+    };
+    assert_eq!(pcfg(&["RA0"]), "1110");
+    assert_eq!(pcfg(&["RA0", "RA1"]), "0100");
+    assert_eq!(pcfg(&["RE0"]), "1001");
+    assert_eq!(pcfg(&["RA5", "RE0"]), "1001");
+    assert_eq!(pcfg(&["RA2"]), "0010");
+    assert_eq!(pcfg(&["RE1"]), "0000");
+}
+
+#[test]
+fn adc_read_in_conditions_and_expressions() {
+    ok(concat!(
+        "from machine import ADC, Pin\nsensor = ADC(Pin(\"RA0\"))\n",
+        "if sensor.read() > 128:\n    x = 1\n"
+    ));
+    ok(concat!(
+        "from machine import ADC, Pin\nsensor = ADC(Pin(\"RA0\"))\n",
+        "x = sensor.read() + 1\ny = sensor.read() - x\n"
+    ));
+    ok(concat!(
+        "from machine import ADC, Pin\nsensor = ADC(Pin(\"RA0\"))\n",
+        "while sensor.read() < 10:\n    pass\n"
+    ));
+    ok(concat!(
+        "from machine import ADC, Pin\nsensor = ADC(Pin(\"RA0\"))\n",
+        "def lee():\n    return sensor.read()\nx = lee()\n"
+    ));
+    // ADC created inside a function still gets the main setup.
+    let compiled = ok(concat!(
+        "from machine import ADC, Pin\n",
+        "def lee():\n    s = ADC(Pin(\"RA1\"))\n    return s.read()\nx = lee()\n"
+    ));
+    assert_eq!(compiled.asm.matches("MOVWF ADCON1").count(), 1, "{}", compiled.asm);
+    // Discarded read still converts.
+    ok("from machine import ADC, Pin\nsensor = ADC(Pin(\"RA0\"))\nsensor.read()\n");
+}
+
+#[test]
+fn adc_errors_are_clear() {
+    // Non-analog pins list the valid ones, with line numbers.
+    let e = err("from machine import ADC, Pin\nsensor = ADC(Pin(\"RB0\"))\n");
+    assert!(e.contains("line 2") && e.contains("not an analog input"), "{e}");
+    assert!(e.contains("RA0") && e.contains("RE2"), "{e}");
+    assert!(err("from machine import ADC, Pin\ns = ADC(Pin(\"RA4\"))\n")
+        .contains("RA4 has no ADC channel"));
+    assert!(err("from machine import ADC, Pin\ns = ADC(Pin(\"ra0\"))\n")
+        .contains("not an analog input"));
+    // Missing import points at the import to add.
+    let e = err("sensor = ADC(Pin(\"RA0\"))\n");
+    assert!(e.contains("from machine import ADC"), "{e}");
+    let e = err("sensor = machine.ADC(machine.Pin(\"RA0\"))\n");
+    assert!(e.contains("import machine"), "{e}");
+    // read_u16 does not exist in a u8 world; unknown methods list read.
+    let e = err("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\"))\nx = s.read_u16()\n");
+    assert!(e.contains("read_u16") && e.contains(".read()"), "{e}");
+    assert!(err("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\"))\nx = s.value()\n")
+        .contains("unknown ADC method"));
+    assert!(err("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\"))\nx = s.read(1)\n")
+        .contains("takes no arguments"));
+    // A digital mode inside ADC is rejected; so is a bare ADC
+    // constructor without assignment.
+    assert!(err("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\", Pin.OUT))\n")
+        .contains("analog input"));
+    assert!(err("from machine import ADC, Pin\nADC(Pin(\"RA0\"))\n")
+        .contains("assign the ADC"));
+    // Name conflicts: pin vs ADC, ADC as value, ADC reassigned.
+    assert!(err(&format!(
+        "{HEADER}led = Pin(\"RB0\", Pin.OUT)\nled = ADC(Pin(\"RA0\"))\n"
+    ))
+    .contains("already a pin"));
+    assert!(err("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\"))\ns = Pin(\"RB0\", Pin.OUT)\n")
+        .contains("already an ADC"));
+    // Same physical pin digital + analog: the digital side is
+    // rejected and pointed at ADC. (HEADER only imports Pin, so
+    // import ADC explicitly here.)
+    let e = err(concat!(
+        "from machine import ADC, Pin\n",
+        "sensor = ADC(Pin(\"RA0\"))\nled = Pin(\"RA0\", Pin.OUT)\n"
+    ));
+    assert!(e.contains("ADC(Pin"), "{e}");
+    assert!(err("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\"))\nx = s + 1\n")
+        .contains("s.read()"));
+    assert!(err("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\"))\ns = 5\n")
+        .contains("is an ADC"));
+    assert!(err("ADC = 5\n").contains("built-in"));
+}
+
+#[test]
+fn sensor_example_word_count_is_stable() {
+    // ADC + LED bar example: 100 words, only AN0 analog.
+    let compiled = ok(include_str!("../examples/sensor.py"));
+    assert_eq!(compiled.word_count(), 100);
+    assert!(compiled.asm.contains("PCFG=1110"), "{}", compiled.asm);
+    assert!(compiled.asm.contains("MOVF ADRESH,W"), "{}", compiled.asm);
 }

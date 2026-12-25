@@ -81,8 +81,9 @@ boton = Pin("RB1", Pin.IN)
 ```
 
 - El nombre del pin es un string: `"RB0"`–`"RB7"`, `"RC0"`–`"RC7"`,
-  `"RD0"`–`"RD7"`. PORTA y PORTE no están todavía: van ligados al ADC
-  y al puerto esclavo paralelo, y necesitan configuración extra.
+  `"RD0"`–`"RD7"`. PORTA y PORTE no son digitales aquí: son las
+  entradas del ADC (ver la sección siguiente), y pedirlos como
+  `Pin` es error que te apunta a `ADC(...)`.
   Ojo: en el 16F877A varios pines de PORTC comparten función con
   periféricos (USART en RC6/RC7, I2C en RC3/RC4, etc.); como E/S
   digital simple funcionan mientras no actives esos periféricos.
@@ -96,6 +97,68 @@ boton = Pin("RB1", Pin.IN)
 - Sin `pull=Pin.PULL_UP`: usa resistencia externa pull-up/pull-down,
   como en el hardware clásico. Un pin de entrada sin resistencia
   queda flotando y lee valores al azar.
+
+### Sensores analógicos: `machine.ADC`
+
+```python
+from machine import ADC, Pin
+import time
+
+sensor = ADC(Pin("RA0"))     # forma canónica MicroPython
+led = Pin("RB0", Pin.OUT)
+
+while True:
+    valor = sensor.read()    # 0..255
+    if valor > 128:
+        led.on()
+    else:
+        led.off()
+    time.sleep_ms(100)
+```
+
+- `sensor.read()` hace una conversión y regresa un `u8` de **0 a
+  255** (0 = 0 V, 255 = VDD): son los 8 bits altos del ADC de
+  10 bits, justificado a la izquierda en `ADRESH`. Se usa como
+  cualquier valor: en asignaciones, expresiones y condiciones
+  (`if sensor.read() > 128:`). No hay `read_u16()`: las variables
+  son `u8`. También se vale `ADC("RA0")` sin el `Pin(...)` de
+  adentro, aliasar (`otro = sensor`) y crear varios ADC en canales
+  distintos: cada `read()` selecciona su canal.
+- Los 8 canales del 16F877A:
+
+  | Canal | Pin | Canal | Pin |
+  |---|---|---|---|
+  | AN0 | RA0 | AN4 | RA5 |
+  | AN1 | RA1 | AN5 | RE0 |
+  | AN2 | RA2 | AN6 | RE1 |
+  | AN3 | RA3 | AN7 | RE2 |
+
+  Ojo: **RA4 no tiene canal ADC**. Pedir un pin no analógico
+  (`ADC(Pin("RB0"))`) es error con línea que lista los válidos, y
+  usar el mismo nombre para un `Pin` digital y un `ADC` también.
+- La configuración se emite **una sola vez** al inicio del programa,
+  aunque haya varios ADC: `ADCON1` con `ADFM=0` (izquierda) y el
+  `PCFG` que deja analógicos los canales que usas con referencia
+  **Vref = VDD/VSS**, los `TRIS` de esos pines como entrada, y
+  `ADON=1`. Cada lectura selecciona el canal en `ADCON0`, espera
+  ~20 µs de adquisición, pone `GO/DONE` y espera a que el hardware
+  lo limpie. El reloj de conversión es **Fosc/8** (a 4 MHz,
+  TAD = 2 µs, dentro de la especificación).
+- **Compromiso del hardware (PCFG):** el 16F877A no deja elegir
+  pines analógicos uno por uno; solo hay unas cuantas combinaciones
+  fijas. micropyc elige la que deja analógicos tus canales y la
+  menor cantidad de pines extra, pero a veces quedan analógicos
+  pines que no lees: por ejemplo, leer solo RA1 deja también RA0 y
+  RA3 analógicos, y leer cualquier pin de PORTE (RE0–RE2) junto
+  con otros puede dejar **los ocho** analógicos. Esos pines extra
+  no sirven como digitales en ese programa (de todos modos PORTA y
+  PORTE no son digitales en micropyc) y su lectura digital sería
+  0. El `.asm` generado dice qué quedó analógico:
+  `PCFG=1110 (AN0 analog, Vref=VDD/VSS)`.
+- La impedancia de la fuente importa, como en el hardware clásico:
+  un potenciómetro de 10 kΩ o menos va bien; una fuente de alta
+  impedancia carga mal el sample-and-hold en los ~20 µs de
+  adquisición y la lectura sale baja o inestable.
 
 ### Tiempo: `time.sleep`
 
@@ -193,7 +256,7 @@ for i in range(1, 5):     # 1, 2, 3, 4
   existente la modifica. Solo los parámetros son privados. Si un
   lazo principal llama a una función, no reutilices el nombre de su
   contador dentro de la función.
-- Imports: solo `machine` (con `Pin`) y `time` (con `sleep`,
+- Imports: solo `machine` (con `Pin` y `ADC`) y `time` (con `sleep`,
   `sleep_ms`, `sleep_us`), en el nivel superior. Otro módulo es
   error claro. Sin alias (`import time as t` no se vale).
 
@@ -210,6 +273,8 @@ import que no existe, etc.
 | `boton = Pin("RB1", Pin.IN)` | idem con `BSF TRISB,1` |
 | `led.on()` / `led.off()` | `BSF PORTB,0` / `BCF PORTB,0` |
 | `boton.value()` | `MOVLW 0` / `BTFSC PORTB,1` / `MOVLW 1` |
+| `sensor = ADC(Pin("RA0"))` | setup único al inicio: `ADCON1` (PCFG) + `TRISA,0` entrada + `ADON=1` |
+| `sensor.read()` | `ADCON0` con canal + espera ~20 µs + `GO/DONE` + polling + `MOVF ADRESH,W` |
 | `led.value(x)` | comparación + `BSF`/`BCF` |
 | `time.sleep(0.5)` | `MOVLW 250` + `CALL __delay_ms`, dos veces |
 | `time.sleep_ms(x)` | lazo `for` oculto con delay de 1 ms por vuelta |
@@ -238,6 +303,9 @@ import que no existe, etc.
 - `examples/busqueda.py` — espera el botón con límite de tiempo:
   `break` al presionarlo, `continue` salta dos vueltas y
   condiciones con `and`/`or` (92 palabras).
+- `examples/sensor.py` — potenciómetro o LDR en RA0 con
+  `ADC(Pin("RA0"))`: barra de 4 LEDs en RB0–RB3 según el valor
+  leído (100 palabras).
 
 ## El IDE
 
@@ -257,11 +325,11 @@ Lo que trae la página (tema oscuro, todo incrustado en el binario, sin
 CDN):
 
 - Editor con números de línea y resaltado de sintaxis Python:
-  palabras clave (`def`, `while`, `Pin`, `time`...), strings,
+  palabras clave (`def`, `while`, `Pin`, `ADC`, `time`...), strings,
   comentarios `#`, números y pines `RB0`–`RD7`. `Tab` inserta 4
   espacios.
 - Selector de ejemplos: blink, button, counter, sequence, for,
-  funciones y busqueda, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
+  funciones, busqueda y sensor, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
   cargarlos el archivo queda como «blink.py (ejemplo)» y **Guardar**
   te pide un nombre, para guardar tu copia sin tocar el ejemplo.
 - **Compilar** (o `Ctrl+Enter`) compila el código Python. Muestra el
@@ -334,7 +402,10 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
   `print`, ni clases propias, listas, dicts, strings (salvo el nombre
   del pin) ni floats (salvo en `time.sleep`). Es un subconjunto de
   Python con forma de MicroPython que compila a `.hex`.
-- Solo `u8`, puertos B, C y D (sin A/E todavía) y sin interrupciones.
+- Solo `u8`; digital solo en puertos B, C y D (A/E son las entradas
+  ADC, con la salvedad del PCFG de arriba) y sin interrupciones.
+  El ADC regresa 0–255 (sin `read_u16`) y su referencia es siempre
+  VDD/VSS, sin voltaje de referencia externo.
   Los `for` se anidan hasta 8 niveles en el código principal y 4
   dentro de una función.
 - Multiplicación solo por constante chica (0–16) sobre una variable;
@@ -357,18 +428,18 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
 
 ## Ejercicios siguientes sugeridos
 
-1. **ADC**: leer sensores analógicos (`ADC("RA0")`, `read()` de
-   0 a 255). Abre los puertos A/E y el salto de prender LEDs a
-   medir el mundo.
-2. **PWM**: velocidad de motor DC o posición de servo con el
+1. **PWM**: velocidad de motor DC o posición de servo con el
    módulo CCP (`PWM("RC2", ...)`).
-3. **UART / `print` por serial**: que el PIC hable por el puerto
+2. **UART / `print` por serial**: que el PIC hable por el puerto
    serie para depurar valores sin mirar LEDs.
-4. **Multiplicación completa** `x * y` por sumas repetidas en una
+3. **Multiplicación completa** `x * y` por sumas repetidas en una
    subrutina del compilador, para sentir por qué los PIC chicos no
    traen instrucción de multiplicar.
-5. ~~**Ponerle nombre** al proyecto y al IDE~~ — hecho el 2026-12-24:
+4. ~~**Ponerle nombre** al proyecto y al IDE~~ — hecho el 2026-12-24:
    **micropyc** y **micropyc-ide**.
-6. ~~**`break`/`continue` y `and`/`or`**~~ — hecho el 2026-12-24:
+5. ~~**`break`/`continue` y `and`/`or`**~~ — hecho el 2026-12-24:
    cortocircuito real en el código generado y `continue` en `for`
    incrementando el contador antes de reevaluar.
+6. ~~**ADC**: leer sensores analógicos~~ — hecho el 2026-12-24:
+   `ADC(Pin("RA0"))`, `read()` de 0 a 255, setup único con PCFG
+   según los canales usados y ejemplo `sensor.py`.

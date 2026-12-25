@@ -5,6 +5,11 @@
 //!   0x06 PORTB    (TRISB is 0x86: same f = 0x06 with RP0 = 1)
 //!   0x07 PORTC    (TRISC is 0x87: same f = 0x07 with RP0 = 1)
 //!   0x08 PORTD    (TRISD is 0x88: same f = 0x08 with RP0 = 1)
+//!   0x1E ADRESH   ADC result high byte (left-justified: top 8 bits)
+//!   0x1F ADCON0   ADC control 0 (ADCS1:0, CHS2:0, GO/DONE, ADON)
+//!                 ADCON1 is 0x9F: same f = 0x1F with RP0 = 1
+//!                 (ADFM, ADCS2, PCFG3:0). TRISA/TRISE are
+//!                 0x85/0x89: f = 0x05/0x09 with RP0 = 1.
 //!   0x20..=0x5F   user variables, function parameters and the
 //!                 scratch blocks below, allocated in that order
 //!   0x60..=0x6E   main-code expression temporaries (__tmp0, ...)
@@ -40,6 +45,18 @@ const STATUS: u8 = 0x03;
 const RP0: u8 = 5;
 const Z_FLAG: u8 = 2;
 const C_FLAG: u8 = 0;
+
+// ADC registers (bank 0 f; ADCON1/TRISA/TRISE share the f with
+// RP0 = 1, exactly like TRISB).
+const ADRESH: u8 = 0x1E;
+const ADCON0: u8 = 0x1F; // ADCON1 = 0x9F in bank 1
+const GO_DONE: u8 = 2; // ADCON0 bit 2
+/// ADCON0 template for one conversion: ADCS1:ADCS0 = 01 selects
+/// Fosc/8 (with ADCS2 = 0 in ADCON1), so at 4 MHz TAD = 2 us,
+/// inside the datasheet window; ADON = 1. The channel goes into
+/// CHS2:CHS0 (bits 5-3) and GO/DONE is set separately, after the
+/// acquisition delay.
+const ADCON0_BASE: u8 = 0b0100_0001;
 
 const FIRST_VAR: u8 = 0x20;
 const LAST_VAR: u8 = 0x5F;
@@ -269,6 +286,7 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
                 }
             }
             Stmt::Assign { expr, .. } => in_expr(expr, out),
+            Stmt::Discard(expr) => in_expr(expr, out),
             Stmt::If { cond, then, els } => {
                 in_cond(cond, out);
                 collect_calls(then, out);
@@ -547,6 +565,57 @@ impl Codegen {
                 }
                 Ok(())
             }
+            Stmt::AdcSetup { pcfg, pins, analog_mask } => {
+                // ADCON1 and TRISA/TRISE live in bank 1. ADCON1 gets
+                // ADFM = 0 (left justified, so ADRESH alone is the
+                // 0..=255 reading), ADCS2 = 0 (with ADCS1:0 = 01 in
+                // ADCON0 that is Fosc/8), and PCFG chosen by the
+                // frontend for the channels used, Vref = VDD/VSS.
+                let analog: Vec<String> = (0..8)
+                    .filter(|ch| analog_mask & (1 << ch) != 0)
+                    .map(|ch| format!("AN{ch}"))
+                    .collect();
+                self.asm.emit(
+                    "BSF STATUS,RP0 ; ADC setup (bank 1)".to_string(),
+                    asm::bsf(STATUS, RP0),
+                );
+                self.asm.emit(
+                    format!(
+                        "MOVLW 0x{pcfg:02X} ; ADCON1: ADFM=0, ADCS2=0, PCFG={pcfg:04b} \
+                         ({} analog, Vref=VDD/VSS)",
+                        analog.join("/")
+                    ),
+                    asm::movlw(*pcfg),
+                );
+                self.asm
+                    .emit("MOVWF ADCON1".to_string(), asm::movwf(ADCON0));
+                for pin in pins {
+                    self.asm.emit(
+                        format!(
+                            "BSF {},{} ; {} (AN{}) as input",
+                            pin.tris_name(),
+                            pin.bit,
+                            pin.name,
+                            pin.channel
+                        ),
+                        asm::bsf(pin.tris_f, pin.bit),
+                    );
+                }
+                self.asm
+                    .emit("BCF STATUS,RP0".to_string(), asm::bcf(STATUS, RP0));
+                // Turn the module on now; each read re-selects its
+                // channel in ADCON0 anyway.
+                self.asm.emit(
+                    format!(
+                        "MOVLW 0x{ADCON0_BASE:02X} ; ADCON0: Fosc/8, ADON=1"
+                    ),
+                    asm::movlw(ADCON0_BASE),
+                );
+                self.asm
+                    .emit("MOVWF ADCON0".to_string(), asm::movwf(ADCON0));
+                Ok(())
+            }
+            Stmt::Discard(expr) => self.expr(expr, 0),
             Stmt::If { cond, then, els } => {
                 let else_label = self.fresh_label("else");
                 let end_label = self.fresh_label("endif");
@@ -718,6 +787,58 @@ impl Codegen {
                     asm::btfsc(pin.port.addr(), pin.bit),
                 );
                 self.asm.emit("MOVLW 1".to_string(), asm::movlw(1));
+                Ok(())
+            }
+            Expr::AdcRead(pin) => {
+                // One conversion, result (0..=255) in W:
+                // select channel + ADON, wait for the sample-and-
+                // hold to charge (acquisition), set GO/DONE, poll
+                // until hardware clears it, read ADRESH.
+                let adcon0 = ADCON0_BASE | (pin.channel << 3);
+                self.asm.emit(
+                    format!(
+                        "MOVLW 0x{adcon0:02X} ; ADCON0: AN{} ({}), Fosc/8, ADON=1",
+                        pin.channel, pin.name
+                    ),
+                    asm::movlw(adcon0),
+                );
+                self.asm
+                    .emit("MOVWF ADCON0".to_string(), asm::movwf(ADCON0));
+                // Acquisition time: the datasheet wants roughly
+                // 20 us after selecting a channel before GO. At
+                // 4 MHz (1 us cycle) this 7-pass loop is ~21 us.
+                // It borrows the delay inner counter, which holds
+                // nothing between delays.
+                self.asm.emit(
+                    "MOVLW 7 ; acquisition ~20 us".to_string(),
+                    asm::movlw(7),
+                );
+                self.asm.emit(
+                    "MOVWF __adc_acq".to_string(),
+                    asm::movwf(DELAY_INNER),
+                );
+                let acq_label = self.fresh_label("adc_acq");
+                self.asm.label(&acq_label);
+                self.asm.emit(
+                    "DECFSZ __adc_acq,F".to_string(),
+                    asm::decfsz_f(DELAY_INNER),
+                );
+                self.asm.goto(&acq_label);
+                self.asm.emit(
+                    "BSF ADCON0,GO/DONE ; start conversion".to_string(),
+                    asm::bsf(ADCON0, GO_DONE),
+                );
+                let wait_label = self.fresh_label("adc_wait");
+                self.asm.label(&wait_label);
+                self.asm.emit(
+                    "BTFSC ADCON0,GO/DONE ; still converting?".to_string(),
+                    asm::btfsc(ADCON0, GO_DONE),
+                );
+                self.asm.goto(&wait_label);
+                self.asm.emit(
+                    "MOVF ADRESH,W ; 0..=255".to_string(),
+                    asm::movf_w(ADRESH),
+                );
                 Ok(())
             }
             Expr::Bin(left, op, right) => {

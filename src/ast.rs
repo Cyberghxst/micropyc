@@ -1,8 +1,9 @@
 //! Abstract syntax tree: what the parser produces and codegen walks.
 
 /// One of the digital ports the language can drive. PORTA/PORTE are
-/// left out on purpose: on the 16F877A they are tied to the ADC and
-/// the parallel slave port, so they need extra setup first.
+/// not digital here: on the 16F877A they are tied to the ADC (and
+/// the parallel slave port), so they are only reachable through
+/// [`AnalogPin`] / `machine.ADC`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Port {
     B,
@@ -60,12 +61,36 @@ impl Pin {
     }
 }
 
+/// An analog input pin of the 16F877A ADC: AN0-AN7 on
+/// RA0, RA1, RA2, RA3, RA5, RE0, RE1, RE2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalogPin {
+    /// ADC channel 0..=7 (the CHS bits in ADCON0).
+    pub channel: u8,
+    /// 7-bit file address of the TRIS register (TRISA = 0x05,
+    /// TRISE = 0x09; both reached with RP0 = 1).
+    pub tris_f: u8,
+    /// Bit of the pin inside PORTA/PORTE (and its TRIS).
+    pub bit: u8,
+    /// Source-level name, e.g. "RA0".
+    pub name: &'static str,
+}
+
+impl AnalogPin {
+    pub fn tris_name(self) -> &'static str {
+        if self.tris_f == 0x05 { "TRISA" } else { "TRISE" }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Lit(u32),
     Var(String),
     /// `boton.value()` — reads a pin as 0 or 1.
     PinRead(Pin),
+    /// `sensor.read()` — one ADC conversion, 0..=255 (the top
+    /// 8 bits of the 10-bit result, left-justified in ADRESH).
+    AdcRead(AnalogPin),
     Bin(Box<Expr>, BinOp, Box<Expr>),
     /// `doble(2)` as an expression: evaluates to the return
     /// value the function leaves in W.
@@ -119,6 +144,21 @@ pub enum Stmt {
     PinWrite { pin: Pin, value: u32 },
     /// `time.sleep_ms(500)`
     Delay { ms: u32 },
+    /// One-time ADC setup, emitted once at the start of main when
+    /// the program uses any `machine.ADC`: ADCON1 (ADFM = 0 left
+    /// justified, ADCS2 = 0, PCFG for the channels used with
+    /// Vref = VDD/VSS), TRIS bits of the used analog pins set to
+    /// input, and ADCON0 with ADON = 1. `analog_mask` bit n is set
+    /// when channel ANn ends up analog under the chosen PCFG
+    /// (which can include pins the program does not read).
+    AdcSetup {
+        pcfg: u8,
+        pins: Vec<AnalogPin>,
+        analog_mask: u8,
+    },
+    /// An expression evaluated for its side effect, value thrown
+    /// away (`sensor.read()` on its own line).
+    Discard(Expr),
     If {
         cond: Cond,
         then: Vec<Stmt>,

@@ -26,7 +26,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{BinOp, CmpOp, Cond, Expr, Function, Pin, Port, Program, Stmt};
+use crate::ast::{
+    AnalogPin, BinOp, CmpOp, Cond, Expr, Function, Pin, Port, Program, Stmt,
+};
 
 /// Parse Python-style source into the shared AST.
 pub fn parse_python(source: &str) -> Result<Program, String> {
@@ -1128,7 +1130,8 @@ impl Parser {
 /// Names the frontend reserves for built-ins; user code cannot
 /// declare variables or functions with them.
 const RESERVED: &[&str] = &[
-    "Pin", "machine", "time", "print", "range", "sleep", "sleep_ms", "sleep_us",
+    "Pin", "ADC", "machine", "time", "print", "range", "sleep", "sleep_ms",
+    "sleep_us",
 ];
 
 /// Longest literal sleep accepted, in milliseconds. The backend
@@ -1143,6 +1146,7 @@ const SLEEP_COUNTER: &str = "__py_sleep_i";
 #[derive(Debug, Clone, Default)]
 struct Imports {
     pin: bool,     // from machine import Pin
+    adc: bool,     // from machine import ADC
     machine: bool, // import machine
     time: bool,    // import time
     sleep: bool,   // from time import sleep
@@ -1163,7 +1167,7 @@ impl Imports {
                                 line,
                                 format!(
                                     "module '{other}' is not available; only \
-                                     'machine' (Pin) and 'time' (sleep) exist here"
+                                     'machine' (Pin, ADC) and 'time' (sleep) exist here"
                                 ),
                             ));
                         }
@@ -1173,15 +1177,18 @@ impl Imports {
             PyImport::Names { module, names } => match module.as_str() {
                 "machine" => {
                     for name in names {
-                        if name == "Pin" {
-                            self.pin = true;
-                        } else {
-                            return Err(err(
-                                line,
-                                format!(
-                                    "'machine' only provides Pin here, not '{name}'"
-                                ),
-                            ));
+                        match name.as_str() {
+                            "Pin" => self.pin = true,
+                            "ADC" => self.adc = true,
+                            _ => {
+                                return Err(err(
+                                    line,
+                                    format!(
+                                        "'machine' only provides Pin and ADC \
+                                         here, not '{name}'"
+                                    ),
+                                ));
+                            }
                         }
                     }
                 }
@@ -1238,6 +1245,11 @@ struct Scope {
 struct Translator {
     functions: HashMap<String, Vec<String>>, // name -> params
     pins: HashMap<String, (Pin, bool)>,      // name -> (pin, is_output)
+    adcs: HashMap<String, AnalogPin>,        // name -> analog pin
+    /// Every distinct analog channel the program reads, in first-
+    /// use order. Drives the one-time ADC setup (PCFG + TRIS)
+    /// inserted at the start of main after translation.
+    adc_channels: Vec<AnalogPin>,
     /// Variables whose slot exists already (a Let was emitted, or a
     /// `for` auto-declared the counter).
     declared: HashSet<String>,
@@ -1366,7 +1378,10 @@ impl Translator {
                 format!(
                     "'{attr}' needs a call here{}",
                     match &obj.kind {
-                        PyExprKind::Name(name) if self.pins.contains_key(name) => {
+                        PyExprKind::Name(name)
+                            if self.pins.contains_key(name)
+                                || self.adcs.contains_key(name) =>
+                        {
                             format!(" (did you mean {name}.{attr}()?)")
                         }
                         _ => String::new(),
@@ -1387,6 +1402,15 @@ impl Translator {
                 format!(
                     "pin '{name}' cannot be used as a value; \
                      read it with {name}.value()"
+                ),
+            ));
+        }
+        if self.adcs.contains_key(name) {
+            return Err(err(
+                line,
+                format!(
+                    "ADC '{name}' cannot be used as a value; \
+                     read it with {name}.read()"
                 ),
             ));
         }
@@ -1514,6 +1538,9 @@ impl Translator {
                 Err(self.builtin_call_error(name, line, true))
             }
             PyExprKind::Attr(obj, method) => {
+                if let Some(analog) = self.adc_target(obj, line)? {
+                    return self.adc_read_expr(analog, method, args, line);
+                }
                 if let Some((pin, _output)) = self.pin_target(obj, line)? {
                     if method == "value" && args.is_empty() {
                         return Ok(Expr::PinRead(pin));
@@ -1543,6 +1570,13 @@ impl Translator {
                         "assign the pin to a variable first: led = Pin(\"RB0\", Pin.OUT)",
                     ));
                 }
+                if self.is_adc_constructor(func) {
+                    return Err(err(
+                        line,
+                        "assign the ADC to a variable first: \
+                         sensor = ADC(Pin(\"RA0\"))",
+                    ));
+                }
                 Err(err(line, "this expression is not callable"))
             }
             _ => Err(err(line, "this expression is not callable")),
@@ -1568,6 +1602,14 @@ impl Translator {
             "Pin" => err(
                 line,
                 "assign the pin to a variable first: led = Pin(\"RB0\", Pin.OUT)",
+            ),
+            "ADC" if !self.imports.adc => err(
+                line,
+                "ADC is not imported; add 'from machine import ADC' at the top",
+            ),
+            "ADC" => err(
+                line,
+                "assign the ADC to a variable first: sensor = ADC(Pin(\"RA0\"))",
             ),
             "sleep" | "sleep_ms" | "sleep_us" if as_value => err(
                 line,
@@ -1595,6 +1637,48 @@ impl Translator {
                  .on(), .off(), .value(), .value(0|1), .toggle()"
             ),
         )
+    }
+
+    fn unknown_adc_method_error(&self, method: &str, line: usize) -> String {
+        if method == "read_u16" {
+            return err(
+                line,
+                "read_u16() is not supported: variables are u8 here, \
+                 so use .read() (0..=255)",
+            );
+        }
+        err(
+            line,
+            format!(
+                "unknown ADC method '.{method}()'; supported: .read() (0..=255)"
+            ),
+        )
+    }
+
+    /// `sensor.read()` as a value. The channel is registered for
+    /// the one-time setup here too, so a direct `ADC(...).read()`
+    /// with no named object still gets its PCFG/TRIS setup.
+    fn adc_read_expr(
+        &mut self,
+        analog: AnalogPin,
+        method: &str,
+        args: &[PyExpr],
+        line: usize,
+    ) -> Result<Expr, String> {
+        if method != "read" {
+            return Err(self.unknown_adc_method_error(method, line));
+        }
+        if !args.is_empty() {
+            return Err(err(line, ".read() takes no arguments"));
+        }
+        self.register_adc_channel(analog);
+        Ok(Expr::AdcRead(analog))
+    }
+
+    fn register_adc_channel(&mut self, analog: AnalogPin) {
+        if !self.adc_channels.iter().any(|p| p.channel == analog.channel) {
+            self.adc_channels.push(analog);
+        }
     }
 
     // -- conditions ---------------------------------------------------------
@@ -1694,6 +1778,17 @@ impl Translator {
         }
     }
 
+    fn is_adc_constructor(&self, func: &PyExpr) -> bool {
+        match &func.kind {
+            PyExprKind::Name(name) => name == "ADC",
+            PyExprKind::Attr(obj, attr) => {
+                attr == "ADC"
+                    && matches!(&obj.kind, PyExprKind::Name(name) if name == "machine")
+            }
+            _ => false,
+        }
+    }
+
     fn is_time_attr(&self, obj: &PyExpr, method: &str) -> bool {
         matches!(&obj.kind, PyExprKind::Name(name) if name == "time")
             && matches!(method, "sleep" | "sleep_ms" | "sleep_us")
@@ -1775,6 +1870,149 @@ impl Translator {
             _ => Ok(None),
         }
     }
+
+    /// Parse and validate `ADC(Pin("RA0"))` (canonical MicroPython
+    /// form) or `ADC("RA0")`. The inner Pin may carry Pin.IN; a
+    /// digital mode makes no sense for an analog input.
+    fn parse_adc_constructor(
+        &self,
+        args: &[PyExpr],
+        line: usize,
+        via_machine: bool,
+    ) -> Result<AnalogPin, String> {
+        if via_machine && !self.imports.machine {
+            return Err(err(
+                line,
+                "machine is not imported; add 'import machine' at the top",
+            ));
+        }
+        if !via_machine && !self.imports.adc {
+            return Err(err(
+                line,
+                "ADC is not imported; add 'from machine import ADC' at the top",
+            ));
+        }
+        if args.len() != 1 {
+            return Err(err(
+                line,
+                "ADC needs one analog pin: ADC(Pin(\"RA0\"))",
+            ));
+        }
+        let arg = &args[0];
+        match &arg.kind {
+            PyExprKind::Str(name) => parse_analog_pin_name(name, arg.line),
+            PyExprKind::Call { func, args: pin_args } if self.is_pin_constructor(func) => {
+                // The inner Pin is just a pin name here; it does not
+                // need its own import beyond ADC's, but if it is
+                // written machine.Pin the module import is checked
+                // by the ADC import above (same module).
+                if pin_args.is_empty() || pin_args.len() > 2 {
+                    return Err(err(
+                        arg.line,
+                        "ADC needs one analog pin: ADC(Pin(\"RA0\"))",
+                    ));
+                }
+                if pin_args.len() == 2 {
+                    let is_in = matches!(
+                        &pin_args[1].kind,
+                        PyExprKind::Attr(obj, mode)
+                            if (matches!(&obj.kind, PyExprKind::Name(n) if n == "Pin")
+                                || self.is_pin_constructor(obj))
+                                && mode == "IN"
+                    );
+                    if !is_in {
+                        return Err(err(
+                            pin_args[1].line,
+                            "an ADC pin is an analog input; write \
+                             ADC(Pin(\"RA0\")) or ADC(Pin(\"RA0\", Pin.IN))",
+                        ));
+                    }
+                }
+                match &pin_args[0].kind {
+                    PyExprKind::Str(name) => parse_analog_pin_name(name, pin_args[0].line),
+                    _ => Err(err(
+                        pin_args[0].line,
+                        "the pin name must be a string like \"RA0\"",
+                    )),
+                }
+            }
+            _ => Err(err(
+                arg.line,
+                "ADC needs one analog pin: ADC(Pin(\"RA0\")) \
+                 (RA0, RA1, RA2, RA3, RA5, RE0, RE1 or RE2)",
+            )),
+        }
+    }
+
+    /// If `obj` names an ADC object (or is a direct `ADC(...)`
+    /// call), return its analog pin.
+    fn adc_target(
+        &self,
+        obj: &PyExpr,
+        line: usize,
+    ) -> Result<Option<AnalogPin>, String> {
+        match &obj.kind {
+            PyExprKind::Name(name) => Ok(self.adcs.get(name).copied()),
+            PyExprKind::Call { func, args } if self.is_adc_constructor(func) => {
+                let via_machine = matches!(&func.kind, PyExprKind::Attr(..));
+                Ok(Some(self.parse_adc_constructor(args, line, via_machine)?))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// The 16F877A analog inputs: AN0-AN7 on RA0, RA1, RA2, RA3, RA5,
+/// RE0, RE1, RE2 (RA4 has no ADC channel).
+const ANALOG_PINS: &[AnalogPin] = &[
+    AnalogPin { channel: 0, tris_f: 0x05, bit: 0, name: "RA0" },
+    AnalogPin { channel: 1, tris_f: 0x05, bit: 1, name: "RA1" },
+    AnalogPin { channel: 2, tris_f: 0x05, bit: 2, name: "RA2" },
+    AnalogPin { channel: 3, tris_f: 0x05, bit: 3, name: "RA3" },
+    AnalogPin { channel: 4, tris_f: 0x05, bit: 5, name: "RA5" },
+    AnalogPin { channel: 5, tris_f: 0x09, bit: 0, name: "RE0" },
+    AnalogPin { channel: 6, tris_f: 0x09, bit: 1, name: "RE1" },
+    AnalogPin { channel: 7, tris_f: 0x09, bit: 2, name: "RE2" },
+];
+
+/// Validate an analog pin name for `ADC(...)`.
+fn parse_analog_pin_name(name: &str, line: usize) -> Result<AnalogPin, String> {
+    if let Some(pin) = ANALOG_PINS.iter().find(|pin| pin.name == name) {
+        return Ok(*pin);
+    }
+    Err(err(
+        line,
+        format!(
+            "pin '{name}' is not an analog input; ADC pins are \
+             RA0, RA1, RA2, RA3, RA5, RE0, RE1 and RE2 \
+             (AN0-AN7; RA4 has no ADC channel)"
+        ),
+    ))
+}
+
+/// ADCON1 PCFG configurations with Vref = VDD/VSS, as
+/// (PCFG, analog channel mask), from the datasheet table. The
+/// other PCFG values spend RA3/RA2 as external references, which
+/// micropyc does not use.
+const PCFG_VDD_VSS: &[(u8, u8)] = &[
+    (0b1110, 0b0000_0001), // AN0
+    (0b0100, 0b0000_1011), // AN0, AN1, AN3 (AN2 digital)
+    (0b0010, 0b0001_1111), // AN0-AN4
+    (0b1001, 0b0011_1111), // AN0-AN5
+    (0b0000, 0b1111_1111), // AN0-AN7
+];
+
+/// Pick the PCFG that leaves every used channel analog while
+/// keeping as few unused pins analog as the hardware allows.
+/// Returns (PCFG, analog mask). The all-analog config is the
+/// fallback, so a choice always exists for a non-empty mask.
+fn choose_pcfg(used_mask: u8) -> (u8, u8) {
+    PCFG_VDD_VSS
+        .iter()
+        .filter(|(_, mask)| mask & used_mask == used_mask)
+        .min_by_key(|(_, mask)| (mask & !used_mask).count_ones())
+        .copied()
+        .unwrap_or((0b0000, 0b1111_1111))
 }
 
 /// Validate a pin name string: RB0-RB7, RC0-RC7, RD0-RD7.
@@ -1789,8 +2027,9 @@ fn parse_pin_name(name: &str, line: usize) -> Result<Pin, String> {
                 return Err(err(
                     line,
                     format!(
-                        "pin '{name}': ports A and E are not supported yet \
-                         (they need ADC/parallel-port setup); use RB, RC or RD"
+                        "pin '{name}': ports A and E are not digital here \
+                         (they are the ADC inputs); use RB, RC or RD for \
+                         digital, or ADC(Pin(\"{name}\")) to read it analog"
                     ),
                 ));
             }
@@ -1941,10 +2180,69 @@ impl Translator {
                         format!("'{name}' is already a variable; use another name for the pin"),
                     ));
                 }
+                if self.adcs.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already an ADC; use another name for the pin"),
+                    ));
+                }
                 let via_machine = matches!(&func.kind, PyExprKind::Attr(..));
                 let (pin, output) = self.parse_pin_constructor(args, line, via_machine)?;
                 self.pins.insert(name.to_string(), (pin, output));
                 return Ok(vec![Stmt::PinMode { pin, output }]);
+            }
+            // sensor = ADC(Pin("RA0"))  /  sensor = ADC("RA0")
+            if self.is_adc_constructor(func) {
+                if scope.params.contains(name) || self.declared.contains(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already a variable; use another name for the ADC"),
+                    ));
+                }
+                if self.pins.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already a pin; use another name for the ADC"),
+                    ));
+                }
+                let via_machine = matches!(&func.kind, PyExprKind::Attr(..));
+                let analog = self.parse_adc_constructor(args, line, via_machine)?;
+                // Same physical pin as digital and analog is a
+                // conflict (today the port sets are disjoint --
+                // digital B/C/D, analog A/E -- but say so plainly
+                // if that ever changes).
+                if self.pins.values().any(|(pin, _)| pin.name() == analog.name) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "pin {} is already used as a digital Pin; \
+                             it cannot also be an ADC input",
+                            analog.name
+                        ),
+                    ));
+                }
+                self.register_adc_channel(analog);
+                self.adcs.insert(name.to_string(), analog);
+                // No statement here: the one-time setup (PCFG for
+                // every channel used) is inserted at the start of
+                // main once translation knows all the channels.
+                return Ok(Vec::new());
+            }
+        }
+        // otro = sensor  (ADC alias, same channel)
+        if let PyExprKind::Name(other) = &expr.kind {
+            if let Some(&analog) = self.adcs.get(other) {
+                if scope.params.contains(name)
+                    || self.declared.contains(name)
+                    || self.pins.contains_key(name)
+                {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already taken; use another name for the ADC"),
+                    ));
+                }
+                self.adcs.insert(name.to_string(), analog);
+                return Ok(Vec::new());
             }
         }
         // led2 = led  (pin alias, no new PinMode needed)
@@ -1966,6 +2264,14 @@ impl Translator {
                 format!(
                     "'{name}' is a pin; write it with {name}.on() / \
                      {name}.off() / {name}.value(0|1)"
+                ),
+            ));
+        }
+        if self.adcs.contains_key(name) {
+            return Err(err(
+                line,
+                format!(
+                    "'{name}' is an ADC; read it with {name}.read()"
                 ),
             ));
         }
@@ -1996,6 +2302,12 @@ impl Translator {
             return Err(err(
                 line,
                 format!("'{name}' is a pin; it cannot be used with augmented assignment"),
+            ));
+        }
+        if self.adcs.contains_key(name) {
+            return Err(err(
+                line,
+                format!("'{name}' is an ADC; it cannot be used with augmented assignment"),
             ));
         }
         if !scope.params.contains(name) && !scope.available.contains(name) {
@@ -2030,10 +2342,13 @@ impl Translator {
         scope: &mut Scope,
     ) -> Result<Vec<Stmt>, String> {
         check_user_name(var, line)?;
-        if self.pins.contains_key(var) || self.functions.contains_key(var) {
+        if self.pins.contains_key(var)
+            || self.adcs.contains_key(var)
+            || self.functions.contains_key(var)
+        {
             return Err(err(
                 line,
-                format!("'{var}' is already a pin/function; use another loop variable"),
+                format!("'{var}' is already a pin/ADC/function; use another loop variable"),
             ));
         }
         if scope.active_for.iter().any(|active| active == var) {
@@ -2152,6 +2467,11 @@ impl Translator {
                     }
                     return self.sleep_stmt(method, args, line, scope);
                 }
+                // ADC read as a statement: convert and discard.
+                if let Some(analog) = self.adc_target(obj, line)? {
+                    let read = self.adc_read_expr(analog, method, args, line)?;
+                    return Ok(vec![Stmt::Discard(read)]);
+                }
                 // Pin methods: led.on(), Pin("RB0", Pin.OUT).on(), ...
                 if let Some((pin, output)) = self.pin_target(obj, line)? {
                     let mut stmts = Vec::new();
@@ -2170,15 +2490,16 @@ impl Translator {
                         return Err(err(
                             line,
                             format!(
-                                "undefined name '{name}' (is it a pin? \
-                                 create it first: {name} = Pin(\"RB0\", Pin.OUT))"
+                                "undefined name '{name}' (is it a pin or ADC? \
+                                 create it first: {name} = Pin(\"RB0\", Pin.OUT) \
+                                 or {name} = ADC(Pin(\"RA0\")))"
                             ),
                         ));
                     }
                     return Err(err(
                         line,
                         format!(
-                            "'{name}' is not a pin, so it has no method '.{method}()'"
+                            "'{name}' is not a pin or ADC, so it has no method '.{method}()'"
                         ),
                     ));
                 }
@@ -2504,6 +2825,8 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
     let mut translator = Translator {
         functions: HashMap::new(),
         pins: HashMap::new(),
+        adcs: HashMap::new(),
+        adc_channels: Vec::new(),
         declared: HashSet::new(),
         imports: Imports::default(),
     };
@@ -2551,21 +2874,26 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
         active_for: Vec::new(),
         loop_depth: 0,
     };
-    let body = translator.block(stmts, &mut main_scope, true)?;
+    let mut body = translator.block(stmts, &mut main_scope, true)?;
     for pin_name in translator.pins.keys() {
         globals.remove(pin_name);
+    }
+    for adc_name in translator.adcs.keys() {
+        globals.remove(adc_name);
     }
 
     // Then each function body, with globals and the final imports
     // visible, and a private copy of the pin map (a pin created
     // inside one function does not leak into the next).
     let main_pins = translator.pins.clone();
+    let main_adcs = translator.adcs.clone();
     let mut functions = Vec::new();
     for stmt in defs {
         let PyStmtKind::Def { name, params, body } = &stmt.kind else {
             unreachable!("defs only holds Def statements")
         };
         translator.pins = main_pins.clone();
+        translator.adcs = main_adcs.clone();
         translator.imports = final_imports.clone();
         let mut scope = Scope {
             in_function: true,
@@ -2581,6 +2909,26 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
             body,
             line: stmt.line,
         });
+    }
+
+    // One-time ADC setup at the very start of main, now that every
+    // channel the program reads (main + functions) is known: the
+    // PCFG choice depends on the whole set. Programs without ADC
+    // get no setup statement, so their .hex is unchanged.
+    if !translator.adc_channels.is_empty() {
+        let used_mask = translator
+            .adc_channels
+            .iter()
+            .fold(0u8, |mask, pin| mask | (1 << pin.channel));
+        let (pcfg, analog_mask) = choose_pcfg(used_mask);
+        body.insert(
+            0,
+            Stmt::AdcSetup {
+                pcfg,
+                pins: translator.adc_channels.clone(),
+                analog_mask,
+            },
+        );
     }
 
     Ok(Program { body, functions })

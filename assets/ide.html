@@ -222,6 +222,7 @@
     <option value="for.py">for.py — parpadea RD0 cinco veces</option>
     <option value="funciones.py">funciones.py — def, for y return</option>
     <option value="busqueda.py">busqueda.py — break, continue y and/or</option>
+    <option value="sensor.py">sensor.py — ADC en RA0, barra de LEDs</option>
   </select>
   <div class="spacer"></div>
   <span id="status" role="status"></span>
@@ -484,7 +485,7 @@ function highlightCode(src) {
       } else if (["from", "import", "def", "return", "if", "elif", "else",
                   "while", "for", "in", "not", "and", "or", "pass",
                   "break", "continue", "True", "False", "None",
-                  "Pin", "time", "machine"].includes(word)) {
+                  "Pin", "ADC", "time", "machine"].includes(word)) {
         out += '<span class="tok-kw">' + escapeHtml(word) + "</span>";
       } else {
         out += escapeHtml(word);
