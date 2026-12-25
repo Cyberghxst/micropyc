@@ -274,9 +274,9 @@ literal de más de 60 segundos es error: usa un lazo.
   un booleano; asigna dentro de un `if`). Sin comparaciones
   encadenadas (`0 < x < 5`).
 - Los floats solo existen dentro de `time.sleep(...)`; los strings
-  solo como nombre de pin. Sin listas, dicts, tuplas ni clases:
-  cada variable es un solo `u8`. Sin `print()`: el PIC no tiene
-  consola (mira un LED).
+  solo como nombre de pin. Sin listas, dicts ni tuplas: cada
+  variable es un solo `u8` (las clases sí existen, ver abajo).
+  Sin `print()`: el PIC no tiene consola (mira un LED).
 
 ### Control de flujo y funciones
 
@@ -329,14 +329,163 @@ for i in range(1, 5):     # 1, 2, 3, 4
   existente la modifica. Solo los parámetros son privados. Si un
   lazo principal llama a una función, no reutilices el nombre de su
   contador dentro de la función.
-- Imports: solo `machine` (con `Pin`, `ADC` y `PWM`) y `time` (con `sleep`,
-  `sleep_ms`, `sleep_us`), en el nivel superior. Otro módulo es
-  error claro. Sin alias (`import time as t` no se vale).
+- Imports integrados: `machine` (con `Pin`, `ADC` y `PWM`) y `time`
+  (con `sleep`, `sleep_ms`, `sleep_us`), en el nivel superior y con
+  alias si quieres (`import time as t`, `from machine import Pin as P`).
+  Tus propios módulos y librerías van en la sección siguiente.
 
-Los errores de compilación traen número de línea y dicen qué hacer:
+Los errores de compilación traen archivo y número de línea y dicen qué hacer:
 indentación que no cuadra, pin inválido, método desconocido, variable
 no definida, escribir un pin de entrada, literal que no cabe en `u8`,
 import que no existe, etc.
+
+### Imports, librerías y paquetes
+
+Tu programa puede vivir en varios archivos `.py` y crear tus
+propias librerías. Todo se compila junto a **un solo `.hex`**:
+
+```python
+# utilidades.py  (junto a main.py)
+from machine import Pin
+import time
+
+ESPERA = 150
+led = Pin("RD0", Pin.OUT)
+cuenta = 0
+
+def pulso():
+    cuenta += 1
+    led.on()
+    time.sleep_ms(ESPERA)
+    led.off()
+    return cuenta
+```
+
+```python
+# main.py
+import utilidades
+from utilidades import ESPERA, pulso as latido
+import leds            # librería estándar, lib/leds.py
+
+leds.parpadear(3)
+while True:
+    latido()
+    if utilidades.cuenta >= 10:
+        utilidades.cuenta = 0
+```
+
+Formas soportadas: `import modulo`, `import paquete.modulo`,
+`import modulo as alias`, `from modulo import funcion, CONSTANTE`,
+`from paquete.modulo import funcion as alias` y
+`from modulo import *` (error claro si un nombre choca con algo
+que ya definiste). Los imports van en el nivel superior.
+
+Cómo se encuentra cada módulo, en orden:
+
+1. La carpeta del archivo principal: `utilidades.py` junto a
+   `main.py`, o `paquete/modulo.py` para `import paquete.modulo`.
+   El `__init__.py` de un paquete es **opcional**: una carpeta sin
+   él funciona como paquete (namespace), y si lo tiene, su código
+   corre como el del módulo y sus nombres se importan con
+   `from paquete import nombre`.
+2. Carpetas `lib/`: junto al archivo principal, en la carpeta
+   actual y junto al ejecutable de micropyc. Ahí vive la librería
+   estándar del proyecto.
+3. La librería estándar **embebida** en el compilador
+   (`lib/leds.py`: dos LEDs en RB0/RB1 con `parpadear`,
+   `alternar` y `apagar_todo`), que es la que ve el IDE.
+
+Semántica, pensada para el PIC:
+
+- El código de nivel superior de cada módulo importado corre
+  **una vez al inicio**, en orden de dependencias, antes del
+  `main` (configurar pines en la librería funciona).
+- Solo se incluye el código **alcanzable**: una función de
+  librería que nadie llama no ocupa flash.
+- Las constantes de módulo en **MAYÚSCULAS** (`ESPERA = 150`) se
+  sustituyen al compilar y no ocupan RAM. Las variables de
+  módulo en minúsculas son globales propias del módulo: se leen
+  y escriben calificadas (`utilidades.cuenta = 0`) o importadas
+  por nombre.
+- Cada módulo tiene su propio espacio de nombres: dos librerías
+  pueden tener su `led` y su `cuenta` sin pisarse. Asignar a un
+  nombre importado es error (asigna a `modulo.variable`).
+- Ciclos de import (`a` importa `b`, `b` importa `a`) son error
+  con la cadena completa. Módulo o nombre no encontrado también,
+  con archivo y línea y la lista de nombres que sí existen.
+- Sin imports relativos (`from . import x`): importa por nombre.
+- En el IDE, `import leds` funciona (librería embebida); importar
+  un archivo tuyo desde el editor da error claro, porque el IDE
+  compila texto sin carpeta: para programas de varios archivos
+  usa el CLI `micropyc main.py`.
+
+Ejemplo completo en `examples/librerias/` (`main.py` +
+`utilidades.py` local + `lib/leds.py`, 100 palabras).
+
+### Clases
+
+Clases con instancias **estáticas**: cada objeto se crea una vez
+en el nivel superior, reserva sus campos en RAM y sus métodos se
+compilan como funciones propias de esa instancia. No hay objetos
+dinámicos en el PIC; la clase es una plantilla en tiempo de
+compilación.
+
+```python
+from machine import Pin
+import time
+
+class Led:
+    def __init__(self, pin):
+        self.pin = pin        # campo Pin de verdad
+        self.estado = 0       # campo u8
+        self.veces = 0
+
+    def alternar(self):
+        if self.estado:
+            self.pin.off()
+            self.estado = 0
+        else:
+            self.pin.on()
+            self.estado = 1
+        self.veces += 1
+
+rojo = Led(Pin("RB0", Pin.OUT))
+verde = Led(Pin("RB1", Pin.OUT))
+
+while True:
+    rojo.alternar()
+    if rojo.veces >= 10:
+        verde.alternar()
+        rojo.veces = 0
+    time.sleep_ms(250)
+```
+
+- `__init__(self, ...)` es opcional; los campos nacen de las
+  asignaciones `self.campo = ...` en cualquier método y empiezan
+  en 0 si `__init__` no los toca.
+- Un campo puede guardar un **Pin, ADC o PWM**: pásalo al crear
+  la instancia (`Led(Pin("RB0", Pin.OUT))`, guardado con
+  `self.pin = pin`) o créalo dentro de `__init__`
+  (`self.pin = Pin("RB0", Pin.OUT)`), y úsalo con
+  `self.pin.on()`, `self.sensor.read()`, `self.motor.duty_u8(x)`.
+- Métodos con parámetros y `return`, llamadas entre métodos con
+  `self.otro()`, lectura/escritura de campos desde fuera
+  (`rojo.veces`, `rojo.veces = 0`, `rojo.veces += 1`) y alias de
+  instancia (`mismo = rojo` es el mismo objeto).
+- Las clases también pueden vivir en una librería e importarse:
+  `from cosas import Led`.
+- Límites, todos con error claro: sin herencia
+  (`class Led(Otro)` no se vale), sin clases anidadas, sin
+  atributos de clase (los campos van en `__init__`), sin objetos
+  como parámetros ni como valor de retorno, y las instancias se
+  crean solo en el nivel superior. Cada campo `u8` de cada
+  instancia ocupa un byte de los 64 del banco 0: si no caben, el
+  error lo dice.
+
+Ejemplo en `examples/clases.py` (clases `Led` y `Contador`, dos
+instancias de Led independientes, 132 palabras), también en el
+selector del IDE.
+
 
 ### Qué genera cada construcción
 
@@ -361,6 +510,9 @@ import que no existe, etc.
 | `for i in range(5):` | contador + límite guardado, prueba `i < fin` |
 | `break` / `continue` | `GOTO` al fin del lazo / a la siguiente vuelta (en `for`, al `INCF`) |
 | `def f(n): return n * 2` | subrutina tras el main, retorno en W |
+| `import utilidades` + `utilidades.pulso()` | init del módulo antes del main + `CALL` a su función calificada; lo no usado no se emite |
+| `rojo = Led(Pin("RB0", Pin.OUT))` | campos `rojo__estado`/`rojo__veces` en RAM + `PinMode` + `CALL` a su `__init__` |
+| `rojo.alternar()` | `CALL` a la función de método de esa instancia |
 
 ### Ejemplos Python
 
@@ -386,6 +538,12 @@ import que no existe, etc.
 - `examples/motor.py` — potenciómetro en RA0 controla un motor
   DC (o el brillo de un LED) con PWM en RC2 a 1000 Hz: el valor
   del ADC va directo a `duty_u8` (103 palabras).
+- `examples/clases.py` — clases `Led` (campo Pin) y `Contador`,
+  dos instancias independientes (132 palabras).
+- `examples/librerias/main.py` — imports: librería local
+  `utilidades.py` junto al main más la estándar `lib/leds.py`,
+  constantes de módulo y función no usada excluida (100 palabras).
+  Compila con `micropyc examples/librerias/main.py`.
 
 ## El IDE
 
@@ -409,7 +567,7 @@ CDN):
   comentarios `#`, números y pines `RB0`–`RD7`. `Tab` inserta 4
   espacios.
 - Selector de ejemplos: blink, button, counter, sequence, for,
-  funciones, busqueda, sensor y motor, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
+  funciones, busqueda, sensor, motor y clases, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
   cargarlos el archivo queda como «blink.py (ejemplo)» y **Guardar**
   te pide un nombre, para guardar tu copia sin tocar el ejemplo.
 - **Compilar** (o `Ctrl+Enter`) compila el código Python. Muestra el
@@ -449,7 +607,11 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
   al AST: `led.value(x)` se vuelve un `if`, `x * 3` se
   vuelve sumas repetidas, `time.sleep_ms(x)` se vuelve un `for`
   oculto, y todo lo que no cabe en el PIC es un error con línea y
-  explicación, no un silencio.
+  explicación, no un silencio. Ahí mismo viven el sistema de
+  módulos (carga recursiva de imports, nombres calificados por
+  módulo, poda de funciones de librería no alcanzables) y el
+  desazucarado de clases (instancias estáticas a variables y
+  funciones por instancia).
 - **`src/asm.rs`** — la tabla de codificación de instrucciones
   (MOVLW, BSF, DECFSZ, GOTO...) y un ensamblador de dos pasadas que
   resuelve etiquetas a direcciones.
@@ -479,9 +641,11 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
 ## Límites actuales
 
 - **No es MicroPython**: no hay intérprete ni REPL en el PIC, ni
-  `print`, ni clases propias, listas, dicts, strings (salvo el nombre
-  del pin) ni floats (salvo en `time.sleep`). Es un subconjunto de
-  Python con forma de MicroPython que compila a `.hex`.
+  `print`, listas, dicts, strings (salvo el nombre del pin) ni
+  floats (salvo en `time.sleep`). Es un subconjunto de Python con
+  forma de MicroPython que compila a `.hex`. Las clases son
+  plantillas estáticas: sin herencia, sin objetos dinámicos ni
+  como parámetros/retorno, instancias solo en el nivel superior.
 - Solo `u8`; digital solo en puertos B, C y D (A/E son las entradas
   ADC, con la salvedad del PCFG de arriba) y sin interrupciones.
   El ADC regresa 0–255 (sin `read_u16`) y su referencia es siempre
@@ -527,3 +691,7 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
    2026-12-24: `PWM(Pin("RC2"), freq=1000)`, `duty_u16` literal a
    10 bits, `duty_u8` variable escalado por subrutina, dos canales
    compartiendo Timer2 y ejemplo `motor.py` (ADC → PWM).
+8. ~~**Imports, librerías y clases**~~ — hecho el 2026-12-25:
+   módulos y paquetes propios con alias e `import *`, librería
+   estándar en `lib/` (embebida para el IDE), poda de código no
+   usado, y clases con instancias estáticas y campos Pin/ADC/PWM.

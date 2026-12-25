@@ -24,19 +24,56 @@
 //! translation into `crate::ast::Program`. Errors use a
 //! `line N: ...` shape.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use crate::ast::{
     AnalogPin, BinOp, CmpOp, Cond, Expr, Function, Pin, Port, Program, PwmChannel,
     PwmDuty, Stmt,
 };
 
-/// Parse Python-style source into the shared AST.
+/// Parse Python-style source into the shared AST. Imports of user
+/// modules are resolved relative to the current directory and to
+/// `lib/` folders (see the module system below); the built-in
+/// standard library (`lib/leds.py`) also works from memory, which
+/// is what the IDE uses.
 pub fn parse_python(source: &str) -> Result<Program, String> {
-    let tokens = lex(source)?;
-    let mut parser = Parser { tokens, pos: 0 };
-    let stmts = parser.parse_program()?;
-    translate(&stmts)
+    parse_python_named(source, "", None)
+}
+
+/// Parse a `.py` file, resolving its imports relative to the
+/// file's own directory first.
+pub fn parse_python_file(path: &Path) -> Result<Program, String> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let dir = path.parent().map(|d| d.to_path_buf());
+    parse_python_named(&source, &path.display().to_string(), dir)
+}
+
+fn parse_python_named(
+    source: &str,
+    display: &str,
+    main_dir: Option<PathBuf>,
+) -> Result<Program, String> {
+    let mut loader = Loader::new(main_dir);
+    let main = loader.load_main(source, display)?;
+    let merged = loader.merge(main)?;
+    let program = translate(&merged)?;
+    set_current_file("");
+    Ok(program)
+}
+
+thread_local! {
+    /// File whose code is being parsed/translated right now, for
+    /// `file: line N:` errors. Empty for unnamed source (IDE text
+    /// before any file is involved), where errors keep the plain
+    /// `line N:` shape.
+    static CURRENT_FILE: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn set_current_file(file: &str) {
+    CURRENT_FILE.with(|current| *current.borrow_mut() = file.to_string());
 }
 
 // ---------------------------------------------------------------------------
@@ -64,7 +101,14 @@ struct Spanned {
 }
 
 fn err(line: usize, message: impl std::fmt::Display) -> String {
-    format!("line {line}: {message}")
+    CURRENT_FILE.with(|current| {
+        let file = current.borrow();
+        if file.is_empty() {
+            format!("line {line}: {message}")
+        } else {
+            format!("{file}: line {line}: {message}")
+        }
+    })
 }
 
 /// Indentation-aware lexer, modelled on Python's: logical lines get
@@ -421,14 +465,24 @@ enum PyExprKind {
 struct PyStmt {
     kind: PyStmtKind,
     line: usize,
+    /// Display path of the file this statement came from ("" for
+    /// unnamed source), so errors can name file and line even
+    /// after modules are merged into one program.
+    file: String,
 }
 
 #[derive(Debug, Clone)]
 enum PyImport {
-    /// `import time` / `import time, machine`
-    Modules(Vec<String>),
-    /// `from machine import Pin`
-    Names { module: String, names: Vec<String> },
+    /// `import time`, `import paquete.modulo as alias`, ...
+    /// Each entry is the dotted path plus the optional alias.
+    Modules(Vec<(Vec<String>, Option<String>)>),
+    /// `from paquete.modulo import funcion as alias, CONSTANTE`
+    /// or `from modulo import *` (`star`).
+    Names {
+        module: Vec<String>,
+        names: Vec<(String, Option<String>)>,
+        star: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -436,11 +490,18 @@ enum PyStmtKind {
     Import(PyImport),
     Assign { name: String, expr: PyExpr },
     AugAssign { name: String, op: PyBinOp, expr: PyExpr },
+    /// `obj.campo = expr` (class fields; anything else is an
+    /// error during class desugaring).
+    AssignAttr { obj: PyExpr, attr: String, expr: PyExpr },
+    AugAssignAttr { obj: PyExpr, attr: String, op: PyBinOp, expr: PyExpr },
     ExprStmt(PyExpr),
     If { branches: Vec<(PyExpr, Vec<PyStmt>)>, els: Vec<PyStmt> },
     While { cond: PyExpr, body: Vec<PyStmt> },
     For { var: String, iter: PyExpr, body: Vec<PyStmt> },
     Def { name: String, params: Vec<String>, body: Vec<PyStmt> },
+    /// `class Nombre:` with only `def` methods inside (checked
+    /// during desugaring; inheritance is rejected by the parser).
+    Class { name: String, body: Vec<PyStmt> },
     Return(Option<PyExpr>),
     Pass,
     Break,
@@ -457,6 +518,7 @@ const KEYWORDS: &[&str] = &[
 struct Parser {
     tokens: Vec<Spanned>,
     pos: usize,
+    file: String,
 }
 
 impl Parser {
@@ -626,10 +688,11 @@ impl Parser {
                 "while" => return Ok(vec![self.parse_while()?]),
                 "for" => return Ok(vec![self.parse_for()?]),
                 "def" => return Ok(vec![self.parse_def()?]),
+                "class" => return Ok(vec![self.parse_class()?]),
                 "elif" | "else" => {
                     return Err(err(line, format!("'{word}' without a matching 'if'")));
                 }
-                "class" | "try" | "with" | "global" | "nonlocal" | "del"
+                "try" | "with" | "global" | "nonlocal" | "del"
                 | "assert" | "raise" | "async" => {
                     return Err(err(
                         line,
@@ -676,7 +739,7 @@ impl Parser {
                 break;
             }
         }
-        Ok(PyStmt { kind: PyStmtKind::If { branches, els }, line })
+        Ok(PyStmt { kind: PyStmtKind::If { branches, els }, line, file: self.file.clone() })
     }
 
     fn parse_while(&mut self) -> Result<PyStmt, String> {
@@ -688,7 +751,7 @@ impl Parser {
         if self.peek() == &Tok::Ident("else".to_string()) {
             return Err(err(line, "'while ... else' is not supported"));
         }
-        Ok(PyStmt { kind: PyStmtKind::While { cond, body }, line })
+        Ok(PyStmt { kind: PyStmtKind::While { cond, body }, line, file: self.file.clone() })
     }
 
     fn parse_for(&mut self) -> Result<PyStmt, String> {
@@ -702,7 +765,7 @@ impl Parser {
         if self.peek() == &Tok::Ident("else".to_string()) {
             return Err(err(line, "'for ... else' is not supported"));
         }
-        Ok(PyStmt { kind: PyStmtKind::For { var, iter, body }, line })
+        Ok(PyStmt { kind: PyStmtKind::For { var, iter, body }, line, file: self.file.clone() })
     }
 
     fn parse_def(&mut self) -> Result<PyStmt, String> {
@@ -741,7 +804,26 @@ impl Parser {
         self.expect_op(")")?;
         self.expect_op(":")?;
         let body = self.parse_suite(line)?;
-        Ok(PyStmt { kind: PyStmtKind::Def { name, params, body }, line })
+        Ok(PyStmt { kind: PyStmtKind::Def { name, params, body }, line, file: self.file.clone() })
+    }
+
+    fn parse_class(&mut self) -> Result<PyStmt, String> {
+        let line = self.line();
+        self.bump(); // class
+        let name = self.expect_name("a class name")?;
+        if self.peek() == &Tok::Op("(") {
+            return Err(err(
+                line,
+                "inheritance is not supported: write 'class Nombre:'                  with no base class (instances are static, compiled                  per object)",
+            ));
+        }
+        self.expect_op(":")?;
+        let body = self.parse_suite(line)?;
+        Ok(PyStmt {
+            kind: PyStmtKind::Class { name, body },
+            line,
+            file: self.file.clone(),
+        })
     }
 
     /// Simple statements: import, return, pass, break, continue,
@@ -765,21 +847,21 @@ impl Parser {
                             "returning several values (tuples) is not supported",
                         ));
                     }
-                    return Ok(vec![PyStmt { kind: PyStmtKind::Return(expr), line }]);
+                    return Ok(vec![PyStmt { kind: PyStmtKind::Return(expr), line, file: self.file.clone() }]);
                 }
                 "pass" => {
                     self.bump();
-                    return Ok(vec![PyStmt { kind: PyStmtKind::Pass, line }]);
+                    return Ok(vec![PyStmt { kind: PyStmtKind::Pass, line, file: self.file.clone() }]);
                 }
                 "break" => {
                     self.bump();
-                    return Ok(vec![PyStmt { kind: PyStmtKind::Break, line }]);
+                    return Ok(vec![PyStmt { kind: PyStmtKind::Break, line, file: self.file.clone() }]);
                 }
                 "continue" => {
                     self.bump();
-                    return Ok(vec![PyStmt { kind: PyStmtKind::Continue, line }]);
+                    return Ok(vec![PyStmt { kind: PyStmtKind::Continue, line, file: self.file.clone() }]);
                 }
-                "if" | "while" | "for" | "def" => {
+                "if" | "while" | "for" | "def" | "class" => {
                     return Err(err(
                         line,
                         format!(
@@ -805,18 +887,6 @@ impl Parser {
         if self.peek() == &Tok::Op("=") || aug_op.is_some() {
             let is_assign = self.peek() == &Tok::Op("=");
             self.bump();
-            let name = match lhs.kind {
-                PyExprKind::Name(name) => name,
-                PyExprKind::Attr(_, attr) => {
-                    return Err(err(
-                        line,
-                        format!("cannot assign to attribute '{attr}'"),
-                    ));
-                }
-                _ => {
-                    return Err(err(line, "invalid assignment target"));
-                }
-            };
             let expr = self.parse_expr()?;
             if self.peek() == &Tok::Op(",") {
                 return Err(err(
@@ -824,31 +894,66 @@ impl Parser {
                     "tuple assignment/unpacking is not supported",
                 ));
             }
-            let kind = if is_assign {
-                PyStmtKind::Assign { name, expr }
-            } else {
-                PyStmtKind::AugAssign { name, op: aug_op.unwrap(), expr }
+            let kind = match lhs.kind {
+                PyExprKind::Name(name) => {
+                    if is_assign {
+                        PyStmtKind::Assign { name, expr }
+                    } else {
+                        PyStmtKind::AugAssign { name, op: aug_op.unwrap(), expr }
+                    }
+                }
+                // obj.campo = expr / self.campo += expr: class
+                // fields, validated during desugaring.
+                PyExprKind::Attr(obj, attr) => {
+                    if is_assign {
+                        PyStmtKind::AssignAttr { obj: *obj, attr, expr }
+                    } else {
+                        PyStmtKind::AugAssignAttr {
+                            obj: *obj,
+                            attr,
+                            op: aug_op.unwrap(),
+                            expr,
+                        }
+                    }
+                }
+                _ => {
+                    return Err(err(line, "invalid assignment target"));
+                }
             };
-            return Ok(vec![PyStmt { kind, line }]);
+            return Ok(vec![PyStmt { kind, line, file: self.file.clone() }]);
         }
         if self.peek() == &Tok::Op(",") {
             return Err(err(line, "tuples are not supported"));
         }
-        Ok(vec![PyStmt { kind: PyStmtKind::ExprStmt(lhs), line }])
+        Ok(vec![PyStmt { kind: PyStmtKind::ExprStmt(lhs), line, file: self.file.clone() }])
     }
 
+    /// `import a`, `import paquete.modulo as alias`,
+    /// `from paquete.modulo import funcion as alias, CONSTANTE`,
+    /// `from modulo import *`. Parentheses around the from-list
+    /// are accepted, like Python.
     fn parse_import(&mut self) -> Result<PyStmt, String> {
         let line = self.line();
+        let dotted = |parser: &mut Self| -> Result<Vec<String>, String> {
+            let mut parts = vec![parser.expect_name("a module name")?];
+            while parser.accept_op(".") {
+                parts.push(parser.expect_name("a module name after '.'")?);
+            }
+            Ok(parts)
+        };
+        let alias = |parser: &mut Self| -> Result<Option<String>, String> {
+            if parser.accept_keyword("as") {
+                Ok(Some(parser.expect_name("an alias after 'as'")?))
+            } else {
+                Ok(None)
+            }
+        };
         if self.accept_keyword("import") {
             let mut modules = Vec::new();
             loop {
-                modules.push(self.expect_name("a module name")?);
-                if self.peek() == &Tok::Ident("as".to_string()) {
-                    return Err(err(line, "import aliases ('as') are not supported"));
-                }
-                if self.peek() == &Tok::Op(".") {
-                    return Err(err(line, "dotted imports are not supported"));
-                }
+                let path = dotted(self)?;
+                let alias = alias(self)?;
+                modules.push((path, alias));
                 if !self.accept_op(",") {
                     break;
                 }
@@ -856,27 +961,49 @@ impl Parser {
             return Ok(PyStmt {
                 kind: PyStmtKind::Import(PyImport::Modules(modules)),
                 line,
+                file: self.file.clone(),
             });
         }
         self.expect_keyword("from")?;
-        let module = self.expect_name("a module name")?;
+        if self.peek() == &Tok::Op(".") {
+            return Err(err(
+                line,
+                "relative imports ('from . import ...') are not                  supported; import by module name: from modulo import nombre",
+            ));
+        }
+        let module = dotted(self)?;
         self.expect_keyword("import")?;
+        if self.accept_op("*") {
+            return Ok(PyStmt {
+                kind: PyStmtKind::Import(PyImport::Names {
+                    module,
+                    names: Vec::new(),
+                    star: true,
+                }),
+                line,
+                file: self.file.clone(),
+            });
+        }
+        let parenthesized = self.accept_op("(");
         let mut names = Vec::new();
         loop {
-            if self.peek() == &Tok::Op("*") {
-                return Err(err(line, "'import *' is not supported"));
-            }
-            names.push(self.expect_name("an imported name")?);
-            if self.peek() == &Tok::Ident("as".to_string()) {
-                return Err(err(line, "import aliases ('as') are not supported"));
-            }
+            let name = self.expect_name("an imported name")?;
+            let alias = alias(self)?;
+            names.push((name, alias));
             if !self.accept_op(",") {
                 break;
             }
+            if parenthesized && self.peek() == &Tok::Op(")") {
+                break; // trailing comma
+            }
+        }
+        if parenthesized {
+            self.expect_op(")")?;
         }
         Ok(PyStmt {
-            kind: PyStmtKind::Import(PyImport::Names { module, names }),
+            kind: PyStmtKind::Import(PyImport::Names { module, names, star: false }),
             line,
+            file: self.file.clone(),
         })
     }
 
@@ -1190,72 +1317,85 @@ struct Imports {
 }
 
 impl Imports {
+    /// Apply a canonical built-in import. User-module imports are
+    /// resolved and removed by the module system before
+    /// translation, and aliases are rewritten to the canonical
+    /// names, so only `machine`/`time` shapes reach here.
     fn apply(&mut self, import: &PyImport, line: usize) -> Result<(), String> {
         match import {
             PyImport::Modules(modules) => {
-                for module in modules {
-                    match module.as_str() {
+                for (path, _alias) in modules {
+                    match path.join(".").as_str() {
                         "machine" => self.machine = true,
                         "time" => self.time = true,
                         other => {
                             return Err(err(
                                 line,
                                 format!(
-                                    "module '{other}' is not available; only \
-                                     'machine' (Pin, ADC, PWM) and 'time' (sleep) exist here"
+                                    "module '{other}' was not resolved; only                                      'machine' (Pin, ADC, PWM) and 'time'                                      (sleep) are built in, other modules                                      are loaded from .py files"
                                 ),
                             ));
                         }
                     }
                 }
             }
-            PyImport::Names { module, names } => match module.as_str() {
-                "machine" => {
-                    for name in names {
-                        match name.as_str() {
-                            "Pin" => self.pin = true,
-                            "ADC" => self.adc = true,
-                            "PWM" => self.pwm = true,
-                            _ => {
-                                return Err(err(
-                                    line,
-                                    format!(
-                                        "'machine' only provides Pin, ADC and PWM \
-                                         here, not '{name}'"
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-                "time" => {
-                    for name in names {
-                        match name.as_str() {
-                            "sleep" => self.sleep = true,
-                            "sleep_ms" => self.sleep_ms = true,
-                            "sleep_us" => self.sleep_us = true,
-                            other => {
-                                return Err(err(
-                                    line,
-                                    format!(
-                                        "'time' only provides sleep, sleep_ms \
-                                         and sleep_us here, not '{other}'"
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-                other => {
+            PyImport::Names { module, names, star } => {
+                if *star {
                     return Err(err(
                         line,
-                        format!(
-                            "module '{other}' is not available; only 'machine' \
-                             (Pin, ADC, PWM) and 'time' (sleep) exist here"
-                        ),
+                        "'import *' from a built-in module is not                          supported; name what you use:                          from machine import Pin",
                     ));
                 }
-            },
+                match module.join(".").as_str() {
+                    "machine" => {
+                        for (name, _alias) in names {
+                            match name.as_str() {
+                                "Pin" => self.pin = true,
+                                "ADC" => self.adc = true,
+                                "PWM" => self.pwm = true,
+                                _ => {
+                                    return Err(err(
+                                        line,
+                                        format!(
+                                            "'machine' only provides Pin, ADC and PWM \
+                                             here, not '{name}'"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    "time" => {
+                        for (name, _alias) in names {
+                            match name.as_str() {
+                                "sleep" => self.sleep = true,
+                                "sleep_ms" => self.sleep_ms = true,
+                                "sleep_us" => self.sleep_us = true,
+                                other => {
+                                    return Err(err(
+                                        line,
+                                        format!(
+                                            "'time' only provides sleep, sleep_ms \
+                                             and sleep_us here, not '{other}'"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(err(
+                            line,
+                            format!(
+                                "module '{other}' was not resolved; only \
+                                 'machine' (Pin, ADC, PWM) and 'time' \
+                                 (sleep) are built in, other modules are \
+                                 loaded from .py files"
+                            ),
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1337,6 +1477,14 @@ fn check_user_name(name: &str, line: usize) -> Result<(), String> {
         return Err(err(
             line,
             format!("'{name}' is a built-in name and cannot be redefined"),
+        ));
+    }
+    if name.starts_with("__mod_") || name.starts_with("__cls_") {
+        return Err(err(
+            line,
+            format!(
+                "names starting with '__mod_'/'__cls_' are reserved                  for imported modules and classes ('{name}')"
+            ),
         ));
     }
     if name.starts_with("__py_") {
@@ -2681,6 +2829,7 @@ impl Translator {
         top_level: bool,
     ) -> Result<Vec<Stmt>, String> {
         let line = stmt.line;
+        set_current_file(&stmt.file);
         match &stmt.kind {
             PyStmtKind::Import(import) => {
                 if !top_level {
@@ -2731,6 +2880,19 @@ impl Translator {
                 Ok(vec![Stmt::Return { expr, line }])
             }
             PyStmtKind::Assign { name, expr } => self.assign(name, expr, line, scope),
+            PyStmtKind::AssignAttr { attr, .. }
+            | PyStmtKind::AugAssignAttr { attr, .. } => Err(err(
+                line,
+                format!(
+                    "cannot assign to attribute '{attr}' here: only                      class fields (obj.campo / self.campo) can be assigned"
+                ),
+            )),
+            PyStmtKind::Class { name, .. } => Err(err(
+                line,
+                format!(
+                    "class {name} is only allowed at the top level of a file"
+                ),
+            )),
             PyStmtKind::AugAssign { name, op, expr } => {
                 self.aug_assign(name, *op, expr, line, scope)
             }
@@ -2771,7 +2933,9 @@ impl Translator {
         line: usize,
         scope: &mut Scope,
     ) -> Result<Vec<Stmt>, String> {
-        check_user_name(name, line)?;
+        if !name.starts_with("__mod_") && !name.starts_with("__cls_") {
+            check_user_name(name, line)?;
+        }
         if self.functions.contains_key(name) {
             return Err(err(
                 line,
@@ -3008,7 +3172,9 @@ impl Translator {
         line: usize,
         scope: &mut Scope,
     ) -> Result<Vec<Stmt>, String> {
-        check_user_name(name, line)?;
+        if !name.starts_with("__mod_") && !name.starts_with("__cls_") {
+            check_user_name(name, line)?;
+        }
         if self.pins.contains_key(name) {
             return Err(err(
                 line,
@@ -3058,7 +3224,9 @@ impl Translator {
         line: usize,
         scope: &mut Scope,
     ) -> Result<Vec<Stmt>, String> {
-        check_user_name(var, line)?;
+        if !var.starts_with("__mod_") && !var.starts_with("__cls_") {
+            check_user_name(var, line)?;
+        }
         if self.pins.contains_key(var)
             || self.adcs.contains_key(var)
             || self.pwms.contains_key(var)
@@ -3452,6 +3620,7 @@ fn collect_globals(stmts: &[PyStmt], globals: &mut HashSet<String>) {
             PyStmtKind::Assign { name, .. } | PyStmtKind::AugAssign { name, .. } => {
                 globals.insert(name.clone());
             }
+            PyStmtKind::AssignAttr { .. } | PyStmtKind::AugAssignAttr { .. } => {}
             PyStmtKind::If { branches, els } => {
                 for (_, body) in branches {
                     collect_globals(body, globals);
@@ -3513,6 +3682,8 @@ fn check_recursion(defs: &[&PyStmt]) -> Result<(), String> {
             match &stmt.kind {
                 PyStmtKind::Assign { expr, .. }
                 | PyStmtKind::AugAssign { expr, .. }
+                | PyStmtKind::AssignAttr { expr, .. }
+                | PyStmtKind::AugAssignAttr { expr, .. }
                 | PyStmtKind::ExprStmt(expr) => in_expr(expr, names, out),
                 PyStmtKind::If { branches, els } => {
                     for (cond, body) in branches {
@@ -3599,6 +3770,2701 @@ fn check_recursion(defs: &[&PyStmt]) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Module system: imports of user files and libraries, then classes.
+//
+// Everything still compiles to one .hex. The loader reads every
+// imported `.py` file, each module's names are rewritten to
+// qualified internal names (`__mod_leds__parpadear`), module
+// top-level code becomes initialization statements that run before
+// main (in dependency order), and only reachable functions from
+// imported modules are kept, so unused library code costs no
+// flash. Classes are desugared after the merge (see below).
+//
+// Resolution order for `import paquete.modulo`:
+//   1. the main file's directory (paquete/modulo.py or
+//      paquete/modulo/__init__.py; __init__.py is optional, a
+//      folder without it is a namespace package),
+//   2. `lib/` next to the main file, in the current directory,
+//      and next to / above the micropyc executable,
+//   3. the built-in standard library embedded in the compiler
+//      (lib/leds.py), which is what the IDE sees.
+// ---------------------------------------------------------------------------
+
+const BUILTIN_NAMES: &[&str] = &[
+    "Pin", "ADC", "PWM", "machine", "time", "sleep", "sleep_ms", "sleep_us",
+];
+
+fn is_builtin_module(path: &[String]) -> bool {
+    path.len() == 1 && matches!(path[0].as_str(), "machine" | "time")
+}
+
+fn mangle(dotted: &str, name: &str) -> String {
+    format!("__mod_{}__{}", dotted.replace('.', "_"), name)
+}
+
+#[derive(Debug, Clone)]
+enum Binding {
+    Func(String),
+    Class(String),
+    Var(String),
+    Const(i64),
+    Builtin(String),
+    Module(String),
+}
+
+impl Binding {
+    fn describe(&self) -> &'static str {
+        match self {
+            Binding::Func(_) => "function",
+            Binding::Class(_) => "class",
+            Binding::Var(_) => "variable",
+            Binding::Const(_) => "constant",
+            Binding::Builtin(_) => "built-in",
+            Binding::Module(_) => "module",
+        }
+    }
+}
+
+struct ModuleData {
+    dotted: String,
+    display: String,
+    is_main: bool,
+    namespace: bool,
+    stmts: Vec<PyStmt>,
+    symbols: HashMap<String, Binding>,
+    bindings: HashMap<String, Binding>,
+    builtin_names: HashSet<String>,
+    canonical_imports: Vec<PyStmt>,
+    rewritten: Vec<PyStmt>,
+}
+
+impl ModuleData {
+    fn lookup(&self, name: &str) -> Option<&Binding> {
+        self.symbols.get(name).or_else(|| self.bindings.get(name))
+    }
+
+    fn public_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .symbols
+            .keys()
+            .filter(|name| !name.starts_with('_'))
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+struct Loader {
+    search_dirs: Vec<PathBuf>,
+    modules: Vec<ModuleData>,
+    index: HashMap<String, usize>,
+    path_index: HashMap<PathBuf, String>,
+    stack: Vec<String>,
+    main_path: Option<PathBuf>,
+}
+
+impl Loader {
+    fn new(main_dir: Option<PathBuf>) -> Self {
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        let mut push = |dir: PathBuf| {
+            if !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        };
+        if let Some(dir) = &main_dir {
+            push(dir.clone());
+            push(dir.join("lib"));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            push(cwd.clone());
+            push(cwd.join("lib"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut dir = exe.parent().map(|d| d.to_path_buf());
+            for _ in 0..4 {
+                let Some(current) = dir else { break };
+                push(current.join("lib"));
+                dir = current.parent().map(|d| d.to_path_buf());
+            }
+        }
+        Loader {
+            search_dirs,
+            modules: Vec::new(),
+            index: HashMap::new(),
+            path_index: HashMap::new(),
+            stack: Vec::new(),
+            main_path: None,
+        }
+    }
+
+    fn parse(&self, source: &str, display: &str) -> Result<Vec<PyStmt>, String> {
+        set_current_file(display);
+        let tokens = lex(source)?;
+        let mut parser = Parser {
+            tokens,
+            pos: 0,
+            file: display.to_string(),
+        };
+        parser.parse_program()
+    }
+
+    fn load_main(&mut self, source: &str, display: &str) -> Result<usize, String> {
+        if !display.is_empty() {
+            self.main_path = std::fs::canonicalize(display).ok();
+        }
+        let stmts = self.parse(source, display)?;
+        let mut module = ModuleData {
+            dotted: String::new(),
+            display: display.to_string(),
+            is_main: true,
+            namespace: false,
+            stmts,
+            symbols: HashMap::new(),
+            bindings: HashMap::new(),
+            builtin_names: HashSet::new(),
+            canonical_imports: Vec::new(),
+            rewritten: Vec::new(),
+        };
+        collect_own_symbols(&mut module)?;
+        self.stack.push(String::new());
+        let deps = self.load_dependencies(&module.stmts.clone(), display);
+        self.stack.pop();
+        deps?;
+        self.modules.push(module);
+        let idx = self.modules.len() - 1;
+        self.index.insert(String::new(), idx);
+        Ok(idx)
+    }
+
+    /// Find the file for a dotted module path, if any.
+    fn resolve_file(&self, dotted: &str) -> Option<PathBuf> {
+        let parts: Vec<&str> = dotted.split('.').collect();
+        for dir in &self.search_dirs {
+            let mut base = dir.clone();
+            for part in &parts {
+                base.push(part);
+            }
+            let file = base.with_extension("py");
+            if file.is_file() {
+                return Some(file);
+            }
+            let init = base.join("__init__.py");
+            if init.is_file() {
+                return Some(init);
+            }
+        }
+        None
+    }
+
+    fn is_namespace(&self, dotted: &str) -> bool {
+        let parts: Vec<&str> = dotted.split('.').collect();
+        self.search_dirs.iter().any(|dir| {
+            let mut base = dir.clone();
+            for part in &parts {
+                base.push(part);
+            }
+            base.is_dir()
+        })
+    }
+
+    fn load_module(
+        &mut self,
+        dotted: &str,
+        importer_display: &str,
+        line: usize,
+    ) -> Result<usize, String> {
+        if let Some(&idx) = self.index.get(dotted) {
+            return Ok(idx);
+        }
+        if self.stack.iter().any(|name| name == dotted) {
+            let start = self.stack.iter().position(|name| name == dotted).unwrap();
+            let mut chain: Vec<String> = self.stack[start..]
+                .iter()
+                .map(|name| if name.is_empty() { "<main>".to_string() } else { name.clone() })
+                .collect();
+            chain.push(dotted.to_string());
+            set_current_file(importer_display);
+            return Err(err(
+                line,
+                format!("import cycle: {}", chain.join(" -> ")),
+            ));
+        }
+        let (source, display, namespace) = match self.resolve_file(dotted) {
+            Some(path) => {
+                if let Some(main_path) = &self.main_path {
+                    if std::fs::canonicalize(&path).ok().as_ref() == Some(main_path) {
+                        set_current_file(importer_display);
+                        return Err(err(
+                            line,
+                            format!(
+                                "import cycle: '{dotted}' is the main file itself"
+                            ),
+                        ));
+                    }
+                }
+                if let Ok(canonical) = std::fs::canonicalize(&path) {
+                    if let Some(existing) = self.path_index.get(&canonical).cloned() {
+                        if let Some(&idx) = self.index.get(&existing) {
+                            self.index.insert(dotted.to_string(), idx);
+                            return Ok(idx);
+                        }
+                    }
+                    self.path_index.insert(canonical, dotted.to_string());
+                }
+                let source = std::fs::read_to_string(&path).map_err(|e| {
+                    set_current_file(importer_display);
+                    err(line, format!("cannot read {}: {e}", path.display()))
+                })?;
+                (source, path.display().to_string(), false)
+            }
+            None if dotted == "leds" => (
+                include_str!("../lib/leds.py").to_string(),
+                "lib/leds.py".to_string(),
+                false,
+            ),
+            None if self.is_namespace(dotted) => (String::new(), dotted.to_string(), true),
+            None => {
+                set_current_file(importer_display);
+                let searched: Vec<String> = self
+                    .search_dirs
+                    .iter()
+                    .map(|dir| dir.display().to_string())
+                    .collect();
+                return Err(err(
+                    line,
+                    format!(
+                        "module '{dotted}' not found; only 'machine' and \
+                         'time' are built in, other modules are loaded \
+                         from .py files (searched: {})",
+                        searched.join(", ")
+                    ),
+                ));
+            }
+        };
+        let stmts = if namespace {
+            Vec::new()
+        } else {
+            self.parse(&source, &display)?
+        };
+        let mut module = ModuleData {
+            dotted: dotted.to_string(),
+            display: display.clone(),
+            is_main: false,
+            namespace,
+            stmts,
+            symbols: HashMap::new(),
+            bindings: HashMap::new(),
+            builtin_names: HashSet::new(),
+            canonical_imports: Vec::new(),
+            rewritten: Vec::new(),
+        };
+        collect_own_symbols(&mut module)?;
+        self.stack.push(dotted.to_string());
+        let deps = self.load_dependencies(&module.stmts.clone(), &display);
+        self.stack.pop();
+        deps?;
+        self.modules.push(module);
+        let idx = self.modules.len() - 1;
+        self.index.insert(dotted.to_string(), idx);
+        Ok(idx)
+    }
+
+    /// Load every user module named by the top-level imports of
+    /// one file, recursively. Built-in imports need no file.
+    fn load_dependencies(
+        &mut self,
+        stmts: &[PyStmt],
+        display: &str,
+    ) -> Result<(), String> {
+        for stmt in stmts {
+            let PyStmtKind::Import(import) = &stmt.kind else {
+                continue;
+            };
+            match import {
+                PyImport::Modules(modules) => {
+                    for (path, _alias) in modules {
+                        if is_builtin_module(path) {
+                            continue;
+                        }
+                        // import paquete.modulo loads both levels.
+                        for end in 1..=path.len() {
+                            self.load_module(&path[..end].join("."), display, stmt.line)?;
+                        }
+                    }
+                }
+                PyImport::Names { module, names, star } => {
+                    if is_builtin_module(module) {
+                        continue;
+                    }
+                    for end in 1..=module.len() {
+                        self.load_module(&module[..end].join("."), display, stmt.line)?;
+                    }
+                    if !star {
+                        // from paquete import modulo: load the
+                        // submodule when the package does not define
+                        // that name itself.
+                        let parent = module.join(".");
+                        let parent_idx = self.index[&parent];
+                        for (name, _alias) in names {
+                            if self.modules[parent_idx].symbols.contains_key(name) {
+                                continue;
+                            }
+                            let sub = format!("{parent}.{name}");
+                            if self.resolve_file(&sub).is_some()
+                                || self.is_namespace(&sub)
+                            {
+                                self.load_module(&sub, display, stmt.line)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge(mut self, main_idx: usize) -> Result<Vec<PyStmt>, String> {
+        // Bindings need every module's own symbols; snapshot them
+        // so building bindings can borrow freely.
+        let symbols_snapshot: Vec<HashMap<String, Binding>> =
+            self.modules.iter().map(|m| m.symbols.clone()).collect();
+        let index = self.index.clone();
+        let public_snapshot: Vec<Vec<String>> =
+            self.modules.iter().map(|m| m.public_names()).collect();
+        let namespace_snapshot: Vec<bool> =
+            self.modules.iter().map(|m| m.namespace).collect();
+        for idx in 0..self.modules.len() {
+            build_bindings(
+                &mut self.modules[idx],
+                &symbols_snapshot,
+                &index,
+                &public_snapshot,
+                &namespace_snapshot,
+            )?;
+        }
+        for idx in 0..self.modules.len() {
+            let rewritten = rewrite_module(&self.modules, &index, idx)?;
+            self.modules[idx].rewritten = rewritten;
+        }
+
+        let mut merged: Vec<PyStmt> = Vec::new();
+        let mut imported_defs: Vec<PyStmt> = Vec::new();
+        // Modules are stored dependencies-first, main last.
+        for (idx, module) in self.modules.iter().enumerate() {
+            if idx == main_idx {
+                continue;
+            }
+            merged.extend(module.canonical_imports.iter().cloned());
+            for stmt in &module.rewritten {
+                match &stmt.kind {
+                    PyStmtKind::Def { .. } | PyStmtKind::Class { .. } => {
+                        imported_defs.push(stmt.clone())
+                    }
+                    _ => merged.push(stmt.clone()),
+                }
+            }
+        }
+        merged.extend(self.modules[main_idx].rewritten.iter().cloned());
+        merged.extend(imported_defs);
+
+        let merged = desugar_classes(merged)?;
+        Ok(prune_unreachable(merged))
+    }
+}
+
+/// Collect a module's own top-level names: functions, classes,
+/// variables (including assignments inside top-level if/while/for)
+/// and, for imported modules, compile-time constants.
+fn collect_own_symbols(module: &mut ModuleData) -> Result<(), String> {
+    set_current_file(&module.display);
+    let qualify = |module: &ModuleData, name: &str| {
+        if module.is_main {
+            name.to_string()
+        } else {
+            mangle(&module.dotted, name)
+        }
+    };
+    // Names assigned anywhere in the module (any scope): a
+    // constant must be assigned exactly once, at the top level,
+    // with a constant expression, and never touched again.
+    fn count_assignments(stmts: &[PyStmt], counts: &mut HashMap<String, usize>) {
+        for stmt in stmts {
+            match &stmt.kind {
+                PyStmtKind::Assign { name, .. }
+                | PyStmtKind::AugAssign { name, .. } => {
+                    *counts.entry(name.clone()).or_insert(0) += 1;
+                }
+                PyStmtKind::If { branches, els } => {
+                    for (_, body) in branches {
+                        count_assignments(body, counts);
+                    }
+                    count_assignments(els, counts);
+                }
+                PyStmtKind::While { body, .. } => count_assignments(body, counts),
+                PyStmtKind::For { var, body, .. } => {
+                    *counts.entry(var.clone()).or_insert(0) += 1;
+                    count_assignments(body, counts);
+                }
+                PyStmtKind::Def { body, .. } => count_assignments(body, counts),
+                PyStmtKind::Class { body, .. } => count_assignments(body, counts),
+                _ => {}
+            }
+        }
+    }
+    let mut assign_counts: HashMap<String, usize> = HashMap::new();
+    count_assignments(&module.stmts, &mut assign_counts);
+
+    fn collect_vars(
+        module: &ModuleData,
+        stmts: &[PyStmt],
+        symbols: &mut HashMap<String, Binding>,
+        qualify: &dyn Fn(&ModuleData, &str) -> String,
+    ) -> Result<(), String> {
+        for stmt in stmts {
+            match &stmt.kind {
+                PyStmtKind::Assign { name, .. } | PyStmtKind::AugAssign { name, .. } => {
+                    check_user_name(name, stmt.line)?;
+                    symbols
+                        .entry(name.clone())
+                        .or_insert_with(|| Binding::Var(qualify(module, name)));
+                }
+                PyStmtKind::If { branches, els } => {
+                    for (_, body) in branches {
+                        collect_vars(module, body, symbols, qualify)?;
+                    }
+                    collect_vars(module, els, symbols, qualify)?;
+                }
+                PyStmtKind::While { body, .. } => {
+                    collect_vars(module, body, symbols, qualify)?
+                }
+                PyStmtKind::For { var, body, .. } => {
+                    check_user_name(var, stmt.line)?;
+                    symbols
+                        .entry(var.clone())
+                        .or_insert_with(|| Binding::Var(qualify(module, var)));
+                    collect_vars(module, body, symbols, qualify)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    let mut symbols: HashMap<String, Binding> = HashMap::new();
+    for stmt in &module.stmts {
+        match &stmt.kind {
+            PyStmtKind::Def { name, .. } => {
+                check_user_name(name, stmt.line)?;
+                if symbols.contains_key(name) {
+                    return Err(err(
+                        stmt.line,
+                        format!("'{name}' is already defined in this module"),
+                    ));
+                }
+                symbols.insert(name.clone(), Binding::Func(qualify(module, name)));
+            }
+            PyStmtKind::Class { name, .. } => {
+                check_user_name(name, stmt.line)?;
+                if symbols.contains_key(name) {
+                    return Err(err(
+                        stmt.line,
+                        format!("'{name}' is already defined in this module"),
+                    ));
+                }
+                symbols.insert(name.clone(), Binding::Class(qualify(module, name)));
+            }
+            _ => {}
+        }
+    }
+    collect_vars(module, &module.stmts, &mut symbols, &qualify)?;
+    // A variable and a function/class with the same name: the
+    // function/class was inserted first, so check assignments.
+    for stmt in &module.stmts {
+        if let PyStmtKind::Assign { name, .. } = &stmt.kind {
+            if matches!(
+                symbols.get(name),
+                Some(Binding::Func(_)) | Some(Binding::Class(_))
+            ) {
+                return Err(err(
+                    stmt.line,
+                    format!(
+                        "'{name}' is a {} and cannot be assigned",
+                        symbols[name].describe()
+                    ),
+                ));
+            }
+        }
+    }
+    if !module.is_main {
+        for stmt in &module.stmts {
+            if let PyStmtKind::Assign { name, expr } = &stmt.kind {
+                // Only ALL-CAPS names become compile-time
+                // constants (the Python convention); a lowercase
+                // module variable stays assignable, including
+                // from other modules as modulo.variable = x.
+                let is_constant_name = name.chars().any(|c| c.is_ascii_alphabetic())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+                if is_constant_name
+                    && assign_counts.get(name).copied().unwrap_or(0) == 1
+                {
+                    if let Some(value) = const_eval(expr) {
+                        if (0..=255).contains(&value) {
+                            symbols.insert(name.clone(), Binding::Const(value));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    module.symbols = symbols;
+    Ok(())
+}
+
+fn canonical_import_stmt(import: PyImport, line: usize, file: &str) -> PyStmt {
+    PyStmt {
+        kind: PyStmtKind::Import(import),
+        line,
+        file: file.to_string(),
+    }
+}
+
+/// Resolve one module's import statements into name bindings.
+fn build_bindings(
+    module: &mut ModuleData,
+    symbols_snapshot: &[HashMap<String, Binding>],
+    index: &HashMap<String, usize>,
+    public_snapshot: &[Vec<String>],
+    namespace_snapshot: &[bool],
+) -> Result<(), String> {
+    set_current_file(&module.display);
+    let mut bindings: HashMap<String, Binding> = HashMap::new();
+    let mut builtin_names: HashSet<String> = HashSet::new();
+    let mut canonical: Vec<PyStmt> = Vec::new();
+
+    let bind = |bindings: &mut HashMap<String, Binding>,
+                    name: &str,
+                    binding: Binding,
+                    line: usize|
+     -> Result<(), String> {
+        check_user_name(name, line).or_else(|e| {
+            // Built-in aliases are user names too; the canonical
+            // names themselves never reach here as binding names
+            // unless the user wrote them, which is the error.
+            Err(e)
+        })?;
+        if module.symbols.contains_key(name) {
+            return Err(err(
+                line,
+                format!(
+                    "imported name '{name}' conflicts with the {name} \
+                     defined in this module; use an alias: ... as otro_nombre"
+                ),
+            ));
+        }
+        if bindings.contains_key(name) {
+            return Err(err(
+                line,
+                format!(
+                    "name '{name}' is imported twice; use an alias \
+                     for one of them: ... as otro_nombre"
+                ),
+            ));
+        }
+        bindings.insert(name.to_string(), binding);
+        Ok(())
+    };
+
+    for stmt in &module.stmts {
+        let PyStmtKind::Import(import) = &stmt.kind else {
+            continue;
+        };
+        let line = stmt.line;
+        match import {
+            PyImport::Modules(list) => {
+                for (path, alias) in list {
+                    if is_builtin_module(path) {
+                        let name = path[0].clone();
+                        builtin_names.insert(name.clone());
+                        canonical.push(canonical_import_stmt(
+                            PyImport::Modules(vec![(path.clone(), None)]),
+                            line,
+                            &module.display,
+                        ));
+                        if let Some(alias) = alias {
+                            bind(
+                                &mut bindings,
+                                alias,
+                                Binding::Builtin(name),
+                                line,
+                            )?;
+                        }
+                        continue;
+                    }
+                    let dotted = path.join(".");
+                    let bound_name = alias.clone().unwrap_or_else(|| path[0].clone());
+                    let target = if alias.is_some() {
+                        dotted
+                    } else {
+                        path[0].clone()
+                    };
+                    bind(&mut bindings, &bound_name, Binding::Module(target), line)?;
+                }
+            }
+            PyImport::Names { module: path, names, star } => {
+                if is_builtin_module(path) {
+                    if *star {
+                        return Err(err(
+                            line,
+                            format!(
+                                "'from {} import *' is not supported; name \
+                                 what you use",
+                                path[0]
+                            ),
+                        ));
+                    }
+                    let provided: &[&str] = if path[0] == "machine" {
+                        &["Pin", "ADC", "PWM"]
+                    } else {
+                        &["sleep", "sleep_ms", "sleep_us"]
+                    };
+                    for (name, alias) in names {
+                        if !provided.contains(&name.as_str()) {
+                            return Err(err(
+                                line,
+                                format!(
+                                    "'{}' only provides {} here, not '{name}'",
+                                    path[0],
+                                    format!(
+                                        "{} and {}",
+                                        provided[..provided.len() - 1].join(", "),
+                                        provided[provided.len() - 1]
+                                    )
+                                ),
+                            ));
+                        }
+                        builtin_names.insert(name.clone());
+                        canonical.push(canonical_import_stmt(
+                            PyImport::Names {
+                                module: path.clone(),
+                                names: vec![(name.clone(), None)],
+                                star: false,
+                            },
+                            line,
+                            &module.display,
+                        ));
+                        if let Some(alias) = alias {
+                            bind(
+                                &mut bindings,
+                                alias,
+                                Binding::Builtin(name.clone()),
+                                line,
+                            )?;
+                        }
+                    }
+                    continue;
+                }
+                let dotted = path.join(".");
+                let Some(&target_idx) = index.get(&dotted) else {
+                    return Err(err(line, format!("module '{dotted}' not found")));
+                };
+                let target_symbols = &symbols_snapshot[target_idx];
+                if *star {
+                    let mut public: Vec<&String> = target_symbols
+                        .keys()
+                        .filter(|name| !name.starts_with('_'))
+                        .collect();
+                    public.sort();
+                    for name in public {
+                        bind(
+                            &mut bindings,
+                            name,
+                            target_symbols[name].clone(),
+                            line,
+                        )?;
+                    }
+                    continue;
+                }
+                for (name, alias) in names {
+                    let bound_name = alias.clone().unwrap_or_else(|| name.clone());
+                    if let Some(symbol) = target_symbols.get(name) {
+                        bind(&mut bindings, &bound_name, symbol.clone(), line)?;
+                    } else {
+                        let sub = format!("{dotted}.{name}");
+                        if index.contains_key(&sub) {
+                            bind(
+                                &mut bindings,
+                                &bound_name,
+                                Binding::Module(sub),
+                                line,
+                            )?;
+                        } else {
+                            let available = &public_snapshot[target_idx];
+                            return Err(err(
+                                line,
+                                format!(
+                                    "module '{dotted}' has no name '{name}'{}",
+                                    if available.is_empty() {
+                                        if namespace_snapshot[target_idx] {
+                                            " (it is a package folder; import \
+                                             a submodule: from paquete import modulo)"
+                                                .to_string()
+                                        } else {
+                                            String::new()
+                                        }
+                                    } else {
+                                        format!(
+                                            " (it provides: {})",
+                                            available.join(", ")
+                                        )
+                                    }
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    module.bindings = bindings;
+    module.builtin_names = builtin_names;
+    module.canonical_imports = canonical;
+    Ok(())
+}
+
+// -- rewriting one module's names to qualified internal names -------------
+
+#[derive(Clone, Default)]
+struct RwScope {
+    params: HashSet<String>,
+    locals: HashSet<String>,
+    in_function: bool,
+    top_level: bool,
+}
+
+struct Rewriter<'a> {
+    modules: &'a [ModuleData],
+    index: &'a HashMap<String, usize>,
+    module_idx: usize,
+}
+
+impl<'a> Rewriter<'a> {
+    fn module(&self) -> &'a ModuleData {
+        &self.modules[self.module_idx]
+    }
+
+    fn qualify_local(&self, name: &str) -> String {
+        if self.module().is_main {
+            name.to_string()
+        } else {
+            mangle(&self.module().dotted, name)
+        }
+    }
+
+    fn apply_binding(&self, binding: &Binding, line: usize) -> Result<PyExpr, String> {
+        let kind = match binding {
+            Binding::Func(name) | Binding::Class(name) | Binding::Var(name) => {
+                PyExprKind::Name(name.clone())
+            }
+            Binding::Const(value) => PyExprKind::Int(*value),
+            Binding::Builtin(name) => PyExprKind::Name(name.clone()),
+            Binding::Module(dotted) => {
+                return Err(err(
+                    line,
+                    format!(
+                        "module '{dotted}' cannot be used as a value; \
+                         use {dotted}.nombre"
+                    ),
+                ));
+            }
+        };
+        Ok(PyExpr { kind, line })
+    }
+
+    fn rewrite_stmts(
+        &self,
+        stmts: &[PyStmt],
+        scope: &RwScope,
+    ) -> Result<Vec<PyStmt>, String> {
+        let mut out = Vec::new();
+        for stmt in stmts {
+            out.extend(self.rewrite_stmt(stmt, scope)?);
+        }
+        Ok(out)
+    }
+
+    fn rewrite_stmt(
+        &self,
+        stmt: &PyStmt,
+        scope: &RwScope,
+    ) -> Result<Vec<PyStmt>, String> {
+        set_current_file(&stmt.file);
+        let line = stmt.line;
+        let make = |kind: PyStmtKind| PyStmt {
+            kind,
+            line,
+            file: stmt.file.clone(),
+        };
+        match &stmt.kind {
+            PyStmtKind::Import(import) => {
+                if !scope.top_level {
+                    return Err(err(
+                        line,
+                        "imports must be at the top level of the file",
+                    ));
+                }
+                if !self.module().is_main {
+                    // Imported modules: canonical built-in imports
+                    // are prepended at merge time; user imports
+                    // were resolved into bindings.
+                    return Ok(Vec::new());
+                }
+                // Main: keep built-in imports in place (canonical
+                // form), drop user imports. Use-before-import in
+                // main stays an error, as before.
+                let mut out = Vec::new();
+                match import {
+                    PyImport::Modules(list) => {
+                        for (path, _alias) in list {
+                            if is_builtin_module(path) {
+                                out.push(make(PyStmtKind::Import(
+                                    PyImport::Modules(vec![(path.clone(), None)]),
+                                )));
+                            }
+                        }
+                    }
+                    PyImport::Names { module: path, names, star } => {
+                        if is_builtin_module(path) && !star {
+                            for (name, _alias) in names {
+                                out.push(make(PyStmtKind::Import(
+                                    PyImport::Names {
+                                        module: path.clone(),
+                                        names: vec![(name.clone(), None)],
+                                        star: false,
+                                    },
+                                )));
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            PyStmtKind::Def { name, params, body } => {
+                let mut inner = RwScope {
+                    params: params.iter().cloned().collect(),
+                    locals: assigned_names(body),
+                    in_function: true,
+                    top_level: false,
+                };
+                for param in params {
+                    inner.locals.remove(param);
+                }
+                let new_name = if scope.top_level {
+                    match self.module().symbols.get(name) {
+                        Some(Binding::Func(mangled)) => mangled.clone(),
+                        _ => name.clone(),
+                    }
+                } else {
+                    name.clone()
+                };
+                Ok(vec![make(PyStmtKind::Def {
+                    name: new_name,
+                    params: params.clone(),
+                    body: self.rewrite_stmts(body, &inner)?,
+                })])
+            }
+            PyStmtKind::Class { name, body } => {
+                if !scope.top_level {
+                    return Err(err(
+                        line,
+                        format!(
+                            "class {name} is only allowed at the top level of a file"
+                        ),
+                    ));
+                }
+                let new_name = match self.module().symbols.get(name) {
+                    Some(Binding::Class(mangled)) => mangled.clone(),
+                    _ => name.clone(),
+                };
+                let mut new_body = Vec::new();
+                for item in body {
+                    match &item.kind {
+                        PyStmtKind::Def { name: method, params, body } => {
+                            let mut inner = RwScope {
+                                params: params.iter().cloned().collect(),
+                                locals: assigned_names(body),
+                                in_function: true,
+                                top_level: false,
+                            };
+                            for param in params {
+                                inner.locals.remove(param);
+                            }
+                            new_body.push(PyStmt {
+                                kind: PyStmtKind::Def {
+                                    name: method.clone(),
+                                    params: params.clone(),
+                                    body: self.rewrite_stmts(body, &inner)?,
+                                },
+                                line: item.line,
+                                file: item.file.clone(),
+                            });
+                        }
+                        _ => new_body.push(item.clone()),
+                    }
+                }
+                Ok(vec![make(PyStmtKind::Class {
+                    name: new_name,
+                    body: new_body,
+                })])
+            }
+            PyStmtKind::Assign { name, expr } => {
+                // Module constants are substituted, not emitted.
+                if scope.top_level
+                    && matches!(self.module().symbols.get(name), Some(Binding::Const(_)))
+                {
+                    return Ok(Vec::new());
+                }
+                let target = self.assign_target(name, line, scope)?;
+                Ok(vec![make(PyStmtKind::Assign {
+                    name: target,
+                    expr: self.rewrite_expr(expr, scope)?,
+                })])
+            }
+            PyStmtKind::AugAssign { name, op, expr } => {
+                let target = self.assign_target(name, line, scope)?;
+                Ok(vec![make(PyStmtKind::AugAssign {
+                    name: target,
+                    op: *op,
+                    expr: self.rewrite_expr(expr, scope)?,
+                })])
+            }
+            PyStmtKind::AssignAttr { obj, attr, expr } => {
+                // modulo.variable = expr: assignment to a module
+                // global through its qualified name.
+                let qualified = PyExpr {
+                    kind: PyExprKind::Attr(Box::new(obj.clone()), attr.clone()),
+                    line,
+                };
+                if let Some(resolved) = self.resolve_module_attr(&qualified, scope)? {
+                    if let PyExprKind::Name(target) = resolved.kind {
+                        return Ok(vec![make(PyStmtKind::Assign {
+                            name: target,
+                            expr: self.rewrite_expr(expr, scope)?,
+                        })]);
+                    }
+                    return Err(err(
+                        line,
+                        format!(
+                            "cannot assign to '{attr}': module constants                              (ALL-CAPS names) are fixed at compile time"
+                        ),
+                    ));
+                }
+                Ok(vec![make(PyStmtKind::AssignAttr {
+                    obj: self.rewrite_expr(obj, scope)?,
+                    attr: attr.clone(),
+                    expr: self.rewrite_expr(expr, scope)?,
+                })])
+            }
+            PyStmtKind::AugAssignAttr { obj, attr, op, expr } => {
+                let qualified = PyExpr {
+                    kind: PyExprKind::Attr(Box::new(obj.clone()), attr.clone()),
+                    line,
+                };
+                if let Some(resolved) = self.resolve_module_attr(&qualified, scope)? {
+                    if let PyExprKind::Name(target) = resolved.kind {
+                        return Ok(vec![make(PyStmtKind::AugAssign {
+                            name: target,
+                            op: *op,
+                            expr: self.rewrite_expr(expr, scope)?,
+                        })]);
+                    }
+                    return Err(err(
+                        line,
+                        format!(
+                            "cannot assign to '{attr}': module constants                              (ALL-CAPS names) are fixed at compile time"
+                        ),
+                    ));
+                }
+                Ok(vec![make(PyStmtKind::AugAssignAttr {
+                    obj: self.rewrite_expr(obj, scope)?,
+                    attr: attr.clone(),
+                    op: *op,
+                    expr: self.rewrite_expr(expr, scope)?,
+                })])
+            }
+            PyStmtKind::ExprStmt(expr) => Ok(vec![make(PyStmtKind::ExprStmt(
+                self.rewrite_expr(expr, scope)?,
+            ))]),
+            PyStmtKind::If { branches, els } => {
+                let inner = RwScope { top_level: false, ..scope.clone() };
+                let mut new_branches = Vec::new();
+                for (cond, body) in branches {
+                    new_branches.push((
+                        self.rewrite_expr(cond, scope)?,
+                        self.rewrite_stmts(body, &inner)?,
+                    ));
+                }
+                Ok(vec![make(PyStmtKind::If {
+                    branches: new_branches,
+                    els: self.rewrite_stmts(els, &inner)?,
+                })])
+            }
+            PyStmtKind::While { cond, body } => {
+                let inner = RwScope { top_level: false, ..scope.clone() };
+                Ok(vec![make(PyStmtKind::While {
+                    cond: self.rewrite_expr(cond, scope)?,
+                    body: self.rewrite_stmts(body, &inner)?,
+                })])
+            }
+            PyStmtKind::For { var, iter, body } => {
+                let target = self.assign_target(var, line, scope)?;
+                let inner = RwScope { top_level: false, ..scope.clone() };
+                Ok(vec![make(PyStmtKind::For {
+                    var: target,
+                    iter: self.rewrite_expr(iter, scope)?,
+                    body: self.rewrite_stmts(body, &inner)?,
+                })])
+            }
+            PyStmtKind::Return(expr) => Ok(vec![make(PyStmtKind::Return(
+                match expr {
+                    Some(expr) => Some(self.rewrite_expr(expr, scope)?),
+                    None => None,
+                },
+            ))]),
+            PyStmtKind::Pass | PyStmtKind::Break | PyStmtKind::Continue => {
+                Ok(vec![stmt.clone()])
+            }
+        }
+    }
+
+    fn assign_target(
+        &self,
+        name: &str,
+        line: usize,
+        scope: &RwScope,
+    ) -> Result<String, String> {
+        if scope.params.contains(name) {
+            return Ok(name.to_string());
+        }
+        if let Some(binding) = self.module().bindings.get(name) {
+            return Err(err(
+                line,
+                format!(
+                    "cannot assign to imported name '{name}' ({}); \
+                     assign to a variable of this module instead",
+                    binding.describe()
+                ),
+            ));
+        }
+        match self.module().symbols.get(name) {
+            Some(Binding::Var(mangled)) => Ok(mangled.clone()),
+            Some(Binding::Const(_)) => Err(err(
+                line,
+                format!(
+                    "cannot assign to constant '{name}' (module \
+                     constants are fixed at compile time)"
+                ),
+            )),
+            Some(other) => Err(err(
+                line,
+                format!("'{name}' is a {} and cannot be assigned", other.describe()),
+            )),
+            None => {
+                if scope.in_function && scope.locals.contains(name) {
+                    Ok(self.qualify_local(name))
+                } else if scope.top_level {
+                    Ok(self.qualify_local(name))
+                } else {
+                    // Assignment inside a top-level if/while/for in
+                    // an imported module: a module global.
+                    Ok(self.qualify_local(name))
+                }
+            }
+        }
+    }
+
+    fn rewrite_expr(
+        &self,
+        expr: &PyExpr,
+        scope: &RwScope,
+    ) -> Result<PyExpr, String> {
+        let line = expr.line;
+        match &expr.kind {
+            PyExprKind::Name(name) => {
+                if scope.params.contains(name) {
+                    return Ok(expr.clone());
+                }
+                if let Some(binding) = self.module().lookup(name) {
+                    // A function-local assignment shadows nothing:
+                    // assigning an imported/own name was already
+                    // rejected or qualified as the module global.
+                    return self.apply_binding(binding, line);
+                }
+                if scope.in_function && scope.locals.contains(name) {
+                    return Ok(PyExpr {
+                        kind: PyExprKind::Name(self.qualify_local(name)),
+                        line,
+                    });
+                }
+                if BUILTIN_NAMES.contains(&name.as_str())
+                    && !self.module().builtin_names.contains(name)
+                {
+                    let hint = match name.as_str() {
+                        "Pin" | "ADC" | "PWM" => {
+                            format!("add 'from machine import {name}' at the top of this file")
+                        }
+                        "machine" => "add 'import machine' at the top of this file".to_string(),
+                        "time" => "add 'import time' at the top of this file".to_string(),
+                        other => {
+                            format!("add 'from time import {other}' at the top of this file")
+                        }
+                    };
+                    return Err(err(line, format!("'{name}' is not imported; {hint}")));
+                }
+                Ok(expr.clone())
+            }
+            PyExprKind::Attr(_, _) => {
+                if let Some(resolved) = self.resolve_module_attr(expr, scope)? {
+                    return Ok(resolved);
+                }
+                let PyExprKind::Attr(obj, attr) = &expr.kind else {
+                    unreachable!()
+                };
+                Ok(PyExpr {
+                    kind: PyExprKind::Attr(
+                        Box::new(self.rewrite_expr(obj, scope)?),
+                        attr.clone(),
+                    ),
+                    line,
+                })
+            }
+            PyExprKind::Call { func, args, kwargs } => Ok(PyExpr {
+                kind: PyExprKind::Call {
+                    func: Box::new(self.rewrite_expr(func, scope)?),
+                    args: args
+                        .iter()
+                        .map(|arg| self.rewrite_expr(arg, scope))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    kwargs: kwargs
+                        .iter()
+                        .map(|(name, value)| {
+                            Ok((name.clone(), self.rewrite_expr(value, scope)?))
+                        })
+                        .collect::<Result<Vec<_>, String>>()?,
+                },
+                line,
+            }),
+            PyExprKind::Bin(left, op, right) => Ok(PyExpr {
+                kind: PyExprKind::Bin(
+                    Box::new(self.rewrite_expr(left, scope)?),
+                    *op,
+                    Box::new(self.rewrite_expr(right, scope)?),
+                ),
+                line,
+            }),
+            PyExprKind::BoolOp(word, left, right) => Ok(PyExpr {
+                kind: PyExprKind::BoolOp(
+                    word,
+                    Box::new(self.rewrite_expr(left, scope)?),
+                    Box::new(self.rewrite_expr(right, scope)?),
+                ),
+                line,
+            }),
+            PyExprKind::Compare(left, op, right) => Ok(PyExpr {
+                kind: PyExprKind::Compare(
+                    Box::new(self.rewrite_expr(left, scope)?),
+                    *op,
+                    Box::new(self.rewrite_expr(right, scope)?),
+                ),
+                line,
+            }),
+            PyExprKind::Neg(inner) => Ok(PyExpr {
+                kind: PyExprKind::Neg(Box::new(self.rewrite_expr(inner, scope)?)),
+                line,
+            }),
+            PyExprKind::Not(inner) => Ok(PyExpr {
+                kind: PyExprKind::Not(Box::new(self.rewrite_expr(inner, scope)?)),
+                line,
+            }),
+            _ => Ok(expr.clone()),
+        }
+    }
+
+    /// Resolve `modulo.nombre`, `paquete.modulo.funcion`,
+    /// `modulo.led.on` (attribute of a module-level pin) and
+    /// friends. Returns None when the base is not a module.
+    fn resolve_module_attr(
+        &self,
+        expr: &PyExpr,
+        scope: &RwScope,
+    ) -> Result<Option<PyExpr>, String> {
+        // Flatten the attribute chain: base.name1.name2...
+        let mut segments: Vec<String> = Vec::new();
+        let mut base = expr;
+        while let PyExprKind::Attr(obj, attr) = &base.kind {
+            segments.push(attr.clone());
+            base = obj;
+        }
+        segments.reverse();
+        let PyExprKind::Name(base_name) = &base.kind else {
+            return Ok(None);
+        };
+        if scope.params.contains(base_name) {
+            return Ok(None);
+        }
+        let Some(Binding::Module(dotted)) = self.module().bindings.get(base_name)
+        else {
+            return Ok(None);
+        };
+        let mut current = dotted.clone();
+        let mut i = 0;
+        while i < segments.len() {
+            let segment = &segments[i];
+            let sub = format!("{current}.{segment}");
+            if self.index.contains_key(&sub) {
+                current = sub;
+                i += 1;
+                continue;
+            }
+            let Some(&idx) = self.index.get(&current) else {
+                return Err(err(
+                    expr.line,
+                    format!("module '{current}' not found"),
+                ));
+            };
+            let target = &self.modules[idx];
+            match target.symbols.get(segment) {
+                Some(binding) => {
+                    let rest = &segments[i + 1..];
+                    if rest.is_empty() {
+                        return Ok(Some(self.apply_binding(binding, expr.line)?));
+                    }
+                    if rest.len() == 1 {
+                        if let Binding::Var(mangled) = binding {
+                            return Ok(Some(PyExpr {
+                                kind: PyExprKind::Attr(
+                                    Box::new(PyExpr {
+                                        kind: PyExprKind::Name(mangled.clone()),
+                                        line: expr.line,
+                                    }),
+                                    rest[0].clone(),
+                                ),
+                                line: expr.line,
+                            }));
+                        }
+                    }
+                    return Err(err(
+                        expr.line,
+                        format!(
+                            "'{current}.{segment}' is a {} and has no \
+                             attribute '{}'",
+                            binding.describe(),
+                            rest[0]
+                        ),
+                    ));
+                }
+                None => {
+                    let available = target.public_names();
+                    return Err(err(
+                        expr.line,
+                        format!(
+                            "module '{current}' has no name '{segment}'{}",
+                            if available.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (it provides: {})", available.join(", "))
+                            }
+                        ),
+                    ));
+                }
+            }
+        }
+        Err(err(
+            expr.line,
+            format!(
+                "module '{current}' cannot be used as a value; \
+                 use {current}.nombre"
+            ),
+        ))
+    }
+}
+
+fn assigned_names(stmts: &[PyStmt]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    fn walk(stmts: &[PyStmt], names: &mut HashSet<String>) {
+        for stmt in stmts {
+            match &stmt.kind {
+                PyStmtKind::Assign { name, .. }
+                | PyStmtKind::AugAssign { name, .. } => {
+                    names.insert(name.clone());
+                }
+                PyStmtKind::If { branches, els } => {
+                    for (_, body) in branches {
+                        walk(body, names);
+                    }
+                    walk(els, names);
+                }
+                PyStmtKind::While { body, .. } => walk(body, names),
+                PyStmtKind::For { var, body, .. } => {
+                    names.insert(var.clone());
+                    walk(body, names);
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(stmts, &mut names);
+    names
+}
+
+fn rewrite_module(
+    modules: &[ModuleData],
+    index: &HashMap<String, usize>,
+    idx: usize,
+) -> Result<Vec<PyStmt>, String> {
+    let rewriter = Rewriter {
+        modules,
+        index,
+        module_idx: idx,
+    };
+    let scope = RwScope {
+        top_level: true,
+        ..RwScope::default()
+    };
+    rewriter.rewrite_stmts(&modules[idx].stmts, &scope)
+}
+
+/// Names called anywhere in a statement list (plain `nombre(...)`
+/// calls; method calls were desugared to plain calls already).
+fn collect_call_names(stmts: &[PyStmt], out: &mut HashSet<String>) {
+    fn in_expr(expr: &PyExpr, out: &mut HashSet<String>) {
+        match &expr.kind {
+            PyExprKind::Call { func, args, kwargs } => {
+                if let PyExprKind::Name(name) = &func.kind {
+                    out.insert(name.clone());
+                }
+                in_expr(func, out);
+                for arg in args {
+                    in_expr(arg, out);
+                }
+                for (_, value) in kwargs {
+                    in_expr(value, out);
+                }
+            }
+            PyExprKind::Bin(left, _, right)
+            | PyExprKind::BoolOp(_, left, right)
+            | PyExprKind::Compare(left, _, right) => {
+                in_expr(left, out);
+                in_expr(right, out);
+            }
+            PyExprKind::Neg(inner) | PyExprKind::Not(inner) => in_expr(inner, out),
+            PyExprKind::Attr(obj, _) => in_expr(obj, out),
+            _ => {}
+        }
+    }
+    for stmt in stmts {
+        match &stmt.kind {
+            PyStmtKind::Assign { expr, .. }
+            | PyStmtKind::AugAssign { expr, .. }
+            | PyStmtKind::ExprStmt(expr) => in_expr(expr, out),
+            PyStmtKind::AssignAttr { obj, expr, .. }
+            | PyStmtKind::AugAssignAttr { obj, expr, .. } => {
+                in_expr(obj, out);
+                in_expr(expr, out);
+            }
+            PyStmtKind::If { branches, els } => {
+                for (cond, body) in branches {
+                    in_expr(cond, out);
+                    collect_call_names(body, out);
+                }
+                collect_call_names(els, out);
+            }
+            PyStmtKind::While { cond, body } => {
+                in_expr(cond, out);
+                collect_call_names(body, out);
+            }
+            PyStmtKind::For { iter, body, .. } => {
+                in_expr(iter, out);
+                collect_call_names(body, out);
+            }
+            PyStmtKind::Return(Some(expr)) => in_expr(expr, out),
+            _ => {}
+        }
+    }
+}
+
+/// Drop imported-module and generated class-method functions that
+/// nothing calls, so unused library code costs no flash. The main
+/// file's own functions are always kept, exactly as before.
+fn prune_unreachable(stmts: Vec<PyStmt>) -> Vec<PyStmt> {
+    let prunable = |name: &str| name.starts_with("__mod_") || name.starts_with("__cls_");
+    let mut graph: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut roots: HashSet<String> = HashSet::new();
+    for stmt in &stmts {
+        match &stmt.kind {
+            PyStmtKind::Def { name, body, .. } => {
+                let mut calls = HashSet::new();
+                collect_call_names(body, &mut calls);
+                graph.insert(name.clone(), calls);
+                if !prunable(name) {
+                    roots.insert(name.clone());
+                }
+            }
+            _ => collect_call_names(std::slice::from_ref(stmt), &mut roots),
+        }
+    }
+    let mut reachable: HashSet<String> = HashSet::new();
+    let mut work: Vec<String> = roots.into_iter().collect();
+    while let Some(name) = work.pop() {
+        if reachable.insert(name.clone()) {
+            if let Some(calls) = graph.get(&name) {
+                work.extend(calls.iter().cloned());
+            }
+        }
+    }
+    stmts
+        .into_iter()
+        .filter(|stmt| match &stmt.kind {
+            PyStmtKind::Def { name, .. } => {
+                !prunable(name) || reachable.contains(name)
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+
+// ---------------------------------------------------------------------------
+// Classes: static instances, desugared before translation.
+//
+// A class is a compile-time template. Each instance created at
+// the top level (`led = Led(Pin("RB0", Pin.OUT))`) reserves its
+// u8 fields as ordinary variables (`led__estado`), a Pin/ADC/PWM
+// field becomes a named pin object (`led__pin`), and every method
+// compiles to a plain function per instance
+// (`__cls_Led__alternar__led`) with `self` resolved to that
+// instance. No inheritance, no dynamic attributes, no objects as
+// parameters or return values: instances are static, like
+// everything else on a 368-byte-RAM microcontroller.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FieldKind {
+    U8,
+    Pin,
+    Adc,
+    Pwm,
+    /// `self.pin = pin` in __init__: the kind is decided by the
+    /// argument each instance passes (a Pin/ADC/PWM constructor
+    /// or object, or a plain u8 value).
+    Param,
+}
+
+#[derive(Clone)]
+struct MethodInfo {
+    params: Vec<String>,
+    body: Vec<PyStmt>,
+    line: usize,
+    file: String,
+}
+
+#[derive(Clone)]
+struct FieldInfo {
+    name: String,
+    kind: FieldKind,
+    /// For FieldKind::Param, the __init__ parameter it comes from.
+    param: Option<String>,
+}
+
+#[derive(Clone)]
+struct ClassInfo {
+    display: String,
+    methods: HashMap<String, MethodInfo>,
+    fields: Vec<FieldInfo>,
+}
+
+impl ClassInfo {
+    fn field(&self, name: &str) -> Option<&FieldInfo> {
+        self.fields.iter().find(|field| field.name == name)
+    }
+}
+
+#[derive(Clone)]
+struct InstanceInfo {
+    class_name: String,
+    /// Canonical instance name (aliases point here).
+    canonical: String,
+    /// Resolved kind per field name.
+    field_kinds: HashMap<String, FieldKind>,
+}
+
+fn constructor_kind(expr: &PyExpr) -> Option<FieldKind> {
+    let PyExprKind::Call { func, .. } = &expr.kind else {
+        return None;
+    };
+    match &func.kind {
+        PyExprKind::Name(name) => match name.as_str() {
+            "Pin" => Some(FieldKind::Pin),
+            "ADC" => Some(FieldKind::Adc),
+            "PWM" => Some(FieldKind::Pwm),
+            _ => None,
+        },
+        PyExprKind::Attr(obj, attr)
+            if matches!(&obj.kind, PyExprKind::Name(name) if name == "machine") =>
+        {
+            match attr.as_str() {
+                "Pin" => Some(FieldKind::Pin),
+                "ADC" => Some(FieldKind::Adc),
+                "PWM" => Some(FieldKind::Pwm),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_classes(
+    stmts: Vec<PyStmt>,
+) -> Result<(HashMap<String, ClassInfo>, Vec<PyStmt>), String> {
+    let mut classes: HashMap<String, ClassInfo> = HashMap::new();
+    let mut rest: Vec<PyStmt> = Vec::new();
+    for stmt in stmts {
+        let PyStmtKind::Class { name, body } = &stmt.kind else {
+            rest.push(stmt);
+            continue;
+        };
+        set_current_file(&stmt.file);
+        let display = name
+            .rsplit("__")
+            .next()
+            .unwrap_or(name.as_str())
+            .to_string();
+        let mut methods: HashMap<String, MethodInfo> = HashMap::new();
+        for item in body {
+            match &item.kind {
+                PyStmtKind::Def { name: method, params, body } => {
+                    set_current_file(&item.file);
+                    if params.is_empty() {
+                        return Err(err(
+                            item.line,
+                            format!(
+                                "method '{method}' of class {display} needs \
+                                 'self' as its first parameter: \
+                                 def {method}(self, ...):"
+                            ),
+                        ));
+                    }
+                    if methods.contains_key(method) {
+                        return Err(err(
+                            item.line,
+                            format!(
+                                "method '{method}' is defined twice in \
+                                 class {display}"
+                            ),
+                        ));
+                    }
+                    methods.insert(
+                        method.clone(),
+                        MethodInfo {
+                            params: params.clone(),
+                            body: body.clone(),
+                            line: item.line,
+                            file: item.file.clone(),
+                        },
+                    );
+                }
+                PyStmtKind::Pass => {}
+                PyStmtKind::Assign { name: attr, .. } => {
+                    return Err(err(
+                        item.line,
+                        format!(
+                            "class attributes are not supported \
+                             ('{attr}' in class {display}); set fields \
+                             in __init__: self.{attr} = ..."
+                        ),
+                    ));
+                }
+                PyStmtKind::Class { name: inner, .. } => {
+                    return Err(err(
+                        item.line,
+                        format!(
+                            "nested classes are not supported ('{inner}' \
+                             inside {display}); define it at the top level"
+                        ),
+                    ));
+                }
+                _ => {
+                    return Err(err(
+                        item.line,
+                        format!(
+                            "only def methods can go inside class \
+                             {display}"
+                        ),
+                    ));
+                }
+            }
+        }
+        // Discover fields from self.x assignments in any method.
+        let mut fields: Vec<FieldInfo> = Vec::new();
+        let mut field_index: HashMap<String, usize> = HashMap::new();
+        for (method_name, method) in &methods {
+            let self_name = &method.params[0];
+            fn scan(
+                stmts: &[PyStmt],
+                self_name: &str,
+                method_name: &str,
+                method: &MethodInfo,
+                display: &str,
+                fields: &mut Vec<FieldInfo>,
+                field_index: &mut HashMap<String, usize>,
+            ) -> Result<(), String> {
+                for stmt in stmts {
+                    set_current_file(&stmt.file);
+                    match &stmt.kind {
+                        PyStmtKind::AssignAttr { obj, attr, expr } => {
+                            if matches!(&obj.kind, PyExprKind::Name(name) if name == self_name)
+                            {
+                                let (kind, param) = if let Some(kind) =
+                                    constructor_kind(expr)
+                                {
+                                    if method_name != "__init__" {
+                                        return Err(err(
+                                            stmt.line,
+                                            format!(
+                                                "field 'self.{attr}' of class \
+                                                 {display} is a Pin/ADC/PWM; \
+                                                 create it in __init__, not \
+                                                 in {method_name}"
+                                            ),
+                                        ));
+                                    }
+                                    (kind, None)
+                                } else if method_name == "__init__"
+                                    && matches!(&expr.kind, PyExprKind::Name(name)
+                                        if method.params[1..].contains(name))
+                                {
+                                    let PyExprKind::Name(param) = &expr.kind else {
+                                        unreachable!()
+                                    };
+                                    (FieldKind::Param, Some(param.clone()))
+                                } else {
+                                    (FieldKind::U8, None)
+                                };
+                                match field_index.get(attr) {
+                                    Some(&idx) => {
+                                        let existing = &fields[idx];
+                                        let compatible = existing.kind == kind
+                                            || (existing.kind == FieldKind::Param
+                                                && kind == FieldKind::U8)
+                                            || (existing.kind == FieldKind::U8
+                                                && kind == FieldKind::Param);
+                                        if !compatible {
+                                            return Err(err(
+                                                stmt.line,
+                                                format!(
+                                                    "field 'self.{attr}' of class \
+                                                     {display} is assigned \
+                                                     incompatible kinds of value"
+                                                ),
+                                            ));
+                                        }
+                                        if existing.kind == FieldKind::U8
+                                            && kind == FieldKind::Param
+                                        {
+                                            fields[idx].kind = FieldKind::Param;
+                                            fields[idx].param = param;
+                                        }
+                                    }
+                                    None => {
+                                        field_index.insert(attr.clone(), fields.len());
+                                        fields.push(FieldInfo {
+                                            name: attr.clone(),
+                                            kind,
+                                            param,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        PyStmtKind::AugAssignAttr { obj, attr, .. } => {
+                            if matches!(&obj.kind, PyExprKind::Name(name) if name == self_name)
+                                && !field_index.contains_key(attr)
+                            {
+                                field_index.insert(attr.clone(), fields.len());
+                                fields.push(FieldInfo {
+                                    name: attr.clone(),
+                                    kind: FieldKind::U8,
+                                    param: None,
+                                });
+                            }
+                        }
+                        PyStmtKind::If { branches, els } => {
+                            for (_, body) in branches {
+                                scan(body, self_name, method_name, method, display, fields, field_index)?;
+                            }
+                            scan(els, self_name, method_name, method, display, fields, field_index)?;
+                        }
+                        PyStmtKind::While { body, .. }
+                        | PyStmtKind::For { body, .. } => {
+                            scan(body, self_name, method_name, method, display, fields, field_index)?;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            scan(
+                &method.body,
+                self_name,
+                method_name,
+                method,
+                &display,
+                &mut fields,
+                &mut field_index,
+            )?;
+        }
+        if classes.contains_key(name) {
+            return Err(err(
+                stmt.line,
+                format!("class {display} is already defined"),
+            ));
+        }
+        classes.insert(
+            name.clone(),
+            ClassInfo {
+                display,
+                methods,
+                fields,
+            },
+        );
+    }
+    Ok((classes, rest))
+}
+
+struct Desugar {
+    classes: HashMap<String, ClassInfo>,
+    instances: HashMap<String, InstanceInfo>,
+    generated: Vec<PyStmt>,
+    generated_names: HashSet<String>,
+    /// Names of pin/ADC/PWM objects created at the top level, to
+    /// tell `Led(led_existente)` from `Led(5)`.
+    hardware_objects: HashMap<String, FieldKind>,
+}
+
+#[derive(Clone, Default)]
+struct DsScope {
+    params: HashSet<String>,
+    /// Instance that `self` refers to, inside a generated method.
+    self_instance: Option<String>,
+    self_name: Option<String>,
+    top_level: bool,
+}
+
+impl Desugar {
+    fn class_of(&self, instance: &str) -> &ClassInfo {
+        let info = &self.instances[instance];
+        &self.classes[&info.class_name]
+    }
+
+    fn field_kind(&self, instance: &str, field: &str) -> Option<FieldKind> {
+        self.instances[instance]
+            .field_kinds
+            .get(field)
+            .copied()
+    }
+
+    fn method_function_name(class: &str, method: &str, instance: &str) -> String {
+        let sanitize = |text: &str| {
+            text.chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                .collect::<String>()
+        };
+        format!(
+            "__cls_{}__{}__{}",
+            sanitize(class),
+            sanitize(method),
+            sanitize(instance)
+        )
+    }
+
+    /// Generate (once) the plain function behind
+    /// `instance.method(...)` and return its name.
+    fn ensure_method(
+        &mut self,
+        instance: &str,
+        method: &str,
+        line: usize,
+        file: &str,
+    ) -> Result<String, String> {
+        let canonical = self.instances[instance].canonical.clone();
+        let class_name = self.instances[instance].class_name.clone();
+        let class = &self.classes[&class_name];
+        let Some(method_info) = class.methods.get(method) else {
+            set_current_file(file);
+            let mut available: Vec<&String> = class.methods.keys().collect();
+            available.sort();
+            return Err(err(
+                line,
+                format!(
+                    "class {} has no method '{method}'{}",
+                    class.display,
+                    if available.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " (it provides: {})",
+                            available
+                                .iter()
+                                .map(|name| name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
+                ),
+            ));
+        };
+        let function_name =
+            Self::method_function_name(&class_name, method, &canonical);
+        if self.generated_names.contains(&function_name) {
+            return Ok(function_name);
+        }
+        self.generated_names.insert(function_name.clone());
+        // Parameters: drop self, and drop __init__ parameters that
+        // became hardware fields (the pin object is created at
+        // the instantiation site, not passed in).
+        let instance_info = self.instances[&canonical].clone();
+        let mut params: Vec<String> = Vec::new();
+        for param in &method_info.params[1..] {
+            let consumed = method == "__init__"
+                && class.fields.iter().any(|field| {
+                    field.param.as_deref() == Some(param.as_str())
+                        && matches!(
+                            instance_info.field_kinds.get(&field.name),
+                            Some(FieldKind::Pin | FieldKind::Adc | FieldKind::Pwm)
+                        )
+                });
+            if !consumed {
+                params.push(param.clone());
+            }
+        }
+        let body = method_info.body.clone();
+        let method_line = method_info.line;
+        let method_file = method_info.file.clone();
+        let self_name = method_info.params[0].clone();
+        let scope = DsScope {
+            params: params.iter().cloned().collect(),
+            self_instance: Some(canonical.clone()),
+            self_name: Some(self_name),
+            top_level: false,
+        };
+        let body = self.desugar_stmts(&body, &scope)?;
+        self.generated.push(PyStmt {
+            kind: PyStmtKind::Def {
+                name: function_name.clone(),
+                params,
+                body,
+            },
+            line: method_line,
+            file: method_file,
+        });
+        Ok(function_name)
+    }
+
+    fn desugar_stmts(
+        &mut self,
+        stmts: &[PyStmt],
+        scope: &DsScope,
+    ) -> Result<Vec<PyStmt>, String> {
+        let mut out = Vec::new();
+        for stmt in stmts {
+            out.extend(self.desugar_stmt(stmt, scope)?);
+        }
+        Ok(out)
+    }
+
+    fn desugar_stmt(
+        &mut self,
+        stmt: &PyStmt,
+        scope: &DsScope,
+    ) -> Result<Vec<PyStmt>, String> {
+        set_current_file(&stmt.file);
+        let line = stmt.line;
+        let make = |kind: PyStmtKind| PyStmt {
+            kind,
+            line,
+            file: stmt.file.clone(),
+        };
+        match &stmt.kind {
+            PyStmtKind::Class { name, .. } => Err(err(
+                line,
+                format!(
+                    "class {name} is only allowed at the top level of a file"
+                ),
+            )),
+            PyStmtKind::Def { name, params, body } => {
+                let inner = DsScope {
+                    params: params.iter().cloned().collect(),
+                    self_instance: None,
+                    self_name: None,
+                    top_level: false,
+                };
+                Ok(vec![make(PyStmtKind::Def {
+                    name: name.clone(),
+                    params: params.clone(),
+                    body: self.desugar_stmts(body, &inner)?,
+                })])
+            }
+            PyStmtKind::Assign { name, expr } => {
+                // obj = Clase(args): instantiation.
+                if let PyExprKind::Call { func, args, kwargs } = &expr.kind {
+                    if let PyExprKind::Name(class_name) = &func.kind {
+                        if self.classes.contains_key(class_name) {
+                            return self.instantiate(
+                                name, class_name, args, kwargs, stmt, scope,
+                            );
+                        }
+                    }
+                }
+                // alias = obj: same static instance.
+                if let PyExprKind::Name(other) = &expr.kind {
+                    if let Some(info) = self.instances.get(other).cloned() {
+                        if scope.params.contains(name) {
+                            return Err(err(
+                                line,
+                                format!(
+                                    "objects cannot be stored in a \
+                                     parameter ('{name}')"
+                                ),
+                            ));
+                        }
+                        self.instances.insert(name.clone(), info);
+                        return Ok(Vec::new());
+                    }
+                    if self.classes.contains_key(other) {
+                        return Err(err(
+                            line,
+                            format!(
+                                "class {} cannot be assigned; create an \
+                                 instance: {name} = {}(...)",
+                                self.classes[other].display,
+                                self.classes[other].display
+                            ),
+                        ));
+                    }
+                }
+                if self.instances.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "'{name}' is an object; assign its fields \
+                             ({name}.campo = ...) or create it again \
+                             with its class"
+                        ),
+                    ));
+                }
+                Ok(vec![make(PyStmtKind::Assign {
+                    name: name.clone(),
+                    expr: self.desugar_expr(expr, scope)?,
+                })])
+            }
+            PyStmtKind::AugAssign { name, op, expr } => {
+                if self.instances.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "'{name}' is an object; use a field: \
+                             {name}.campo += ..."
+                        ),
+                    ));
+                }
+                Ok(vec![make(PyStmtKind::AugAssign {
+                    name: name.clone(),
+                    op: *op,
+                    expr: self.desugar_expr(expr, scope)?,
+                })])
+            }
+            PyStmtKind::AssignAttr { obj, attr, expr } => {
+                self.assign_attr(obj, attr, expr, None, stmt, scope)
+            }
+            PyStmtKind::AugAssignAttr { obj, attr, op, expr } => {
+                self.assign_attr(obj, attr, expr, Some(*op), stmt, scope)
+            }
+            PyStmtKind::ExprStmt(expr) => Ok(vec![make(PyStmtKind::ExprStmt(
+                self.desugar_expr(expr, scope)?,
+            ))]),
+            PyStmtKind::If { branches, els } => {
+                let inner = DsScope { top_level: false, ..scope.clone() };
+                let mut new_branches = Vec::new();
+                for (cond, body) in branches {
+                    new_branches.push((
+                        self.desugar_expr(cond, scope)?,
+                        self.desugar_stmts(body, &inner)?,
+                    ));
+                }
+                Ok(vec![make(PyStmtKind::If {
+                    branches: new_branches,
+                    els: self.desugar_stmts(els, &inner)?,
+                })])
+            }
+            PyStmtKind::While { cond, body } => {
+                let inner = DsScope { top_level: false, ..scope.clone() };
+                Ok(vec![make(PyStmtKind::While {
+                    cond: self.desugar_expr(cond, scope)?,
+                    body: self.desugar_stmts(body, &inner)?,
+                })])
+            }
+            PyStmtKind::For { var, iter, body } => {
+                if self.instances.contains_key(var) {
+                    return Err(err(
+                        line,
+                        format!("'{var}' is an object and cannot be a loop variable"),
+                    ));
+                }
+                let inner = DsScope { top_level: false, ..scope.clone() };
+                Ok(vec![make(PyStmtKind::For {
+                    var: var.clone(),
+                    iter: self.desugar_expr(iter, scope)?,
+                    body: self.desugar_stmts(body, &inner)?,
+                })])
+            }
+            PyStmtKind::Return(expr) => Ok(vec![make(PyStmtKind::Return(
+                match expr {
+                    Some(expr) => Some(self.desugar_expr(expr, scope)?),
+                    None => None,
+                },
+            ))]),
+            PyStmtKind::Import(_) | PyStmtKind::Pass | PyStmtKind::Break
+            | PyStmtKind::Continue => Ok(vec![stmt.clone()]),
+        }
+    }
+
+    fn resolve_instance(
+        &self,
+        obj: &PyExpr,
+        scope: &DsScope,
+    ) -> Option<String> {
+        let PyExprKind::Name(name) = &obj.kind else {
+            return None;
+        };
+        if scope.self_name.as_deref() == Some(name.as_str()) {
+            return scope.self_instance.clone();
+        }
+        if scope.params.contains(name) {
+            return None;
+        }
+        self.instances
+            .get(name)
+            .map(|info| info.canonical.clone())
+    }
+
+    fn assign_attr(
+        &mut self,
+        obj: &PyExpr,
+        attr: &str,
+        expr: &PyExpr,
+        aug_op: Option<PyBinOp>,
+        stmt: &PyStmt,
+        scope: &DsScope,
+    ) -> Result<Vec<PyStmt>, String> {
+        let line = stmt.line;
+        set_current_file(&stmt.file);
+        let Some(instance) = self.resolve_instance(obj, scope) else {
+            let target = match &obj.kind {
+                PyExprKind::Name(name) => name.clone(),
+                _ => "this value".to_string(),
+            };
+            return Err(err(
+                line,
+                format!(
+                    "cannot assign to '{target}.{attr}': only class \
+                     fields (obj.campo / self.campo) can be assigned"
+                ),
+            ));
+        };
+        let class = self.class_of(&instance);
+        let Some(field) = class.field(attr) else {
+            let mut available: Vec<&str> =
+                class.fields.iter().map(|field| field.name.as_str()).collect();
+            available.sort();
+            return Err(err(
+                line,
+                format!(
+                    "class {} has no field '{attr}'{} (fields are \
+                     created in __init__: self.{attr} = ...)",
+                    class.display,
+                    if available.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (it has: {})", available.join(", "))
+                    }
+                ),
+            ));
+        };
+        let kind = self.field_kind(&instance, attr).unwrap_or(field.kind);
+        if kind != FieldKind::U8 {
+            // Hardware field assignment inside __init__ was
+            // already emitted at the instantiation site.
+            let in_init = scope.self_instance.as_deref() == Some(instance.as_str());
+            if in_init && aug_op.is_none() {
+                return Ok(Vec::new());
+            }
+            return Err(err(
+                line,
+                format!(
+                    "field '{attr}' holds a Pin/ADC/PWM object and \
+                     cannot be reassigned; drive it with its methods"
+                ),
+            ));
+        }
+        let target = format!("{instance}__{attr}");
+        let value = self.desugar_expr(expr, scope)?;
+        let kind = match aug_op {
+            None => PyStmtKind::Assign { name: target, expr: value },
+            Some(op) => PyStmtKind::AugAssign { name: target, op, expr: value },
+        };
+        Ok(vec![PyStmt {
+            kind,
+            line,
+            file: stmt.file.clone(),
+        }])
+    }
+
+    fn instantiate(
+        &mut self,
+        name: &str,
+        class_name: &str,
+        args: &[PyExpr],
+        kwargs: &[(String, PyExpr)],
+        stmt: &PyStmt,
+        scope: &DsScope,
+    ) -> Result<Vec<PyStmt>, String> {
+        let line = stmt.line;
+        set_current_file(&stmt.file);
+        if !scope.top_level {
+            return Err(err(
+                line,
+                "instances are static and must be created at the \
+                 top level of the file (not inside a def, if or loop)",
+            ));
+        }
+        if !kwargs.is_empty() {
+            return Err(err(
+                line,
+                "keyword arguments are not supported when creating \
+                 an instance; pass them in order",
+            ));
+        }
+        let class = self.classes[class_name].clone();
+        let display = class.display.clone();
+        let init_params: Vec<String> = match class.methods.get("__init__") {
+            Some(init) => init.params[1..].to_vec(),
+            None => Vec::new(),
+        };
+        if args.len() != init_params.len() {
+            return Err(err(
+                line,
+                format!(
+                    "class {display} __init__ expects {} argument(s), got {}",
+                    init_params.len(),
+                    args.len()
+                ),
+            ));
+        }
+        // Resolve field kinds for this instance and collect the
+        // hardware objects to create here.
+        let mut field_kinds: HashMap<String, FieldKind> = HashMap::new();
+        let mut hardware_assigns: Vec<PyStmt> = Vec::new();
+        let mut init_args: Vec<PyExpr> = Vec::new();
+        for (index, param) in init_params.iter().enumerate() {
+            let arg = &args[index];
+            let param_field = class
+                .fields
+                .iter()
+                .find(|field| field.param.as_deref() == Some(param.as_str()));
+            let arg_kind = constructor_kind(arg).or_else(|| match &arg.kind {
+                PyExprKind::Name(object) => {
+                    self.hardware_objects.get(object).copied()
+                }
+                _ => None,
+            });
+            match (param_field, arg_kind) {
+                (Some(field), Some(kind)) => {
+                    field_kinds.insert(field.name.clone(), kind);
+                    hardware_assigns.push(PyStmt {
+                        kind: PyStmtKind::Assign {
+                            name: format!("{name}__{}", field.name),
+                            expr: arg.clone(),
+                        },
+                        line,
+                        file: stmt.file.clone(),
+                    });
+                }
+                (Some(field), None) => {
+                    field_kinds.insert(field.name.clone(), FieldKind::U8);
+                    init_args.push(self.desugar_expr(arg, scope)?);
+                }
+                (None, Some(_)) => {
+                    return Err(err(
+                        line,
+                        format!(
+                            "argument '{param}' of {display}.__init__ is \
+                             a Pin/ADC/PWM but is never stored in a \
+                             field (self.algo = {param}); objects \
+                             cannot be passed as plain parameters"
+                        ),
+                    ));
+                }
+                (None, None) => {
+                    init_args.push(self.desugar_expr(arg, scope)?);
+                }
+            }
+        }
+        for field in &class.fields {
+            field_kinds.entry(field.name.clone()).or_insert(match field.kind {
+                FieldKind::Param => FieldKind::U8,
+                other => other,
+            });
+        }
+        // Hardware fields created inside __init__ itself.
+        if let Some(init) = class.methods.get("__init__") {
+            for item in &init.body {
+                if let PyStmtKind::AssignAttr { obj, attr, expr } = &item.kind {
+                    let is_self = matches!(&obj.kind, PyExprKind::Name(n)
+                        if n == &init.params[0]);
+                    if is_self && constructor_kind(expr).is_some() {
+                        hardware_assigns.push(PyStmt {
+                            kind: PyStmtKind::Assign {
+                                name: format!("{name}__{attr}"),
+                                expr: expr.clone(),
+                            },
+                            line: item.line,
+                            file: item.file.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        self.instances.insert(
+            name.to_string(),
+            InstanceInfo {
+                class_name: class_name.to_string(),
+                canonical: name.to_string(),
+                field_kinds,
+            },
+        );
+        let mut out: Vec<PyStmt> = Vec::new();
+        // u8 fields start at 0, then hardware objects, then
+        // __init__ runs with the remaining arguments.
+        for field in &class.fields {
+            if self.field_kind(name, &field.name) == Some(FieldKind::U8) {
+                out.push(PyStmt {
+                    kind: PyStmtKind::Assign {
+                        name: format!("{name}__{}", field.name),
+                        expr: PyExpr { kind: PyExprKind::Int(0), line },
+                    },
+                    line,
+                    file: stmt.file.clone(),
+                });
+            }
+        }
+        out.extend(hardware_assigns);
+        if class.methods.contains_key("__init__") {
+            let function_name =
+                self.ensure_method(name, "__init__", line, &stmt.file)?;
+            out.push(PyStmt {
+                kind: PyStmtKind::ExprStmt(PyExpr {
+                    kind: PyExprKind::Call {
+                        func: Box::new(PyExpr {
+                            kind: PyExprKind::Name(function_name),
+                            line,
+                        }),
+                        args: init_args,
+                        kwargs: Vec::new(),
+                    },
+                    line,
+                }),
+                line,
+                file: stmt.file.clone(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn desugar_expr(
+        &mut self,
+        expr: &PyExpr,
+        scope: &DsScope,
+    ) -> Result<PyExpr, String> {
+        let line = expr.line;
+        match &expr.kind {
+            PyExprKind::Name(name) => {
+                if scope.self_name.as_deref() == Some(name.as_str()) {
+                    return Err(err(
+                        line,
+                        "objects cannot be used as values or passed \
+                         as parameters (instances are static)",
+                    ));
+                }
+                if !scope.params.contains(name)
+                    && self.instances.contains_key(name)
+                {
+                    return Err(err(
+                        line,
+                        format!(
+                            "object '{name}' cannot be used as a value \
+                             or passed as a parameter; use its fields \
+                             and methods ({name}.campo, {name}.metodo())"
+                        ),
+                    ));
+                }
+                if self.classes.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "class {} cannot be used as a value; create \
+                             an instance: obj = {}(...)",
+                            self.classes[name].display,
+                            self.classes[name].display
+                        ),
+                    ));
+                }
+                Ok(expr.clone())
+            }
+            PyExprKind::Attr(obj, attr) => {
+                // self.pin / obj.pin as a base for a method call
+                // is handled in the Call arm; here it is a field
+                // read.
+                if let Some(instance) = self.resolve_instance(obj, scope) {
+                    let class = self.class_of(&instance);
+                    if class.methods.contains_key(attr) {
+                        return Err(err(
+                            line,
+                            format!("method '{attr}' needs a call: .{attr}(...)"),
+                        ));
+                    }
+                    let Some(field) = class.field(attr) else {
+                        return Err(err(
+                            line,
+                            format!(
+                                "class {} has no field '{attr}' (fields \
+                                 are created in __init__: self.{attr} = ...)",
+                                class.display
+                            ),
+                        ));
+                    };
+                    let kind =
+                        self.field_kind(&instance, attr).unwrap_or(field.kind);
+                    if kind != FieldKind::U8 {
+                        return Err(err(
+                            line,
+                            format!(
+                                "field '{attr}' holds a Pin/ADC/PWM \
+                                 object; use its methods, e.g. \
+                                 .{attr}.on() / .{attr}.read()"
+                            ),
+                        ));
+                    }
+                    return Ok(PyExpr {
+                        kind: PyExprKind::Name(format!("{instance}__{attr}")),
+                        line,
+                    });
+                }
+                Ok(PyExpr {
+                    kind: PyExprKind::Attr(
+                        Box::new(self.desugar_expr(obj, scope)?),
+                        attr.clone(),
+                    ),
+                    line,
+                })
+            }
+            PyExprKind::Call { func, args, kwargs } => {
+                if let PyExprKind::Attr(obj, method) = &func.kind {
+                    // obj.metodo(...) / self.metodo(...)
+                    if let Some(instance) = self.resolve_instance(obj, scope) {
+                        if !kwargs.is_empty() {
+                            return Err(err(
+                                line,
+                                "keyword arguments are not supported \
+                                 in method calls; pass them in order",
+                            ));
+                        }
+                        let class = self.class_of(&instance);
+                        if let Some(field) = class.field(method) {
+                            let kind = self
+                                .field_kind(&instance, method)
+                                .unwrap_or(field.kind);
+                            if kind != FieldKind::U8 {
+                                return Err(err(
+                                    line,
+                                    format!(
+                                        "field '{method}' is a Pin/ADC/PWM \
+                                         object; call its methods: \
+                                         .{method}.on()"
+                                    ),
+                                ));
+                            }
+                            return Err(err(
+                                line,
+                                format!("field '{method}' is a u8 value, not callable"),
+                            ));
+                        }
+                        let expected = class
+                            .methods
+                            .get(method)
+                            .map(|info| info.params.len() - 1);
+                        let function_name = self.ensure_method(
+                            &instance,
+                            method,
+                            line,
+                            &current_file_string(),
+                        )?;
+                        if let Some(expected) = expected {
+                            if expected != args.len() {
+                                return Err(err(
+                                    line,
+                                    format!(
+                                        "method '{method}' expects \
+                                         {expected} argument(s), got {}",
+                                        args.len()
+                                    ),
+                                ));
+                            }
+                        }
+                        return Ok(PyExpr {
+                            kind: PyExprKind::Call {
+                                func: Box::new(PyExpr {
+                                    kind: PyExprKind::Name(function_name),
+                                    line,
+                                }),
+                                args: args
+                                    .iter()
+                                    .map(|arg| self.desugar_expr(arg, scope))
+                                    .collect::<Result<Vec<_>, _>>()?,
+                                kwargs: Vec::new(),
+                            },
+                            line,
+                        });
+                    }
+                    // obj.pin.on() / self.pin.on(): hardware field
+                    // method.
+                    if let PyExprKind::Attr(inner_obj, field_name) = &obj.kind {
+                        if let Some(instance) =
+                            self.resolve_instance(inner_obj, scope)
+                        {
+                            let class = self.class_of(&instance);
+                            if class.field(field_name).is_some() {
+                                return Ok(PyExpr {
+                                    kind: PyExprKind::Call {
+                                        func: Box::new(PyExpr {
+                                            kind: PyExprKind::Attr(
+                                                Box::new(PyExpr {
+                                                    kind: PyExprKind::Name(
+                                                        format!(
+                                                            "{instance}__{field_name}"
+                                                        ),
+                                                    ),
+                                                    line,
+                                                }),
+                                                method.clone(),
+                                            ),
+                                            line,
+                                        }),
+                                        args: args
+                                            .iter()
+                                            .map(|arg| {
+                                                self.desugar_expr(arg, scope)
+                                            })
+                                            .collect::<Result<Vec<_>, _>>()?,
+                                        kwargs: kwargs.clone(),
+                                    },
+                                    line,
+                                });
+                            }
+                        }
+                    }
+                }
+                if let PyExprKind::Name(name) = &func.kind {
+                    if self.classes.contains_key(name) {
+                        return Err(err(
+                            line,
+                            format!(
+                                "assign the instance to a variable: \
+                                 obj = {}(...)",
+                                self.classes[name].display
+                            ),
+                        ));
+                    }
+                }
+                Ok(PyExpr {
+                    kind: PyExprKind::Call {
+                        func: Box::new(self.desugar_expr(func, scope)?),
+                        args: args
+                            .iter()
+                            .map(|arg| self.desugar_expr(arg, scope))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        kwargs: kwargs
+                            .iter()
+                            .map(|(name, value)| {
+                                Ok((name.clone(), self.desugar_expr(value, scope)?))
+                            })
+                            .collect::<Result<Vec<_>, String>>()?,
+                    },
+                    line,
+                })
+            }
+            PyExprKind::Bin(left, op, right) => Ok(PyExpr {
+                kind: PyExprKind::Bin(
+                    Box::new(self.desugar_expr(left, scope)?),
+                    *op,
+                    Box::new(self.desugar_expr(right, scope)?),
+                ),
+                line,
+            }),
+            PyExprKind::BoolOp(word, left, right) => Ok(PyExpr {
+                kind: PyExprKind::BoolOp(
+                    word,
+                    Box::new(self.desugar_expr(left, scope)?),
+                    Box::new(self.desugar_expr(right, scope)?),
+                ),
+                line,
+            }),
+            PyExprKind::Compare(left, op, right) => Ok(PyExpr {
+                kind: PyExprKind::Compare(
+                    Box::new(self.desugar_expr(left, scope)?),
+                    *op,
+                    Box::new(self.desugar_expr(right, scope)?),
+                ),
+                line,
+            }),
+            PyExprKind::Neg(inner) => Ok(PyExpr {
+                kind: PyExprKind::Neg(Box::new(self.desugar_expr(inner, scope)?)),
+                line,
+            }),
+            PyExprKind::Not(inner) => Ok(PyExpr {
+                kind: PyExprKind::Not(Box::new(self.desugar_expr(inner, scope)?)),
+                line,
+            }),
+            _ => Ok(expr.clone()),
+        }
+    }
+}
+
+fn current_file_string() -> String {
+    CURRENT_FILE.with(|current| current.borrow().clone())
+}
+
+/// Desugar every class in the merged program. Instances must be
+/// created at the top level; a pre-scan registers them so method
+/// calls inside functions defined before the instance still
+/// resolve.
+fn desugar_classes(stmts: Vec<PyStmt>) -> Result<Vec<PyStmt>, String> {
+    let (classes, rest) = collect_classes(stmts)?;
+    if classes.is_empty() {
+        // Still reject stray attribute assignments clearly.
+        let mut desugar = Desugar {
+            classes,
+            instances: HashMap::new(),
+            generated: Vec::new(),
+            generated_names: HashSet::new(),
+            hardware_objects: HashMap::new(),
+        };
+        let scope = DsScope {
+            top_level: true,
+            ..DsScope::default()
+        };
+        return desugar.desugar_stmts(&rest, &scope);
+    }
+    // Hardware objects created at the top level, by name.
+    let mut hardware_objects: HashMap<String, FieldKind> = HashMap::new();
+    for stmt in &rest {
+        if let PyStmtKind::Assign { name, expr } = &stmt.kind {
+            if let Some(kind) = constructor_kind(expr) {
+                hardware_objects.insert(name.clone(), kind);
+            }
+        }
+    }
+    let mut desugar = Desugar {
+        classes,
+        instances: HashMap::new(),
+        generated: Vec::new(),
+        generated_names: HashSet::new(),
+        hardware_objects,
+    };
+    // Pre-register top-level instances so a def written before
+    // the instance can still call its methods. The instantiation
+    // statement itself is desugared in order below and emits the
+    // field defaults, hardware objects and the __init__ call.
+    for stmt in &rest {
+        let PyStmtKind::Assign { name, expr } = &stmt.kind else {
+            continue;
+        };
+        if let PyExprKind::Name(other) = &expr.kind {
+            if let Some(info) = desugar.instances.get(other).cloned() {
+                desugar.instances.insert(name.clone(), info);
+            }
+            continue;
+        }
+        let PyExprKind::Call { func, args, .. } = &expr.kind else {
+            continue;
+        };
+        let PyExprKind::Name(class_name) = &func.kind else {
+            continue;
+        };
+        let Some(class) = desugar.classes.get(class_name).cloned() else {
+            continue;
+        };
+        let init_params: Vec<String> = match class.methods.get("__init__") {
+            Some(init) => init.params[1..].to_vec(),
+            None => Vec::new(),
+        };
+        let mut field_kinds: HashMap<String, FieldKind> = HashMap::new();
+        for (index, param) in init_params.iter().enumerate() {
+            let Some(arg) = args.get(index) else { break };
+            let Some(field) = class
+                .fields
+                .iter()
+                .find(|field| field.param.as_deref() == Some(param.as_str()))
+            else {
+                continue;
+            };
+            let kind = constructor_kind(arg)
+                .or_else(|| match &arg.kind {
+                    PyExprKind::Name(object) => {
+                        desugar.hardware_objects.get(object).copied()
+                    }
+                    _ => None,
+                })
+                .unwrap_or(FieldKind::U8);
+            field_kinds.insert(field.name.clone(), kind);
+        }
+        for field in &class.fields {
+            field_kinds.entry(field.name.clone()).or_insert(match field.kind {
+                FieldKind::Param => FieldKind::U8,
+                other => other,
+            });
+        }
+        desugar.instances.insert(
+            name.clone(),
+            InstanceInfo {
+                class_name: class_name.clone(),
+                canonical: name.clone(),
+                field_kinds,
+            },
+        );
+    }
+    let scope = DsScope {
+        top_level: true,
+        ..DsScope::default()
+    };
+    let mut out = desugar.desugar_stmts(&rest, &scope)?;
+    out.extend(desugar.generated);
+    Ok(out)
+}
+
+
 fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
     let mut translator = Translator {
         functions: HashMap::new(),
@@ -3621,7 +6487,11 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
     for stmt in stmts {
         match &stmt.kind {
             PyStmtKind::Def { name, params, .. } => {
-                check_user_name(name, stmt.line)?;
+                // Generated names (imported modules, class
+                // methods) carry the reserved prefixes on purpose.
+                if !name.starts_with("__mod_") && !name.starts_with("__cls_") {
+                    check_user_name(name, stmt.line)?;
+                }
                 for param in params {
                     check_user_name(param, stmt.line)?;
                 }

@@ -69,7 +69,9 @@ fn imports_are_validated() {
     assert!(err("import os\n").contains("only"));
     assert!(err("from machine import I2C\n").contains("only provides Pin, ADC and PWM"));
     assert!(err("from time import ticks_ms\n").contains("only provides"));
-    assert!(err("import time as t\n").contains("aliases"));
+    // Aliases work now (imports of user modules and built-ins).
+    ok("import time as t\nt.sleep_ms(10)\n");
+    ok("from machine import Pin as P\nled = P(\"RB0\", P.OUT)\nled.on()\n");
     // Use without import points at the missing import.
     let e = err("led = Pin(\"RB0\", Pin.OUT)\n");
     assert!(e.contains("from machine import Pin"), "{e}");
@@ -422,7 +424,9 @@ fn reserved_names_cannot_be_redefined() {
     assert!(err("Pin = 5\n").contains("built-in"));
     assert!(err("def print(x):\n    pass\n").contains("built-in"));
     assert!(err("__py_sleep_i = 0\n").contains("reserved"));
-    assert!(err("class Led:\n    pass\n").contains("not supported"));
+    // An empty class is fine now; inheritance is not.
+    ok("class Led:\n    pass\n");
+    assert!(err("class Led(Otro):\n    pass\n").contains("inheritance"));
 }
 
 
@@ -584,9 +588,9 @@ fn adc_errors_are_clear() {
     assert!(err("from machine import ADC, Pin\nADC(Pin(\"RA0\"))\n")
         .contains("assign the ADC"));
     // Name conflicts: pin vs ADC, ADC as value, ADC reassigned.
-    assert!(err(&format!(
-        "{HEADER}led = Pin(\"RB0\", Pin.OUT)\nled = ADC(Pin(\"RA0\"))\n"
-    ))
+    assert!(err(
+        "from machine import Pin, ADC\nled = Pin(\"RB0\", Pin.OUT)\nled = ADC(Pin(\"RA0\"))\n"
+    )
     .contains("already a pin"));
     assert!(err("from machine import ADC, Pin\ns = ADC(Pin(\"RA0\"))\ns = Pin(\"RB0\", Pin.OUT)\n")
         .contains("already an ADC"));

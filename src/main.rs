@@ -28,14 +28,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let source = match std::fs::read_to_string(&source_path) {
-        Ok(text) => text,
-        Err(err) => {
-            eprintln!("error: cannot read {}: {err}", source_path.display());
-            return ExitCode::FAILURE;
-        }
-    };
-    let compiled = match micropyc::compile(&source) {
+    let compiled = match micropyc::compile_file(&source_path) {
         Ok(compiled) => compiled,
         Err(err) => {
             eprintln!("error: {err}");
