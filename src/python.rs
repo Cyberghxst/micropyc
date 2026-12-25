@@ -459,6 +459,12 @@ enum PyExprKind {
         kwargs: Vec<(String, PyExpr)>,
     },
     Attr(Box<PyExpr>, String),
+    /// `[1, 2, 3]` fixed-size list literal (elements are u8).
+    List(Vec<PyExpr>),
+    /// `(1, 2)`, `(5,)` or bare `1, 2` tuple literal.
+    Tuple(Vec<PyExpr>),
+    /// `datos[i]` element access.
+    Index(Box<PyExpr>, Box<PyExpr>),
 }
 
 #[derive(Debug, Clone)]
@@ -494,6 +500,11 @@ enum PyStmtKind {
     /// error during class desugaring).
     AssignAttr { obj: PyExpr, attr: String, expr: PyExpr },
     AugAssignAttr { obj: PyExpr, attr: String, op: PyBinOp, expr: PyExpr },
+    /// `datos[i] = expr` / `obj.campo[i] = expr`.
+    AssignIndex { obj: PyExpr, index: PyExpr, expr: PyExpr },
+    AugAssignIndex { obj: PyExpr, index: PyExpr, op: PyBinOp, expr: PyExpr },
+    /// `a, b = punto` / `a, b = 1, 2` unpacking into plain names.
+    AssignTuple { names: Vec<String>, expr: PyExpr },
     ExprStmt(PyExpr),
     If { branches: Vec<(PyExpr, Vec<PyStmt>)>, els: Vec<PyStmt> },
     While { cond: PyExpr, body: Vec<PyStmt> },
@@ -875,6 +886,52 @@ impl Parser {
         }
 
         let lhs = self.parse_expr()?;
+        // Unpacking targets: `a, b = ...` (also `(a, b) = ...`,
+        // which the atom parser returns as a Tuple of names).
+        let unpack_names: Option<Vec<String>> = match &lhs.kind {
+            PyExprKind::Tuple(items)
+                if items.iter().all(|item| matches!(item.kind, PyExprKind::Name(_))) =>
+            {
+                Some(
+                    items
+                        .iter()
+                        .map(|item| match &item.kind {
+                            PyExprKind::Name(name) => name.clone(),
+                            _ => unreachable!(),
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        };
+        if self.peek() == &Tok::Op(",") && unpack_names.is_none() {
+            // `a, b = ...`: the first name was parsed as a plain
+            // expression; collect the rest of the target list.
+            if let PyExprKind::Name(first) = &lhs.kind {
+                let mut names = vec![first.clone()];
+                while self.accept_op(",") {
+                    if self.peek() == &Tok::Op("=") {
+                        break; // trailing comma: `a, = punto`
+                    }
+                    names.push(self.expect_name("a variable name to unpack into")?);
+                }
+                if self.peek() != &Tok::Op("=") {
+                    return Err(err(
+                        line,
+                        "expected '=' after the unpacking targets",
+                    ));
+                }
+                self.bump(); // =
+                let expr = self.parse_expr()?;
+                let expr = self.maybe_bare_tuple(expr)?;
+                return Ok(vec![PyStmt {
+                    kind: PyStmtKind::AssignTuple { names, expr },
+                    line,
+                    file: self.file.clone(),
+                }]);
+            }
+            return Err(err(line, "invalid unpacking target"));
+        }
         // Assignment / augmented assignment to a plain name.
         let aug_op = match self.peek() {
             Tok::Op("+=") => Some(PyBinOp::Add),
@@ -888,13 +945,37 @@ impl Parser {
             let is_assign = self.peek() == &Tok::Op("=");
             self.bump();
             let expr = self.parse_expr()?;
-            if self.peek() == &Tok::Op(",") {
-                return Err(err(
-                    line,
-                    "tuple assignment/unpacking is not supported",
-                ));
-            }
+            // Bare tuple on the right: `punto = 10, 20`.
+            let expr = if is_assign {
+                self.maybe_bare_tuple(expr)?
+            } else {
+                if self.peek() == &Tok::Op(",") {
+                    return Err(err(
+                        line,
+                        "augmented assignment takes one value, not a tuple",
+                    ));
+                }
+                expr
+            };
             let kind = match lhs.kind {
+                PyExprKind::Tuple(_) if is_assign => {
+                    let names = unpack_names.ok_or_else(|| {
+                        err(line, "unpacking targets must be plain variable names")
+                    })?;
+                    PyStmtKind::AssignTuple { names, expr }
+                }
+                PyExprKind::Index(obj, index) => {
+                    if is_assign {
+                        PyStmtKind::AssignIndex { obj: *obj, index: *index, expr }
+                    } else {
+                        PyStmtKind::AugAssignIndex {
+                            obj: *obj,
+                            index: *index,
+                            op: aug_op.unwrap(),
+                            expr,
+                        }
+                    }
+                }
                 PyExprKind::Name(name) => {
                     if is_assign {
                         PyStmtKind::Assign { name, expr }
@@ -923,9 +1004,30 @@ impl Parser {
             return Ok(vec![PyStmt { kind, line, file: self.file.clone() }]);
         }
         if self.peek() == &Tok::Op(",") {
-            return Err(err(line, "tuples are not supported"));
+            return Err(err(
+                line,
+                "a bare tuple has no effect here; assign it: punto = 10, 20",
+            ));
         }
         Ok(vec![PyStmt { kind: PyStmtKind::ExprStmt(lhs), line, file: self.file.clone() }])
+    }
+
+    /// After parsing one expression in an assignment, fold a
+    /// following `, expr, ...` into a bare tuple (`punto = 10, 20`
+    /// and the right side of `a, b = 1, 2`).
+    fn maybe_bare_tuple(&mut self, first: PyExpr) -> Result<PyExpr, String> {
+        if self.peek() != &Tok::Op(",") {
+            return Ok(first);
+        }
+        let line = first.line;
+        let mut items = vec![first];
+        while self.accept_op(",") {
+            if matches!(self.peek(), Tok::Newline | Tok::Eof | Tok::Op(";")) {
+                break; // trailing comma: `punto = (10,),` shape
+            }
+            items.push(self.parse_expr()?);
+        }
+        Ok(PyExpr { kind: PyExprKind::Tuple(items), line })
     }
 
     /// `import a`, `import paquete.modulo as alias`,
@@ -1167,6 +1269,36 @@ impl Parser {
                     kind: PyExprKind::Attr(Box::new(expr), attr),
                     line,
                 };
+            } else if self.peek() == &Tok::Op("[") {
+                let line = self.line();
+                self.bump();
+                if self.peek() == &Tok::Op(":") {
+                    return Err(err(
+                        line,
+                        "slices (datos[1:3]) are not supported; \
+                         index one element: datos[i]",
+                    ));
+                }
+                let index = self.parse_expr()?;
+                if self.peek() == &Tok::Op(":") {
+                    return Err(err(
+                        line,
+                        "slices (datos[1:3]) are not supported; \
+                         index one element: datos[i]",
+                    ));
+                }
+                if self.peek() == &Tok::Op(",") {
+                    return Err(err(
+                        line,
+                        "multi-dimensional indexing is not supported; \
+                         lists hold single u8 values",
+                    ));
+                }
+                self.expect_op("]")?;
+                expr = PyExpr {
+                    kind: PyExprKind::Index(Box::new(expr), Box::new(index)),
+                    line,
+                };
             } else if self.peek() == &Tok::Op("(") {
                 let line = self.line();
                 self.bump();
@@ -1254,18 +1386,39 @@ impl Parser {
                 _ => PyExprKind::Name(name),
             },
             Tok::Op("(") => {
-                let inner = self.parse_expr()?;
+                if self.accept_op(")") {
+                    return Ok(PyExpr { kind: PyExprKind::Tuple(Vec::new()), line });
+                }
+                let first = self.parse_expr()?;
                 if self.peek() == &Tok::Op(",") {
-                    return Err(err(line, "tuples are not supported"));
+                    let mut items = vec![first];
+                    while self.accept_op(",") {
+                        if self.peek() == &Tok::Op(")") {
+                            break; // trailing comma, incl. `(5,)`
+                        }
+                        items.push(self.parse_expr()?);
+                    }
+                    self.expect_op(")")?;
+                    return Ok(PyExpr { kind: PyExprKind::Tuple(items), line });
                 }
                 self.expect_op(")")?;
-                return Ok(inner);
+                return Ok(first);
             }
             Tok::Op("[") => {
-                return Err(err(
-                    line,
-                    "lists are not supported (variables are single u8 values)",
-                ));
+                let mut items = Vec::new();
+                if self.peek() != &Tok::Op("]") {
+                    loop {
+                        items.push(self.parse_expr()?);
+                        if !self.accept_op(",") {
+                            break;
+                        }
+                        if self.peek() == &Tok::Op("]") {
+                            break; // trailing comma
+                        }
+                    }
+                }
+                self.expect_op("]")?;
+                return Ok(PyExpr { kind: PyExprKind::List(items), line });
             }
             Tok::Op("{") => {
                 return Err(err(line, "dicts/sets are not supported"));
@@ -1406,6 +1559,9 @@ impl Imports {
 /// function parameters are private.
 struct Scope {
     in_function: bool,
+    /// Enclosing function name (None in main), for hidden
+    /// temporaries that must not collide across a call.
+    function_name: Option<String>,
     params: HashSet<String>,
     /// Names readable right now (assigned earlier, parameters,
     /// top-level globals inside a function, loop counters).
@@ -1452,8 +1608,21 @@ struct PwmInfo {
     config: PwmConfig,
 }
 
+/// One fixed-size list/tuple known to the translator. Aliases
+/// share the canonical name (and therefore the same RAM).
+#[derive(Debug, Clone)]
+struct ArrayInfo {
+    canonical: String,
+    len: usize,
+    tuple: bool,
+}
+
 struct Translator {
     functions: HashMap<String, Vec<String>>, // name -> params
+    /// Fixed-size lists/tuples by source name (aliases included).
+    arrays: HashMap<String, ArrayInfo>,
+    /// Counter for hidden names (literal iterables in for loops).
+    hidden_counter: usize,
     pins: HashMap<String, (Pin, bool)>,      // name -> (pin, is_output)
     adcs: HashMap<String, AnalogPin>,        // name -> analog pin
     pwms: HashMap<String, PwmInfo>,          // name -> PWM object
@@ -1560,6 +1729,183 @@ impl Translator {
 
     // -- expressions -------------------------------------------------------
 
+    // -- fixed-size lists and tuples -------------------------------------
+
+    /// The array behind a name, if it is available in this scope
+    /// (declared earlier here, or a top-level global inside a
+    /// function). Aliases resolve to the canonical allocation.
+    fn array_info(&self, name: &str, scope: &Scope) -> Option<ArrayInfo> {
+        if scope.params.contains(name) {
+            return None;
+        }
+        if !scope.available.contains(name) {
+            return None;
+        }
+        self.arrays.get(name).cloned()
+    }
+
+    /// Validate an index expression against a length. A literal
+    /// index (negative counts from the end, like Python) is
+    /// checked at compile time and folded; a variable index is
+    /// translated as-is and is NOT bounds-checked at runtime.
+    fn index_expr(
+        &mut self,
+        array_name: &str,
+        len: usize,
+        index: &PyExpr,
+        scope: &Scope,
+    ) -> Result<Expr, String> {
+        if let Some(value) = const_eval(index) {
+            let resolved = if value < 0 { value + len as i64 } else { value };
+            if resolved < 0 || resolved >= len as i64 {
+                return Err(err(
+                    index.line,
+                    format!(
+                        "index {value} is out of range for '{array_name}'                          with {len} element(s) (valid: 0..={} or -{len}..=-1)",
+                        len - 1
+                    ),
+                ));
+            }
+            return Ok(Expr::Lit(resolved as u32));
+        }
+        self.expr(index, scope)
+    }
+
+    /// `datos[i]` as a value.
+    fn index_read(
+        &mut self,
+        obj: &PyExpr,
+        index: &PyExpr,
+        line: usize,
+        scope: &Scope,
+    ) -> Result<Expr, String> {
+        match &obj.kind {
+            PyExprKind::Name(name) => {
+                if scope.params.contains(name) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "'{name}' is a parameter; lists cannot be passed                              as parameters (use a top-level list instead)"
+                        ),
+                    ));
+                }
+                if let Some(info) = self.array_info(name, scope) {
+                    let index = self.index_expr(name, info.len, index, scope)?;
+                    return Ok(Expr::Index { name: info.canonical, index: Box::new(index) });
+                }
+                if self.arrays.contains_key(name) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "undefined list '{name}' here (assign it first:                              {name} = [0, 0]; a list created inside another                              function is not visible)"
+                        ),
+                    ));
+                }
+                if scope.available.contains(name) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "'{name}' is a single u8 variable, not a list;                              only lists/tuples can be indexed"
+                        ),
+                    ));
+                }
+                Err(err(
+                    line,
+                    format!("undefined variable '{name}' (assign it first: {name} = [0, 0])"),
+                ))
+            }
+            PyExprKind::List(items) | PyExprKind::Tuple(items) => {
+                // A literal indexed by a literal folds to the
+                // element; a variable index needs real storage.
+                if let Some(value) = const_eval(index) {
+                    let len = items.len();
+                    let resolved = if value < 0 { value + len as i64 } else { value };
+                    if resolved < 0 || resolved >= len as i64 {
+                        return Err(err(
+                            index.line,
+                            format!("index {value} is out of range for a literal with {len} element(s)"),
+                        ));
+                    }
+                    return self.expr(&items[resolved as usize], scope);
+                }
+                Err(err(
+                    line,
+                    "assign the list to a variable first to index it                      with a variable: datos = [10, 20]; x = datos[i]",
+                ))
+            }
+            PyExprKind::Index(..) => Err(err(
+                line,
+                "list elements are single u8 values and cannot be indexed again",
+            )),
+            _ => Err(err(
+                line,
+                "only a list/tuple variable can be indexed: datos[i]",
+            )),
+        }
+    }
+
+    /// Error for list methods: fixed size means no growth, and
+    /// search methods would need a loop an expression cannot emit.
+    fn list_method_error(&self, name: &str, method: &str, line: usize) -> String {
+        match method {
+            "append" | "pop" | "insert" | "remove" | "extend" | "clear"
+            | "sort" | "reverse" => err(
+                line,
+                format!(
+                    "'{name}.{method}()' is not supported: lists have a                      fixed size decided at compile time, so they cannot                      grow or shrink; assign elements by index instead:                      {name}[i] = valor"
+                ),
+            ),
+            "index" | "count" => err(
+                line,
+                format!(
+                    "'{name}.{method}()' is not supported; search with a                      loop instead: for i in range(len({name})): ..."
+                ),
+            ),
+            other => err(
+                line,
+                format!(
+                    "lists have no method '.{other}()' here; use indexing                      ({name}[i]), len({name}) or a for loop"
+                ),
+            ),
+        }
+    }
+
+    /// `len(datos)` / `len((1, 2))`: a compile-time constant.
+    fn len_expr(
+        &mut self,
+        args: &[PyExpr],
+        kwargs: &[(String, PyExpr)],
+        line: usize,
+        scope: &Scope,
+    ) -> Result<Expr, String> {
+        self.reject_kwargs(kwargs, line, "len")?;
+        if args.len() != 1 {
+            return Err(err(line, "len() takes exactly one argument: len(datos)"));
+        }
+        match &args[0].kind {
+            PyExprKind::Name(name) => {
+                if let Some(info) = self.array_info(name, scope) {
+                    return Ok(Expr::Lit(info.len as u32));
+                }
+                if scope.params.contains(name) || scope.available.contains(name) {
+                    return Err(err(
+                        line,
+                        format!("len() needs a list/tuple; '{name}' is a single u8 value"),
+                    ));
+                }
+                Err(err(
+                    line,
+                    format!("undefined variable '{name}' (assign it first: {name} = [0, 0])"),
+                ))
+            }
+            PyExprKind::List(items) | PyExprKind::Tuple(items) => {
+                Ok(Expr::Lit(items.len() as u32))
+            }
+            _ => Err(err(line, "len() needs a list/tuple: len(datos)")),
+        }
+    }
+
+
     fn expr(&mut self, expr: &PyExpr, scope: &Scope) -> Result<Expr, String> {
         // Pure literal arithmetic folds exactly, then must fit u8:
         // `x = 200 + 100` is an error, `x = 200 + 100 - 100` is 200.
@@ -1637,10 +1983,35 @@ impl Translator {
                 ),
             )),
             PyExprKind::Call { func, args, kwargs } => self.call_expr(func, args, kwargs, expr.line, scope),
+            PyExprKind::Index(obj, index) => self.index_read(obj, index, expr.line, scope),
+            PyExprKind::List(items) => Err(err(
+                expr.line,
+                format!(
+                    "a list of {} element(s) cannot be used as a single                      value; assign it first: datos = [...]",
+                    items.len()
+                ),
+            )),
+            PyExprKind::Tuple(items) => Err(err(
+                expr.line,
+                format!(
+                    "a tuple of {} element(s) cannot be used as a single                      value; assign it first: punto = (...) or unpack it:                      a, b = ...",
+                    items.len()
+                ),
+            )),
         }
     }
 
     fn name_expr(&self, name: &str, line: usize, scope: &Scope) -> Result<Expr, String> {
+        if let Some(info) = self.array_info(name, scope) {
+            let kind = if info.tuple { "tuple" } else { "list" };
+            return Err(err(
+                line,
+                format!(
+                    "'{name}' is a {kind} of {} element(s) and cannot be                      used as a single value; index it ({name}[i]), take                      len({name}) or iterate it (for x in {name}:)",
+                    info.len
+                ),
+            ));
+        }
         if scope.params.contains(name) || scope.available.contains(name) {
             return Ok(Expr::Var(name.to_string()));
         }
@@ -1734,16 +2105,28 @@ impl Translator {
                 }
                 let var = match &var_side.kind {
                     PyExprKind::Name(name)
-                        if scope.params.contains(name)
-                            || scope.available.contains(name) =>
+                        if (scope.params.contains(name)
+                            || scope.available.contains(name))
+                            && self.array_info(name, scope).is_none() =>
                     {
                         Expr::Var(name.clone())
+                    }
+                    // datos[i] * 3: repeated addition re-reads the
+                    // element, so the index must be a literal or a
+                    // plain variable (no call side effects).
+                    PyExprKind::Index(obj, index)
+                        if const_eval(index).is_some()
+                            || matches!(&index.kind, PyExprKind::Name(n)
+                                if scope.params.contains(n)
+                                    || scope.available.contains(n)) =>
+                    {
+                        self.index_read(obj, index, line, scope)?
                     }
                     _ => {
                         return Err(err(
                             line,
                             "multiplication only supports a plain variable \
-                             times a small constant, e.g. x * 3",
+                             (or datos[i]) times a small constant, e.g. x * 3",
                         ));
                     }
                 };
@@ -1765,6 +2148,31 @@ impl Translator {
         }
     }
 
+    /// Lists/tuples cannot travel through parameters or returns:
+    /// they are static allocations, so a function works on a
+    /// top-level list directly instead of receiving it.
+    fn reject_list_argument(
+        &self,
+        arg: &PyExpr,
+        func_name: &str,
+        scope: &Scope,
+    ) -> Result<(), String> {
+        let is_list = match &arg.kind {
+            PyExprKind::List(_) | PyExprKind::Tuple(_) => true,
+            PyExprKind::Name(name) => self.array_info(name, scope).is_some(),
+            _ => false,
+        };
+        if is_list {
+            return Err(err(
+                arg.line,
+                format!(
+                    "lists/tuples cannot be passed to '{func_name}(...)':                      they are fixed allocations; make it a top-level list                      and index it inside the function"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// A call used as a value: user function, pin.value(),
     /// sensor.read() or motor.freq().
     fn call_expr(
@@ -1777,6 +2185,9 @@ impl Translator {
     ) -> Result<Expr, String> {
         match &func.kind {
             PyExprKind::Name(name) => {
+                if name == "len" && !self.functions.contains_key(name) {
+                    return self.len_expr(args, kwargs, line, scope);
+                }
                 if let Some(params) = self.functions.get(name).cloned() {
                     self.reject_kwargs(kwargs, line, "a user function")?;
                     if params.len() != args.len() {
@@ -1789,6 +2200,9 @@ impl Translator {
                             ),
                         ));
                     }
+                    for arg in args {
+                        self.reject_list_argument(arg, name, scope)?;
+                    }
                     let args = args
                         .iter()
                         .map(|arg| self.expr(arg, scope))
@@ -1799,6 +2213,11 @@ impl Translator {
             }
             PyExprKind::Attr(obj, method) => {
                 self.reject_kwargs(kwargs, line, "a method call")?;
+                if let PyExprKind::Name(name) = &obj.kind {
+                    if self.array_info(name, scope).is_some() {
+                        return Err(self.list_method_error(name, method, line));
+                    }
+                }
                 if let Some(info) = self.pwm_target(obj, line)? {
                     return self.pwm_method_expr(info, method, args, line);
                 }
@@ -2875,7 +3294,20 @@ impl Translator {
                 let expr = match expr {
                     None => None,
                     Some(expr) if matches!(expr.kind, PyExprKind::NoneLit) => None,
-                    Some(expr) => Some(self.expr(expr, scope)?),
+                    Some(expr) => {
+                        if matches!(expr.kind, PyExprKind::List(_) | PyExprKind::Tuple(_))
+                            || matches!(&expr.kind, PyExprKind::Name(name)
+                                if self.array_info(name, scope).is_some())
+                        {
+                            return Err(err(
+                                line,
+                                "lists/tuples cannot be returned; keep the \
+                                 list at the top level and return one \
+                                 element or a computed u8",
+                            ));
+                        }
+                        Some(self.expr(expr, scope)?)
+                    }
                 };
                 Ok(vec![Stmt::Return { expr, line }])
             }
@@ -2923,6 +3355,15 @@ impl Translator {
                 Ok(vec![Stmt::While { cond, body: body? }])
             }
             PyStmtKind::For { var, iter, body } => self.for_stmt(var, iter, body, line, scope),
+            PyStmtKind::AssignIndex { obj, index, expr } => {
+                self.assign_index(obj, index, expr, None, line, scope)
+            }
+            PyStmtKind::AugAssignIndex { obj, index, op, expr } => {
+                self.assign_index(obj, index, expr, Some(*op), line, scope)
+            }
+            PyStmtKind::AssignTuple { names, expr } => {
+                self.assign_tuple(names, expr, line, scope)
+            }
         }
     }
 
@@ -2940,6 +3381,85 @@ impl Translator {
             return Err(err(
                 line,
                 format!("'{name}' is a function and cannot be assigned"),
+            ));
+        }
+
+        // datos = [1, 2, 3] / punto = (10, 20): fixed-size
+        // list/tuple declaration or re-initialisation.
+        if let PyExprKind::List(items) | PyExprKind::Tuple(items) = &expr.kind {
+            let tuple = matches!(expr.kind, PyExprKind::Tuple(_));
+            return self.assign_list_literal(name, items, tuple, line, scope);
+        }
+        // otra = datos: alias (same RAM) for a new name, or an
+        // element-by-element copy when the name is already a list.
+        if let PyExprKind::Name(other) = &expr.kind {
+            if let Some(info) = self.array_info(other, scope) {
+                if scope.params.contains(name)
+                    || self.pins.contains_key(name)
+                    || self.adcs.contains_key(name)
+                    || self.pwms.contains_key(name)
+                {
+                    return Err(err(
+                        line,
+                        format!("'{name}' is already taken; use another name for the list"),
+                    ));
+                }
+                if let Some(existing) = self.arrays.get(name).cloned() {
+                    if existing.canonical == info.canonical {
+                        return Ok(Vec::new()); // datos = datos / alias = datos
+                    }
+                    if existing.len != info.len {
+                        return Err(err(
+                            line,
+                            format!(
+                                "cannot copy '{other}' ({} element(s)) into                                  '{name}' ({} element(s)): list size is fixed",
+                                info.len, existing.len
+                            ),
+                        ));
+                    }
+                    if existing.tuple {
+                        return Err(err(
+                            line,
+                            format!(
+                                "'{name}' is a tuple and cannot be reassigned                                  element by element; assign a whole new tuple                                  of {} element(s) instead",
+                                existing.len
+                            ),
+                        ));
+                    }
+                    let inits = (0..info.len)
+                        .map(|i| Expr::Index {
+                            name: info.canonical.clone(),
+                            index: Box::new(Expr::Lit(i as u32)),
+                        })
+                        .collect();
+                    scope.available.insert(name.to_string());
+                    return Ok(vec![Stmt::AssignArray {
+                        name: existing.canonical,
+                        inits,
+                    }]);
+                }
+                if self.declared.contains(name) {
+                    return Err(err(
+                        line,
+                        format!(
+                            "'{name}' is already a u8 variable; use another                              name for the list"
+                        ),
+                    ));
+                }
+                self.arrays.insert(name.to_string(), info);
+                scope.available.insert(name.to_string());
+                return Ok(Vec::new());
+            }
+        }
+        if self.arrays.contains_key(name) && scope.available.contains(name) {
+            let info = self.arrays[name].clone();
+            let kind = if info.tuple { "tuple" } else { "list" };
+            return Err(err(
+                line,
+                format!(
+                    "'{name}' is a {kind} of {} element(s); assign one                      element ({name}[i] = valor) or a whole new {kind}                      of the same size",
+                    info.len
+                ),
             ));
         }
 
@@ -3164,6 +3684,274 @@ impl Translator {
         Ok(vec![stmt])
     }
 
+
+    /// `datos = [1, 2, 3]` / `punto = (10, 20)`: declare the
+    /// fixed allocation on first assignment, re-initialise it
+    /// (same size only) afterwards. Elements are u8 expressions
+    /// evaluated left to right.
+    fn assign_list_literal(
+        &mut self,
+        name: &str,
+        items: &[PyExpr],
+        tuple: bool,
+        line: usize,
+        scope: &mut Scope,
+    ) -> Result<Vec<Stmt>, String> {
+        let kind = if tuple { "tuple" } else { "list" };
+        if items.is_empty() {
+            return Err(err(
+                line,
+                format!(
+                    "empty {kind}s are not supported: the size is fixed                      at compile time, so write the elements out,                      e.g. {name} = [0, 0, 0]"
+                ),
+            ));
+        }
+        if items.len() > 64 {
+            return Err(err(
+                line,
+                format!(
+                    "{kind} '{name}' has {} elements and cannot fit in                      bank 0 RAM (64 bytes for every variable); shorten it",
+                    items.len()
+                ),
+            ));
+        }
+        if scope.params.contains(name) {
+            return Err(err(
+                line,
+                format!(
+                    "'{name}' is a parameter; lists cannot be stored in                      parameters (declare the list at the top level or                      as a plain assignment)"
+                ),
+            ));
+        }
+        if self.pins.contains_key(name)
+            || self.adcs.contains_key(name)
+            || self.pwms.contains_key(name)
+        {
+            return Err(err(
+                line,
+                format!("'{name}' is already a pin/ADC/PWM; use another name for the {kind}"),
+            ));
+        }
+        // Elements first, while the name is not yet (re)declared,
+        // so a first declaration cannot read itself.
+        let mut inits = Vec::new();
+        for item in items {
+            if matches!(item.kind, PyExprKind::List(_) | PyExprKind::Tuple(_)) {
+                return Err(err(
+                    item.line,
+                    "nested lists/tuples are not supported: elements                      are single u8 values",
+                ));
+            }
+            inits.push(self.expr(item, scope)?);
+        }
+        if let Some(existing) = self.arrays.get(name).cloned() {
+            if existing.len != items.len() {
+                return Err(err(
+                    line,
+                    format!(
+                        "'{name}' already has {} element(s) and its size                          is fixed; cannot assign a {kind} of {} element(s)",
+                        existing.len,
+                        items.len()
+                    ),
+                ));
+            }
+            // Rebinding to a whole new literal of the same size is
+            // allowed and may change list <-> tuple.
+            self.arrays.insert(
+                name.to_string(),
+                ArrayInfo { canonical: existing.canonical.clone(), len: existing.len, tuple },
+            );
+            scope.available.insert(name.to_string());
+            return Ok(vec![Stmt::AssignArray { name: existing.canonical, inits }]);
+        }
+        if self.declared.contains(name) {
+            return Err(err(
+                line,
+                format!(
+                    "'{name}' is already a u8 variable; use another name                      for the {kind}"
+                ),
+            ));
+        }
+        self.arrays.insert(
+            name.to_string(),
+            ArrayInfo { canonical: name.to_string(), len: items.len(), tuple },
+        );
+        scope.available.insert(name.to_string());
+        Ok(vec![Stmt::LetArray { name: name.to_string(), inits }])
+    }
+
+    /// `datos[i] = expr` / `datos[i] += expr`.
+    fn assign_index(
+        &mut self,
+        obj: &PyExpr,
+        index: &PyExpr,
+        expr: &PyExpr,
+        aug_op: Option<PyBinOp>,
+        line: usize,
+        scope: &mut Scope,
+    ) -> Result<Vec<Stmt>, String> {
+        let PyExprKind::Name(name) = &obj.kind else {
+            return Err(err(
+                line,
+                "only a list variable can be assigned by index: datos[i] = valor",
+            ));
+        };
+        if scope.params.contains(name) {
+            return Err(err(
+                line,
+                format!(
+                    "'{name}' is a parameter; lists cannot be passed as                      parameters (use a top-level list instead)"
+                ),
+            ));
+        }
+        let Some(info) = self.array_info(name, scope) else {
+            if scope.available.contains(name) {
+                return Err(err(
+                    line,
+                    format!("'{name}' is a single u8 variable, not a list"),
+                ));
+            }
+            return Err(err(
+                line,
+                format!("undefined list '{name}' (assign it first: {name} = [0, 0])"),
+            ));
+        };
+        if info.tuple {
+            return Err(err(
+                line,
+                format!(
+                    "'{name}' is a tuple and tuples are immutable;                      assign a whole new tuple of {} element(s) or use                      a list [...] if elements must change",
+                    info.len
+                ),
+            ));
+        }
+        let index = self.index_expr(name, info.len, index, scope)?;
+        let value = self.expr(expr, scope)?;
+        match aug_op {
+            None => Ok(vec![Stmt::AssignIndex {
+                name: info.canonical,
+                index,
+                expr: value,
+            }]),
+            Some(PyBinOp::Add) => Ok(vec![Stmt::AugAssignIndex {
+                name: info.canonical,
+                index,
+                op: BinOp::Add,
+                expr: value,
+            }]),
+            Some(PyBinOp::Sub) => Ok(vec![Stmt::AugAssignIndex {
+                name: info.canonical,
+                index,
+                op: BinOp::Sub,
+                expr: value,
+            }]),
+            Some(_) => Err(err(
+                line,
+                "only += and -= are supported on list elements                  (datos[i] += 1); write datos[i] = datos[i] * 3 style                  expressions out in full",
+            )),
+        }
+    }
+
+    /// `a, b = punto` / `a, b = 1, 2`: the right side is fully
+    /// evaluated into hidden temporaries first, so swaps work.
+    fn assign_tuple(
+        &mut self,
+        names: &[String],
+        expr: &PyExpr,
+        line: usize,
+        scope: &mut Scope,
+    ) -> Result<Vec<Stmt>, String> {
+        // Resolve the source elements as expressions.
+        let elements: Vec<PyExpr> = match &expr.kind {
+            PyExprKind::Tuple(items) | PyExprKind::List(items) => items.clone(),
+            PyExprKind::Name(other) => {
+                let Some(info) = self.array_info(other, scope) else {
+                    return Err(err(
+                        line,
+                        format!(
+                            "cannot unpack '{other}': only a list/tuple                              can be unpacked (a, b = punto)"
+                        ),
+                    ));
+                };
+                (0..info.len)
+                    .map(|i| PyExpr {
+                        kind: PyExprKind::Index(
+                            Box::new(PyExpr {
+                                kind: PyExprKind::Name(other.clone()),
+                                line,
+                            }),
+                            Box::new(PyExpr { kind: PyExprKind::Int(i as i64), line }),
+                        ),
+                        line,
+                    })
+                    .collect()
+            }
+            _ => {
+                return Err(err(
+                    line,
+                    "cannot unpack this value: only a list/tuple can be                      unpacked (a, b = punto or a, b = 1, 2)",
+                ));
+            }
+        };
+        if elements.len() != names.len() {
+            return Err(err(
+                line,
+                format!(
+                    "cannot unpack {} value(s) into {} variable(s)",
+                    elements.len(),
+                    names.len()
+                ),
+            ));
+        }
+        for name in names {
+            if !name.starts_with("__mod_") && !name.starts_with("__cls_") {
+                check_user_name(name, line)?;
+            }
+            if self.functions.contains_key(name)
+                || self.pins.contains_key(name)
+                || self.adcs.contains_key(name)
+                || self.pwms.contains_key(name)
+                || self.array_info(name, scope).is_some()
+            {
+                return Err(err(
+                    line,
+                    format!(
+                        "'{name}' is already a function/pin/ADC/PWM/list;                          unpack into plain u8 variables"
+                    ),
+                ));
+            }
+        }
+        // Hidden temporaries, per enclosing function so a call on
+        // the right side cannot clobber an earlier element.
+        let owner = scope
+            .function_name
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
+        let mut out = Vec::new();
+        let mut temps = Vec::new();
+        for (i, element) in elements.iter().enumerate() {
+            let temp = format!("__py_unpack_{owner}_{i}");
+            let value = self.expr(element, scope)?;
+            if self.declared.insert(temp.clone()) {
+                out.push(Stmt::Let { name: temp.clone(), init: Some(value) });
+            } else {
+                out.push(Stmt::Assign { name: temp.clone(), expr: value });
+            }
+            temps.push(temp);
+        }
+        for (name, temp) in names.iter().zip(&temps) {
+            let value = Expr::Var(temp.clone());
+            if scope.params.contains(name) || self.declared.contains(name) {
+                out.push(Stmt::Assign { name: name.clone(), expr: value });
+            } else {
+                self.declared.insert(name.clone());
+                out.push(Stmt::Let { name: name.clone(), init: Some(value) });
+            }
+            scope.available.insert(name.clone());
+        }
+        Ok(out)
+    }
+
     fn aug_assign(
         &mut self,
         name: &str,
@@ -3191,6 +3979,14 @@ impl Translator {
             return Err(err(
                 line,
                 format!("'{name}' is a PWM; it cannot be used with augmented assignment"),
+            ));
+        }
+        if self.array_info(name, scope).is_some() {
+            return Err(err(
+                line,
+                format!(
+                    "'{name}' is a fixed-size list; it cannot grow with                      += and has no single value to update: assign an                      element instead ({name}[i] += 1)"
+                ),
             ));
         }
         if !scope.params.contains(name) && !scope.available.contains(name) {
@@ -3231,10 +4027,11 @@ impl Translator {
             || self.adcs.contains_key(var)
             || self.pwms.contains_key(var)
             || self.functions.contains_key(var)
+            || self.array_info(var, scope).is_some()
         {
             return Err(err(
                 line,
-                format!("'{var}' is already a pin/ADC/PWM/function; use another loop variable"),
+                format!("'{var}' is already a pin/ADC/PWM/function/list; use another loop variable"),
             ));
         }
         if scope.active_for.iter().any(|active| active == var) {
@@ -3246,6 +4043,85 @@ impl Translator {
                 ),
             ));
         }
+        // for x in datos: / for x in (1, 2, 3): iterate the
+        // elements with a hidden counter. A literal iterable is
+        // stored in a hidden fixed list, re-initialised each time
+        // the for statement runs (elements may read pins/ADC).
+        let iterable_array: Option<(String, usize, Vec<Stmt>)> = match &iter.kind {
+            PyExprKind::Name(name) => match self.array_info(name, scope) {
+                Some(info) => Some((info.canonical, info.len, Vec::new())),
+                None => None,
+            },
+            PyExprKind::List(items) | PyExprKind::Tuple(items) => {
+                if items.is_empty() {
+                    return Err(err(
+                        line,
+                        "cannot iterate an empty list/tuple: the size is \
+                         fixed at compile time and needs at least one element",
+                    ));
+                }
+                let mut inits = Vec::new();
+                for item in items {
+                    if matches!(item.kind, PyExprKind::List(_) | PyExprKind::Tuple(_)) {
+                        return Err(err(
+                            item.line,
+                            "nested lists/tuples are not supported: elements \
+                             are single u8 values",
+                        ));
+                    }
+                    inits.push(self.expr(item, scope)?);
+                }
+                self.hidden_counter += 1;
+                let hidden = format!("__py_iter_{}", self.hidden_counter);
+                let len = items.len();
+                let first = !self.arrays.contains_key(&hidden);
+                self.arrays.insert(
+                    hidden.clone(),
+                    ArrayInfo { canonical: hidden.clone(), len, tuple: true },
+                );
+                let init_stmt = if first {
+                    Stmt::LetArray { name: hidden.clone(), inits }
+                } else {
+                    Stmt::AssignArray { name: hidden.clone(), inits }
+                };
+                Some((hidden, len, vec![init_stmt]))
+            }
+            _ => None,
+        };
+        if let Some((array_name, len, mut prefix)) = iterable_array {
+            let owner = scope
+                .function_name
+                .clone()
+                .unwrap_or_else(|| "main".to_string());
+            let counter = format!("__py_for_{owner}_{}", scope.loop_depth);
+            self.declared.insert(counter.clone());
+            if !scope.params.contains(var) && self.declared.insert(var.to_string()) {
+                // First sight of the loop variable: declare its
+                // slot before the loop (the body assigns it).
+                prefix.push(Stmt::Let { name: var.to_string(), init: None });
+            }
+            scope.available.insert(var.to_string());
+            scope.active_for.push(var.to_string());
+            scope.loop_depth += 1;
+            let inner_body = self.block(body, scope, false);
+            scope.loop_depth -= 1;
+            scope.active_for.pop();
+            let mut loop_body = vec![Stmt::Assign {
+                name: var.to_string(),
+                expr: Expr::Index {
+                    name: array_name,
+                    index: Box::new(Expr::Var(counter.clone())),
+                },
+            }];
+            loop_body.extend(inner_body?);
+            prefix.push(Stmt::For {
+                var: counter,
+                start: Expr::Lit(0),
+                end: Expr::Lit(len as u32),
+                body: loop_body,
+            });
+            return Ok(prefix);
+        }
         let args = match &iter.kind {
             PyExprKind::Call { func, args, kwargs }
                 if matches!(&func.kind, PyExprKind::Name(name) if name == "range") =>
@@ -3253,11 +4129,20 @@ impl Translator {
                 self.reject_kwargs(kwargs, line, "range")?;
                 args
             }
+            PyExprKind::Name(name) if scope.params.contains(name) => {
+                return Err(err(
+                    line,
+                    format!(
+                        "'{name}' is a parameter; lists cannot be passed \
+                         as parameters (iterate a top-level list instead)"
+                    ),
+                ));
+            }
             _ => {
                 return Err(err(
                     line,
-                    "for loops only support range(...): \
-                     for i in range(5): or for i in range(1, 5):",
+                    "for loops support range(...) or a list/tuple: \
+                     for i in range(5): or for x in datos:",
                 ));
             }
         };
@@ -3323,6 +4208,9 @@ impl Translator {
                 if self.functions.contains_key(name) {
                     self.reject_kwargs(kwargs, line, "a user function")?;
                     let params = self.functions[name].clone();
+                    for arg in args {
+                        self.reject_list_argument(arg, name, scope)?;
+                    }
                     if params.len() != args.len() {
                         return Err(err(
                             line,
@@ -3351,10 +4239,21 @@ impl Translator {
                     self.reject_kwargs(kwargs, line, "sleep")?;
                     return self.sleep_stmt(name, args, line, scope);
                 }
+                if name == "len" {
+                    return Err(err(
+                        line,
+                        "len(...) has no effect on its own; assign it or                          use it in range(len(datos))",
+                    ));
+                }
                 Err(self.builtin_call_error(name, line, false))
             }
             PyExprKind::Attr(obj, method) => {
                 self.reject_kwargs(kwargs, line, "a method call")?;
+                if let PyExprKind::Name(name) = &obj.kind {
+                    if self.array_info(name, scope).is_some() {
+                        return Err(self.list_method_error(name, method, line));
+                    }
+                }
                 // time.sleep(...) / time.sleep_ms(...)
                 if matches!(&obj.kind, PyExprKind::Name(name) if name == "time")
                     && matches!(method.as_str(), "sleep" | "sleep_ms" | "sleep_us")
@@ -3620,6 +4519,11 @@ fn collect_globals(stmts: &[PyStmt], globals: &mut HashSet<String>) {
             PyStmtKind::Assign { name, .. } | PyStmtKind::AugAssign { name, .. } => {
                 globals.insert(name.clone());
             }
+            PyStmtKind::AssignTuple { names, .. } => {
+                for name in names {
+                    globals.insert(name.clone());
+                }
+            }
             PyStmtKind::AssignAttr { .. } | PyStmtKind::AugAssignAttr { .. } => {}
             PyStmtKind::If { branches, els } => {
                 for (_, body) in branches {
@@ -3675,6 +4579,15 @@ fn check_recursion(defs: &[&PyStmt]) -> Result<(), String> {
                 }
                 PyExprKind::Neg(inner) | PyExprKind::Not(inner) => in_expr(inner, names, out),
                 PyExprKind::Attr(obj, _) => in_expr(obj, names, out),
+                PyExprKind::List(items) | PyExprKind::Tuple(items) => {
+                    for item in items {
+                        in_expr(item, names, out);
+                    }
+                }
+                PyExprKind::Index(obj, index) => {
+                    in_expr(obj, names, out);
+                    in_expr(index, names, out);
+                }
                 _ => {}
             }
         }
@@ -3685,6 +4598,13 @@ fn check_recursion(defs: &[&PyStmt]) -> Result<(), String> {
                 | PyStmtKind::AssignAttr { expr, .. }
                 | PyStmtKind::AugAssignAttr { expr, .. }
                 | PyStmtKind::ExprStmt(expr) => in_expr(expr, names, out),
+                PyStmtKind::AssignIndex { obj, index, expr }
+                | PyStmtKind::AugAssignIndex { obj, index, expr, .. } => {
+                    in_expr(obj, names, out);
+                    in_expr(index, names, out);
+                    in_expr(expr, names, out);
+                }
+                PyStmtKind::AssignTuple { expr, .. } => in_expr(expr, names, out),
                 PyStmtKind::If { branches, els } => {
                     for (cond, body) in branches {
                         in_expr(cond, names, out);
@@ -4196,6 +5116,11 @@ fn collect_own_symbols(module: &mut ModuleData) -> Result<(), String> {
                 | PyStmtKind::AugAssign { name, .. } => {
                     *counts.entry(name.clone()).or_insert(0) += 1;
                 }
+                PyStmtKind::AssignTuple { names, .. } => {
+                    for name in names {
+                        *counts.entry(name.clone()).or_insert(0) += 1;
+                    }
+                }
                 PyStmtKind::If { branches, els } => {
                     for (_, body) in branches {
                         count_assignments(body, counts);
@@ -4229,6 +5154,14 @@ fn collect_own_symbols(module: &mut ModuleData) -> Result<(), String> {
                     symbols
                         .entry(name.clone())
                         .or_insert_with(|| Binding::Var(qualify(module, name)));
+                }
+                PyStmtKind::AssignTuple { names, .. } => {
+                    for name in names {
+                        check_user_name(name, stmt.line)?;
+                        symbols
+                            .entry(name.clone())
+                            .or_insert_with(|| Binding::Var(qualify(module, name)));
+                    }
                 }
                 PyStmtKind::If { branches, els } => {
                     for (_, body) in branches {
@@ -4795,6 +5728,31 @@ impl<'a> Rewriter<'a> {
                     expr: self.rewrite_expr(expr, scope)?,
                 })])
             }
+            PyStmtKind::AssignIndex { obj, index, expr } => {
+                Ok(vec![make(PyStmtKind::AssignIndex {
+                    obj: self.rewrite_expr(obj, scope)?,
+                    index: self.rewrite_expr(index, scope)?,
+                    expr: self.rewrite_expr(expr, scope)?,
+                })])
+            }
+            PyStmtKind::AugAssignIndex { obj, index, op, expr } => {
+                Ok(vec![make(PyStmtKind::AugAssignIndex {
+                    obj: self.rewrite_expr(obj, scope)?,
+                    index: self.rewrite_expr(index, scope)?,
+                    op: *op,
+                    expr: self.rewrite_expr(expr, scope)?,
+                })])
+            }
+            PyStmtKind::AssignTuple { names, expr } => {
+                let mut targets = Vec::new();
+                for name in names {
+                    targets.push(self.assign_target(name, line, scope)?);
+                }
+                Ok(vec![make(PyStmtKind::AssignTuple {
+                    names: targets,
+                    expr: self.rewrite_expr(expr, scope)?,
+                })])
+            }
             PyStmtKind::ExprStmt(expr) => Ok(vec![make(PyStmtKind::ExprStmt(
                 self.rewrite_expr(expr, scope)?,
             ))]),
@@ -4989,6 +5947,31 @@ impl<'a> Rewriter<'a> {
                 kind: PyExprKind::Not(Box::new(self.rewrite_expr(inner, scope)?)),
                 line,
             }),
+            PyExprKind::List(items) => Ok(PyExpr {
+                kind: PyExprKind::List(
+                    items
+                        .iter()
+                        .map(|item| self.rewrite_expr(item, scope))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                line,
+            }),
+            PyExprKind::Tuple(items) => Ok(PyExpr {
+                kind: PyExprKind::Tuple(
+                    items
+                        .iter()
+                        .map(|item| self.rewrite_expr(item, scope))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                line,
+            }),
+            PyExprKind::Index(obj, index) => Ok(PyExpr {
+                kind: PyExprKind::Index(
+                    Box::new(self.rewrite_expr(obj, scope)?),
+                    Box::new(self.rewrite_expr(index, scope)?),
+                ),
+                line,
+            }),
             _ => Ok(expr.clone()),
         }
     }
@@ -5101,6 +6084,11 @@ fn assigned_names(stmts: &[PyStmt]) -> HashSet<String> {
                 | PyStmtKind::AugAssign { name, .. } => {
                     names.insert(name.clone());
                 }
+                PyStmtKind::AssignTuple { names: targets, .. } => {
+                    for name in targets {
+                        names.insert(name.clone());
+                    }
+                }
                 PyStmtKind::If { branches, els } => {
                     for (_, body) in branches {
                         walk(body, names);
@@ -5162,6 +6150,15 @@ fn collect_call_names(stmts: &[PyStmt], out: &mut HashSet<String>) {
             }
             PyExprKind::Neg(inner) | PyExprKind::Not(inner) => in_expr(inner, out),
             PyExprKind::Attr(obj, _) => in_expr(obj, out),
+            PyExprKind::List(items) | PyExprKind::Tuple(items) => {
+                for item in items {
+                    in_expr(item, out);
+                }
+            }
+            PyExprKind::Index(obj, index) => {
+                in_expr(obj, out);
+                in_expr(index, out);
+            }
             _ => {}
         }
     }
@@ -5175,6 +6172,13 @@ fn collect_call_names(stmts: &[PyStmt], out: &mut HashSet<String>) {
                 in_expr(obj, out);
                 in_expr(expr, out);
             }
+            PyStmtKind::AssignIndex { obj, index, expr }
+            | PyStmtKind::AugAssignIndex { obj, index, expr, .. } => {
+                in_expr(obj, out);
+                in_expr(index, out);
+                in_expr(expr, out);
+            }
+            PyStmtKind::AssignTuple { expr, .. } => in_expr(expr, out),
             PyStmtKind::If { branches, els } => {
                 for (cond, body) in branches {
                     in_expr(cond, out);
@@ -5261,6 +6265,9 @@ enum FieldKind {
     /// argument each instance passes (a Pin/ADC/PWM constructor
     /// or object, or a plain u8 value).
     Param,
+    /// `self.datos = [1, 2, 3]` in __init__: a fixed-size
+    /// list/tuple field, one bank-0 byte per element.
+    List { len: usize, tuple: bool },
 }
 
 #[derive(Clone)]
@@ -5282,13 +6289,23 @@ struct FieldInfo {
 #[derive(Clone)]
 struct ClassInfo {
     display: String,
-    methods: HashMap<String, MethodInfo>,
+    /// Methods in source order: field discovery scans them in
+    /// this order, so field RAM addresses (and the generated
+    /// .asm/.hex) are deterministic across runs.
+    methods: Vec<(String, MethodInfo)>,
     fields: Vec<FieldInfo>,
 }
 
 impl ClassInfo {
     fn field(&self, name: &str) -> Option<&FieldInfo> {
         self.fields.iter().find(|field| field.name == name)
+    }
+
+    fn method(&self, name: &str) -> Option<&MethodInfo> {
+        self.methods
+            .iter()
+            .find(|(method_name, _)| method_name == name)
+            .map(|(_, info)| info)
     }
 }
 
@@ -5342,7 +6359,7 @@ fn collect_classes(
             .next()
             .unwrap_or(name.as_str())
             .to_string();
-        let mut methods: HashMap<String, MethodInfo> = HashMap::new();
+        let mut methods: Vec<(String, MethodInfo)> = Vec::new();
         for item in body {
             match &item.kind {
                 PyStmtKind::Def { name: method, params, body } => {
@@ -5357,7 +6374,7 @@ fn collect_classes(
                             ),
                         ));
                     }
-                    if methods.contains_key(method) {
+                    if methods.iter().any(|(name, _)| name == method) {
                         return Err(err(
                             item.line,
                             format!(
@@ -5366,7 +6383,7 @@ fn collect_classes(
                             ),
                         ));
                     }
-                    methods.insert(
+                    methods.push((
                         method.clone(),
                         MethodInfo {
                             params: params.clone(),
@@ -5374,7 +6391,7 @@ fn collect_classes(
                             line: item.line,
                             file: item.file.clone(),
                         },
-                    );
+                    ));
                 }
                 PyStmtKind::Pass => {}
                 PyStmtKind::Assign { name: attr, .. } => {
@@ -5410,6 +6427,10 @@ fn collect_classes(
         // Discover fields from self.x assignments in any method.
         let mut fields: Vec<FieldInfo> = Vec::new();
         let mut field_index: HashMap<String, usize> = HashMap::new();
+        // Indexed fields are checked after every method was
+        // scanned: the method that creates a list field in
+        // __init__ may be visited after a method that indexes it.
+        let mut indexed_fields: Vec<(String, usize)> = Vec::new();
         for (method_name, method) in &methods {
             let self_name = &method.params[0];
             fn scan(
@@ -5420,6 +6441,7 @@ fn collect_classes(
                 display: &str,
                 fields: &mut Vec<FieldInfo>,
                 field_index: &mut HashMap<String, usize>,
+                indexed_fields: &mut Vec<(String, usize)>,
             ) -> Result<(), String> {
                 for stmt in stmts {
                     set_current_file(&stmt.file);
@@ -5427,7 +6449,32 @@ fn collect_classes(
                         PyStmtKind::AssignAttr { obj, attr, expr } => {
                             if matches!(&obj.kind, PyExprKind::Name(name) if name == self_name)
                             {
-                                let (kind, param) = if let Some(kind) =
+                                let (kind, param) = if let PyExprKind::List(items)
+                                | PyExprKind::Tuple(items) = &expr.kind
+                                {
+                                    if items.is_empty() {
+                                        return Err(err(
+                                            stmt.line,
+                                            format!(
+                                                "field 'self.{attr}' of class \
+                                                 {display} cannot be an empty \
+                                                 list/tuple: the size is fixed \
+                                                 at compile time, write the \
+                                                 elements out"
+                                            ),
+                                        ));
+                                    }
+                                    (
+                                        FieldKind::List {
+                                            len: items.len(),
+                                            tuple: matches!(
+                                                expr.kind,
+                                                PyExprKind::Tuple(_)
+                                            ),
+                                        },
+                                        None,
+                                    )
+                                } else if let Some(kind) =
                                     constructor_kind(expr)
                                 {
                                     if method_name != "__init__" {
@@ -5501,15 +6548,23 @@ fn collect_classes(
                                 });
                             }
                         }
+                        PyStmtKind::AssignIndex { obj, .. }
+                        | PyStmtKind::AugAssignIndex { obj, .. } => {
+                            if let PyExprKind::Attr(inner, attr) = &obj.kind {
+                                if matches!(&inner.kind, PyExprKind::Name(name) if name == self_name) {
+                                    indexed_fields.push((attr.clone(), stmt.line));
+                                }
+                            }
+                        }
                         PyStmtKind::If { branches, els } => {
                             for (_, body) in branches {
-                                scan(body, self_name, method_name, method, display, fields, field_index)?;
+                                scan(body, self_name, method_name, method, display, fields, field_index, indexed_fields)?;
                             }
-                            scan(els, self_name, method_name, method, display, fields, field_index)?;
+                            scan(els, self_name, method_name, method, display, fields, field_index, indexed_fields)?;
                         }
                         PyStmtKind::While { body, .. }
                         | PyStmtKind::For { body, .. } => {
-                            scan(body, self_name, method_name, method, display, fields, field_index)?;
+                            scan(body, self_name, method_name, method, display, fields, field_index, indexed_fields)?;
                         }
                         _ => {}
                     }
@@ -5524,7 +6579,21 @@ fn collect_classes(
                 &display,
                 &mut fields,
                 &mut field_index,
+                &mut indexed_fields,
             )?;
+        }
+        for (attr, line) in &indexed_fields {
+            if !field_index.contains_key(attr) {
+                return Err(err(
+                    *line,
+                    format!(
+                        "field 'self.{attr}' of class {display} is \
+                         indexed but never created; create it in \
+                         __init__ with a fixed-size list: \
+                         self.{attr} = [0, 0, 0]"
+                    ),
+                ));
+            }
         }
         if classes.contains_key(name) {
             return Err(err(
@@ -5602,9 +6671,10 @@ impl Desugar {
         let canonical = self.instances[instance].canonical.clone();
         let class_name = self.instances[instance].class_name.clone();
         let class = &self.classes[&class_name];
-        let Some(method_info) = class.methods.get(method) else {
+        let Some(method_info) = class.method(method) else {
             set_current_file(file);
-            let mut available: Vec<&String> = class.methods.keys().collect();
+            let mut available: Vec<&String> =
+                class.methods.iter().map(|(name, _)| name).collect();
             available.sort();
             return Err(err(
                 line,
@@ -5830,6 +6900,38 @@ impl Desugar {
                     body: self.desugar_stmts(body, &inner)?,
                 })])
             }
+            PyStmtKind::AssignIndex { obj, index, expr } => {
+                Ok(vec![make(PyStmtKind::AssignIndex {
+                    obj: self.desugar_expr(obj, scope)?,
+                    index: self.desugar_expr(index, scope)?,
+                    expr: self.desugar_expr(expr, scope)?,
+                })])
+            }
+            PyStmtKind::AugAssignIndex { obj, index, op, expr } => {
+                Ok(vec![make(PyStmtKind::AugAssignIndex {
+                    obj: self.desugar_expr(obj, scope)?,
+                    index: self.desugar_expr(index, scope)?,
+                    op: *op,
+                    expr: self.desugar_expr(expr, scope)?,
+                })])
+            }
+            PyStmtKind::AssignTuple { names, expr } => {
+                for name in names {
+                    if self.instances.contains_key(name) {
+                        return Err(err(
+                            line,
+                            format!(
+                                "'{name}' is an object; unpack into plain \
+                                 u8 variables"
+                            ),
+                        ));
+                    }
+                }
+                Ok(vec![make(PyStmtKind::AssignTuple {
+                    names: names.clone(),
+                    expr: self.desugar_expr(expr, scope)?,
+                })])
+            }
             PyStmtKind::Return(expr) => Ok(vec![make(PyStmtKind::Return(
                 match expr {
                     Some(expr) => Some(self.desugar_expr(expr, scope)?),
@@ -5904,6 +7006,42 @@ impl Desugar {
             ));
         };
         let kind = self.field_kind(&instance, attr).unwrap_or(field.kind);
+        if let FieldKind::List { len, tuple } = kind {
+            if aug_op.is_some() {
+                return Err(err(
+                    line,
+                    format!(
+                        "field '{attr}' is a fixed-size {}; it cannot \
+                         grow with += : assign an element instead \
+                         (.{attr}[i] += 1)",
+                        if tuple { "tuple" } else { "list" }
+                    ),
+                ));
+            }
+            if !matches!(expr.kind, PyExprKind::List(_) | PyExprKind::Tuple(_))
+                && !matches!(&expr.kind, PyExprKind::Name(_))
+            {
+                return Err(err(
+                    line,
+                    format!(
+                        "field '{attr}' is a {} of {len} element(s); \
+                         assign a whole new {} of the same size or one \
+                         element (.{attr}[i] = valor)",
+                        if tuple { "tuple" } else { "list" },
+                        if tuple { "tuple" } else { "list" }
+                    ),
+                ));
+            }
+            let target = format!("{instance}__{attr}");
+            return Ok(vec![PyStmt {
+                kind: PyStmtKind::Assign {
+                    name: target,
+                    expr: self.desugar_expr(expr, scope)?,
+                },
+                line,
+                file: stmt.file.clone(),
+            }]);
+        }
         if kind != FieldKind::U8 {
             // Hardware field assignment inside __init__ was
             // already emitted at the instantiation site.
@@ -5959,7 +7097,7 @@ impl Desugar {
         }
         let class = self.classes[class_name].clone();
         let display = class.display.clone();
-        let init_params: Vec<String> = match class.methods.get("__init__") {
+        let init_params: Vec<String> = match class.method("__init__") {
             Some(init) => init.params[1..].to_vec(),
             None => Vec::new(),
         };
@@ -5980,6 +7118,17 @@ impl Desugar {
         let mut init_args: Vec<PyExpr> = Vec::new();
         for (index, param) in init_params.iter().enumerate() {
             let arg = &args[index];
+            if matches!(arg.kind, PyExprKind::List(_) | PyExprKind::Tuple(_)) {
+                return Err(err(
+                    line,
+                    format!(
+                        "lists/tuples cannot be passed to \
+                         {display}.__init__ ('{param}'); create the \
+                         list field inside __init__: \
+                         self.datos = [0, 0, 0]"
+                    ),
+                ));
+            }
             let param_field = class
                 .fields
                 .iter()
@@ -6029,7 +7178,7 @@ impl Desugar {
             });
         }
         // Hardware fields created inside __init__ itself.
-        if let Some(init) = class.methods.get("__init__") {
+        if let Some(init) = class.method("__init__") {
             for item in &init.body {
                 if let PyStmtKind::AssignAttr { obj, attr, expr } = &item.kind {
                     let is_self = matches!(&obj.kind, PyExprKind::Name(n)
@@ -6059,19 +7208,44 @@ impl Desugar {
         // u8 fields start at 0, then hardware objects, then
         // __init__ runs with the remaining arguments.
         for field in &class.fields {
-            if self.field_kind(name, &field.name) == Some(FieldKind::U8) {
-                out.push(PyStmt {
-                    kind: PyStmtKind::Assign {
-                        name: format!("{name}__{}", field.name),
-                        expr: PyExpr { kind: PyExprKind::Int(0), line },
-                    },
-                    line,
-                    file: stmt.file.clone(),
-                });
+            match self.field_kind(name, &field.name) {
+                Some(FieldKind::U8) => {
+                    out.push(PyStmt {
+                        kind: PyStmtKind::Assign {
+                            name: format!("{name}__{}", field.name),
+                            expr: PyExpr { kind: PyExprKind::Int(0), line },
+                        },
+                        line,
+                        file: stmt.file.clone(),
+                    });
+                }
+                Some(FieldKind::List { len, tuple }) => {
+                    // Zero-filled fixed allocation; __init__ then
+                    // re-initialises it with its literal.
+                    let zeros = (0..len)
+                        .map(|_| PyExpr { kind: PyExprKind::Int(0), line })
+                        .collect();
+                    out.push(PyStmt {
+                        kind: PyStmtKind::Assign {
+                            name: format!("{name}__{}", field.name),
+                            expr: PyExpr {
+                                kind: if tuple {
+                                    PyExprKind::Tuple(zeros)
+                                } else {
+                                    PyExprKind::List(zeros)
+                                },
+                                line,
+                            },
+                        },
+                        line,
+                        file: stmt.file.clone(),
+                    });
+                }
+                _ => {}
             }
         }
         out.extend(hardware_assigns);
-        if class.methods.contains_key("__init__") {
+        if class.method("__init__").is_some() {
             let function_name =
                 self.ensure_method(name, "__init__", line, &stmt.file)?;
             out.push(PyStmt {
@@ -6139,7 +7313,7 @@ impl Desugar {
                 // read.
                 if let Some(instance) = self.resolve_instance(obj, scope) {
                     let class = self.class_of(&instance);
-                    if class.methods.contains_key(attr) {
+                    if class.method(attr).is_some() {
                         return Err(err(
                             line,
                             format!("method '{attr}' needs a call: .{attr}(...)"),
@@ -6157,7 +7331,9 @@ impl Desugar {
                     };
                     let kind =
                         self.field_kind(&instance, attr).unwrap_or(field.kind);
-                    if kind != FieldKind::U8 {
+                    if kind != FieldKind::U8
+                        && !matches!(kind, FieldKind::List { .. })
+                    {
                         return Err(err(
                             line,
                             format!(
@@ -6212,8 +7388,7 @@ impl Desugar {
                             ));
                         }
                         let expected = class
-                            .methods
-                            .get(method)
+                            .method(method)
                             .map(|info| info.params.len() - 1);
                         let function_name = self.ensure_method(
                             &instance,
@@ -6347,6 +7522,31 @@ impl Desugar {
                 kind: PyExprKind::Not(Box::new(self.desugar_expr(inner, scope)?)),
                 line,
             }),
+            PyExprKind::List(items) => Ok(PyExpr {
+                kind: PyExprKind::List(
+                    items
+                        .iter()
+                        .map(|item| self.desugar_expr(item, scope))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                line,
+            }),
+            PyExprKind::Tuple(items) => Ok(PyExpr {
+                kind: PyExprKind::Tuple(
+                    items
+                        .iter()
+                        .map(|item| self.desugar_expr(item, scope))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                line,
+            }),
+            PyExprKind::Index(obj, index) => Ok(PyExpr {
+                kind: PyExprKind::Index(
+                    Box::new(self.desugar_expr(obj, scope)?),
+                    Box::new(self.desugar_expr(index, scope)?),
+                ),
+                line,
+            }),
             _ => Ok(expr.clone()),
         }
     }
@@ -6416,7 +7616,7 @@ fn desugar_classes(stmts: Vec<PyStmt>) -> Result<Vec<PyStmt>, String> {
         let Some(class) = desugar.classes.get(class_name).cloned() else {
             continue;
         };
-        let init_params: Vec<String> = match class.methods.get("__init__") {
+        let init_params: Vec<String> = match class.method("__init__") {
             Some(init) => init.params[1..].to_vec(),
             None => Vec::new(),
         };
@@ -6468,6 +7668,8 @@ fn desugar_classes(stmts: Vec<PyStmt>) -> Result<Vec<PyStmt>, String> {
 fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
     let mut translator = Translator {
         functions: HashMap::new(),
+        arrays: HashMap::new(),
+        hidden_counter: 0,
         pins: HashMap::new(),
         adcs: HashMap::new(),
         pwms: HashMap::new(),
@@ -6520,6 +7722,7 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
     // use-before-import errors point at the real line.
     let mut main_scope = Scope {
         in_function: false,
+        function_name: None,
         params: HashSet::new(),
         available: HashSet::new(),
         active_for: Vec::new(),
@@ -6535,6 +7738,8 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
     for pwm_name in translator.pwms.keys() {
         globals.remove(pwm_name);
     }
+    // Lists stay in globals: functions may index a top-level
+    // list, and availability is how that is checked.
 
     // Then each function body, with globals and the final imports
     // visible, and a private copy of the pin map (a pin created
@@ -6553,6 +7758,7 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
         translator.imports = final_imports.clone();
         let mut scope = Scope {
             in_function: true,
+            function_name: Some(name.clone()),
             params: params.iter().cloned().collect(),
             available: globals.clone(),
             active_for: Vec::new(),

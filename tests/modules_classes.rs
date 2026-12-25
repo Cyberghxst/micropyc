@@ -326,3 +326,47 @@ fn many_instances_exhaust_ram_with_clear_error() {
         "{e}"
     );
 }
+
+#[test]
+fn class_field_order_is_deterministic() {
+    // Regression: fields were discovered by iterating a HashMap
+    // of methods, so field RAM addresses (and the .hex) changed
+    // between runs. Methods are now scanned in source order.
+    let source = "\
+from machine import Pin
+
+class Led:
+    def __init__(self, pin):
+        self.pin = pin
+        self.estado = 0
+    def alternar(self):
+        self.estado = 1 - self.estado
+        self.pin.value(self.estado)
+    def apagar(self):
+        self.estado = 0
+        self.pin.off()
+
+class Contador:
+    def __init__(self, limite):
+        self.limite = limite
+        self.cuenta = 0
+    def avanzar(self):
+        self.cuenta += 1
+        if self.cuenta >= self.limite:
+            self.cuenta = 0
+
+rojo = Led(Pin(\"RB0\", Pin.OUT))
+verde = Led(Pin(\"RB1\", Pin.OUT))
+contador = Contador(10)
+while True:
+    rojo.alternar()
+    verde.alternar()
+    contador.avanzar()
+";
+    let first = ok(source);
+    for _ in 0..20 {
+        let again = ok(source);
+        assert_eq!(again.asm, first.asm);
+        assert_eq!(again.hex, first.hex);
+    }
+}

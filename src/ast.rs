@@ -141,6 +141,14 @@ pub enum Expr {
     /// 8 bits of the 10-bit result, left-justified in ADRESH).
     AdcRead(AnalogPin),
     Bin(Box<Expr>, BinOp, Box<Expr>),
+    /// `datos[i]` — one element of a fixed-size list/tuple.
+    /// `name` is the array's base variable; codegen knows its
+    /// bank-0 base address and adds the index through FSR/INDF
+    /// (a literal index could be direct, but one path keeps the
+    /// semantics identical). The frontend validates literal
+    /// indices against the length; a variable index is NOT
+    /// bounds-checked at runtime (documented behaviour).
+    Index { name: String, index: Box<Expr> },
     /// `doble(2)` as an expression: evaluates to the return
     /// value the function leaves in W.
     Call {
@@ -187,6 +195,21 @@ pub enum Stmt {
     Let { name: String, init: Option<Expr> },
     /// `x = expr` assigning an existing variable
     Assign { name: String, expr: Expr },
+    /// `datos = [1, 2, 3]` declaring a fixed-size list/tuple:
+    /// one bank-0 byte per element, allocated contiguously in
+    /// declaration order, initialised in order.
+    LetArray { name: String, inits: Vec<Expr> },
+    /// `datos = [4, 5, 6]` re-initialising an existing list of
+    /// the same length (the frontend rejects a different size:
+    /// the allocation is fixed at compile time).
+    AssignArray { name: String, inits: Vec<Expr> },
+    /// `datos[i] = expr`. The index is evaluated once, parked,
+    /// then the value is evaluated, so `datos[i] = datos[j]`
+    /// and an index expression with a call are safe.
+    AssignIndex { name: String, index: Expr, expr: Expr },
+    /// `datos[i] += expr` / `-=`: index evaluated once, then
+    /// INDF is updated in place.
+    AugAssignIndex { name: String, index: Expr, op: BinOp, expr: Expr },
     /// `Pin("RD0", Pin.OUT)` / `Pin("RB1", Pin.IN)`
     PinMode { pin: Pin, output: bool },
     /// `led.on()` / `led.off()` (value is 0 or 1)

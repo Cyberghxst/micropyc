@@ -26,6 +26,12 @@ pub fn movlw(k: u8) -> u16 {
     0x3000 | k as u16
 }
 
+/// ADDLW k: W = W + k. Used to add a list's base address to an
+/// index before storing the result in FSR.
+pub fn addlw(k: u8) -> u16 {
+    0x3E00 | k as u16
+}
+
 /// MOVWF f: store W into file register f.
 pub fn movwf(f: u8) -> u16 {
     0x0080 | (f as u16 & 0x7F)

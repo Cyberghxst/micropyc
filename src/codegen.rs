@@ -14,8 +14,13 @@
 //!                 same f with RP0 = 1
 //!   0x15 / 0x17   CCPR1L / CCP1CON (PWM channel 1 on RC2)
 //!   0x1B / 0x1D   CCPR2L / CCP2CON (PWM channel 2 on RC1)
-//!   0x20..=0x5F   user variables, function parameters and the
-//!                 scratch blocks below, allocated in that order
+//!   0x00 INDF     indirect access through FSR (list elements)
+//!   0x04 FSR      indirect address; IRP (STATUS bit 7) stays 0,
+//!                 so FSR points into bank 0 where lists live
+//!   0x20..=0x5F   user variables, fixed-size lists/tuples (one
+//!                 contiguous byte per element), function
+//!                 parameters and the scratch blocks below,
+//!                 allocated in that order
 //!   0x60..=0x6E   main-code expression temporaries (__tmp0, ...)
 //!   0x6F          main-code __cmp, left side of a comparison
 //!   0x70, 0x71    delay counters (shared: the delay never re-enters)
@@ -48,6 +53,9 @@ use crate::asm::{self, Assembler};
 use crate::ast::{BinOp, CmpOp, Cond, Expr, Function, Program, PwmChannel, PwmDuty, Stmt};
 
 const STATUS: u8 = 0x03;
+const INDF: u8 = 0x00;
+const FSR: u8 = 0x04;
+const IRP: u8 = 7;
 const RP0: u8 = 5;
 const Z_FLAG: u8 = 2;
 const C_FLAG: u8 = 0;
@@ -129,6 +137,7 @@ pub fn generate(program: &Program) -> Result<Assembler, String> {
     let mut gen = Codegen {
         asm: Assembler::new(),
         vars: HashMap::new(),
+        arrays: HashMap::new(),
         next_var: FIRST_VAR,
         label_counter: 0,
         for_depth: 0,
@@ -305,6 +314,7 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
                     in_expr(arg, out);
                 }
             }
+            Expr::Index { index, .. } => in_expr(index, out),
             _ => {}
         }
     }
@@ -329,6 +339,16 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
                 }
             }
             Stmt::Assign { expr, .. } => in_expr(expr, out),
+            Stmt::LetArray { inits, .. } | Stmt::AssignArray { inits, .. } => {
+                for init in inits {
+                    in_expr(init, out);
+                }
+            }
+            Stmt::AssignIndex { index, expr, .. }
+            | Stmt::AugAssignIndex { index, expr, .. } => {
+                in_expr(index, out);
+                in_expr(expr, out);
+            }
             Stmt::Discard(expr) => in_expr(expr, out),
             Stmt::PwmDuty { duty: PwmDuty::ScaledU8(expr), .. } => in_expr(expr, out),
             Stmt::If { cond, then, els } => {
@@ -408,6 +428,9 @@ struct LoopLabels {
 struct Codegen {
     asm: Assembler,
     vars: HashMap<String, u8>,
+    /// Fixed-size lists/tuples: name -> (base address, length).
+    /// Elements are contiguous bank-0 bytes from the base.
+    arrays: HashMap<String, (u8, usize)>,
     next_var: u8,
     label_counter: usize,
     /// Current for-loop nesting level; picks the limit slot so nested
@@ -446,6 +469,39 @@ impl Codegen {
             .ok_or_else(|| format!("undefined variable '{name}' (assign it first, e.g. {name} = 0)"))
     }
 
+    fn array_base(&self, name: &str) -> Result<(u8, usize), String> {
+        self.arrays
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("undefined list '{name}' (assign it first, e.g. {name} = [0, 0])"))
+    }
+
+    /// Point FSR at `name[index]`: evaluate the index into W at
+    /// `depth`, add the base address, store to FSR and clear IRP
+    /// so the indirect access lands in bank 0. Leaves W = the
+    /// element address. The caller reads/writes INDF next; any
+    /// nested index evaluation in between would move FSR, so
+    /// statement forms park the address first (see AssignIndex).
+    fn point_fsr(&mut self, name: &str, index: &Expr, depth: u8) -> Result<(), String> {
+        let (base, _len) = self.array_base(name)?;
+        self.expr(index, depth)?;
+        if base != 0 {
+            self.asm.emit(
+                format!("ADDLW {base} ; {name} base address"),
+                asm::addlw(base),
+            );
+        }
+        self.asm.emit(
+            format!("MOVWF FSR ; &{name}[index]"),
+            asm::movwf(FSR),
+        );
+        self.asm.emit(
+            "BCF STATUS,IRP ; indirect access in bank 0".to_string(),
+            asm::bcf(STATUS, IRP),
+        );
+        Ok(())
+    }
+
     /// Take the next bank-0 slot from the variable space.
     fn alloc_slot(&mut self) -> Result<u8, String> {
         if self.next_var > LAST_VAR {
@@ -464,11 +520,25 @@ impl Codegen {
         for stmt in stmts {
             match stmt {
                 Stmt::Let { name, .. } => {
-                    if self.vars.contains_key(name) {
+                    if self.vars.contains_key(name) || self.arrays.contains_key(name) {
                         return Err(format!("variable '{name}' is already declared"));
                     }
                     let address = self.alloc_slot()?;
                     self.vars.insert(name.clone(), address);
+                }
+                Stmt::LetArray { name, inits } => {
+                    if self.vars.contains_key(name) || self.arrays.contains_key(name) {
+                        return Err(format!("variable '{name}' is already declared"));
+                    }
+                    let len = inits.len();
+                    if len == 0 || self.next_var as usize + len - 1 > LAST_VAR as usize {
+                        return Err(format!(
+                            "not enough RAM for list '{name}' ({len} bytes):                              bank 0 variable space (0x20..=0x5F) is exhausted;                              shorten the list or use fewer variables"
+                        ));
+                    }
+                    let base = self.next_var;
+                    self.next_var += len as u8;
+                    self.arrays.insert(name.clone(), (base, len));
                 }
                 Stmt::If { then, els, .. } => {
                     self.alloc_block(then, params)?;
@@ -476,7 +546,10 @@ impl Codegen {
                 }
                 Stmt::While { body, .. } => self.alloc_block(body, params)?,
                 Stmt::For { var, body, .. } => {
-                    if !params.contains(var) && !self.vars.contains_key(var) {
+                    if !params.contains(var)
+                        && !self.vars.contains_key(var)
+                        && !self.arrays.contains_key(var)
+                    {
                         let address = self.alloc_slot()?;
                         self.vars.insert(var.clone(), address);
                     }
@@ -572,6 +645,102 @@ impl Codegen {
                 let address = self.var_address(name)?;
                 self.expr(expr, 0)?;
                 self.asm.emit(format!("MOVWF {name}"), asm::movwf(address));
+                Ok(())
+            }
+            Stmt::LetArray { name, inits } | Stmt::AssignArray { name, inits } => {
+                let (base, len) = self.array_base(name)?;
+                if inits.len() != len {
+                    return Err(format!(
+                        "list '{name}' has {len} element(s) but {} value(s) were assigned",
+                        inits.len()
+                    ));
+                }
+                // In order, left to right like Python: a later
+                // element may read an earlier one of the same list.
+                for (offset, init) in inits.iter().enumerate() {
+                    self.expr(init, 0)?;
+                    self.asm.emit(
+                        format!("MOVWF {name}[{offset}]"),
+                        asm::movwf(base + offset as u8),
+                    );
+                }
+                Ok(())
+            }
+            Stmt::AssignIndex { name, index, expr } => {
+                // Index once, park the element address in __cmp
+                // (free outside conditions), evaluate the value
+                // (which may itself index a list and move FSR),
+                // then restore FSR and store through INDF.
+                let scratch = self.scratch();
+                self.point_fsr(name, index, 0)?;
+                self.asm.emit(
+                    "MOVWF __cmp ; park element address".to_string(),
+                    asm::movwf(scratch.cmp),
+                );
+                self.expr(expr, 0)?;
+                // W holds the value; FSR must be restored without
+                // clobbering it: swap through __tmp0. The value
+                // expression is done, so __tmp0 is free again.
+                let tmp = scratch.temp_base;
+                self.asm.emit(
+                    "MOVWF __tmp0 ; park value".to_string(),
+                    asm::movwf(tmp),
+                );
+                self.asm.emit(
+                    "MOVF __cmp,W ; element address".to_string(),
+                    asm::movf_w(scratch.cmp),
+                );
+                self.asm.emit("MOVWF FSR".to_string(), asm::movwf(FSR));
+                self.asm.emit(
+                    "BCF STATUS,IRP ; indirect access in bank 0".to_string(),
+                    asm::bcf(STATUS, IRP),
+                );
+                self.asm.emit("MOVF __tmp0,W".to_string(), asm::movf_w(tmp));
+                self.asm.emit(
+                    format!("MOVWF INDF ; {name}[index] = value"),
+                    asm::movwf(INDF),
+                );
+                Ok(())
+            }
+            Stmt::AugAssignIndex { name, index, op, expr } => {
+                let scratch = self.scratch();
+                self.point_fsr(name, index, 0)?;
+                self.asm.emit(
+                    "MOVWF __cmp ; park element address".to_string(),
+                    asm::movwf(scratch.cmp),
+                );
+                self.expr(expr, 0)?;
+                let tmp = scratch.temp_base;
+                self.asm.emit(
+                    "MOVWF __tmp0 ; park value".to_string(),
+                    asm::movwf(tmp),
+                );
+                self.asm.emit(
+                    "MOVF __cmp,W ; element address".to_string(),
+                    asm::movf_w(scratch.cmp),
+                );
+                self.asm.emit("MOVWF FSR".to_string(), asm::movwf(FSR));
+                self.asm.emit(
+                    "BCF STATUS,IRP ; indirect access in bank 0".to_string(),
+                    asm::bcf(STATUS, IRP),
+                );
+                self.asm.emit("MOVF __tmp0,W".to_string(), asm::movf_w(tmp));
+                match op {
+                    // INDF += W, in place.
+                    BinOp::Add => {
+                        self.asm.emit(
+                            format!("ADDWF INDF,F ; {name}[index] += value"),
+                            asm::addwf_f(INDF),
+                        );
+                    }
+                    // SUBWF f,F computes f - W: INDF -= W.
+                    BinOp::Sub => {
+                        self.asm.emit(
+                            format!("SUBWF INDF,F ; {name}[index] -= value"),
+                            asm::subwf_f(INDF),
+                        );
+                    }
+                }
                 Ok(())
             }
             Stmt::PinMode { pin, output } => {
@@ -1090,6 +1259,14 @@ impl Codegen {
                 self.asm.emit(
                     "MOVF ADRESH,W ; 0..=255".to_string(),
                     asm::movf_w(ADRESH),
+                );
+                Ok(())
+            }
+            Expr::Index { name, index } => {
+                self.point_fsr(name, index, depth)?;
+                self.asm.emit(
+                    format!("MOVF INDF,W ; {name}[index]"),
+                    asm::movf_w(INDF),
                 );
                 Ok(())
             }

@@ -487,6 +487,76 @@ instancias de Led independientes, 132 palabras), también en el
 selector del IDE.
 
 
+
+### Listas de tamaño fijo y tuplas
+
+Listas y tuplas **de tamaño fijo**, decidido al compilar: cada
+elemento es un `u8` y ocupa un byte del banco 0, contiguos. No
+crecen ni se achican (no hay `append`/`pop`), pero una lista sí
+cambia sus elementos por índice; una tupla es inmutable.
+
+```python
+from machine import ADC, Pin
+
+sensor = ADC(Pin("RA0"))
+datos = [1, 2, 3]          # lista de 3 elementos
+punto = (10, 20)           # tupla inmutable
+uno = (5,)                 # tupla de un elemento
+
+i = 1
+x = datos[i] + datos[-1]   # índice variable y desde el final
+datos[i] = sensor.read()   # los elementos son expresiones u8
+datos[0] += 1
+n = len(datos)             # constante de compilación: 3
+
+total = 0
+for v in datos:            # recorre los elementos
+    total += v
+for j in range(len(datos)):
+    total += datos[j]
+for v in (4, 5, 6):        # también literales
+    total += v
+
+a, b = punto               # desempaquetado
+a, b = b, a                # intercambio, como en Python
+```
+
+- El índice literal se valida al compilar (`datos[3]` con 3
+  elementos es error, igual `datos[-4]`); `datos[-1]` es el último.
+  El índice **variable no se revisa en tiempo de ejecución**: se
+  suma a la dirección base y se accede con FSR/INDF, así que un
+  índice fuera de rango lee o escribe otra dirección del banco 0
+  (o del banco 1 si se pasa mucho). Recorre con
+  `range(len(datos))` o `for v in datos:` para no salirte.
+- Reasignar la lista entera se vale solo con el **mismo tamaño**
+  (`datos = [9, 8, 7]`, y puede cambiar lista ↔ tupla).
+  `otra = datos` crea un **alias**: es la misma RAM, mutar una se
+  ve en la otra. Si `otra` ya era una lista del mismo tamaño,
+  `otra = datos` **copia** elemento a elemento.
+- En funciones: una lista de nivel superior se puede leer y mutar
+  desde cualquier `def`, y una lista declarada dentro de un `def`
+  es estática (se reinicializa cada vez que la asignación corre;
+  el mismo nombre en dos funciones es la misma lista, como las
+  demás variables). **No** se pueden pasar como parámetro ni
+  regresar con `return`: error claro que sugiere dejarla en el
+  nivel superior.
+- Como campo de clase también: `self.valores = [0, 0, 0]` en
+  `__init__`, y luego `self.valores[i]`, `obj.valores[1] = 8`,
+  `len(obj.valores)`, `for v in obj.valores:`. Cada instancia
+  reserva sus propios bytes.
+- En librerías igual: `utilidades.valores[1]`,
+  `utilidades.valores[0] = 9`, `len(utilidades.valores)`.
+- Límites, todos con error claro: sin lista/tupla vacía (escribe
+  `[0, 0, 0]`), sin anidar (`[[1], 2]` no), sin slices
+  (`datos[1:3]` no), sin métodos que cambien el tamaño
+  (`append`/`pop`/`insert`/`remove`/`extend`/`clear`/`sort`/
+  `reverse` explican el tamaño fijo; `index`/`count` tampoco,
+  se hacen con un `for`). Si los elementos no caben en los 64
+  bytes del banco 0 junto a las demás variables, el error lo dice.
+
+Ejemplo en `examples/listas.py` (secuencia de 4 LEDs desde una
+lista de patrones, 93 palabras), también en el selector del IDE.
+
 ### Qué genera cada construcción
 
 | Escribes | Qué genera |
@@ -513,6 +583,10 @@ selector del IDE.
 | `import utilidades` + `utilidades.pulso()` | init del módulo antes del main + `CALL` a su función calificada; lo no usado no se emite |
 | `rojo = Led(Pin("RB0", Pin.OUT))` | campos `rojo__estado`/`rojo__veces` en RAM + `PinMode` + `CALL` a su `__init__` |
 | `rojo.alternar()` | `CALL` a la función de método de esa instancia |
+| `datos = [1, 2, 3]` | 3 bytes contiguos en banco 0, inicializados en orden |
+| `datos[i]` (i variable) | `MOVF i,W` + `ADDLW base` + `MOVWF FSR` + `BCF STATUS,IRP` + `MOVF INDF,W` |
+| `datos[i] = x` | dirección aparcada, valor evaluado, `MOVWF INDF` |
+| `for v in datos:` | contador oculto 0..len-1 + `v = datos[contador]` por vuelta |
 
 ### Ejemplos Python
 
@@ -540,6 +614,9 @@ selector del IDE.
   del ADC va directo a `duty_u8` (103 palabras).
 - `examples/clases.py` — clases `Led` (campo Pin) y `Contador`,
   dos instancias independientes (132 palabras).
+- `examples/listas.py` — secuencia de 4 LEDs desde una lista de
+  patrones con `range(len(patrones))` e índice variable
+  (93 palabras).
 - `examples/librerias/main.py` — imports: librería local
   `utilidades.py` junto al main más la estándar `lib/leds.py`,
   constantes de módulo y función no usada excluida (100 palabras).
@@ -567,7 +644,7 @@ CDN):
   comentarios `#`, números y pines `RB0`–`RD7`. `Tab` inserta 4
   espacios.
 - Selector de ejemplos: blink, button, counter, sequence, for,
-  funciones, busqueda, sensor, motor y clases, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
+  funciones, busqueda, sensor, motor, clases y listas, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
   cargarlos el archivo queda como «blink.py (ejemplo)» y **Guardar**
   te pide un nombre, para guardar tu copia sin tocar el ejemplo.
 - **Compilar** (o `Ctrl+Enter`) compila el código Python. Muestra el
@@ -641,11 +718,14 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
 ## Límites actuales
 
 - **No es MicroPython**: no hay intérprete ni REPL en el PIC, ni
-  `print`, listas, dicts, strings (salvo el nombre del pin) ni
+  `print`, dicts, strings (salvo el nombre del pin) ni
   floats (salvo en `time.sleep`). Es un subconjunto de Python con
   forma de MicroPython que compila a `.hex`. Las clases son
   plantillas estáticas: sin herencia, sin objetos dinámicos ni
   como parámetros/retorno, instancias solo en el nivel superior.
+  Las listas/tuplas son de tamaño fijo (sin `append`), no se
+  pasan como parámetro ni se regresan, y el índice variable no
+  se revisa en tiempo de ejecución.
 - Solo `u8`; digital solo en puertos B, C y D (A/E son las entradas
   ADC, con la salvedad del PCFG de arriba) y sin interrupciones.
   El ADC regresa 0–255 (sin `read_u16`) y su referencia es siempre
@@ -695,3 +775,7 @@ Atiende una petición a la vez, que para un solo usuario local sobra.
    módulos y paquetes propios con alias e `import *`, librería
    estándar en `lib/` (embebida para el IDE), poda de código no
    usado, y clases con instancias estáticas y campos Pin/ADC/PWM.
+9. ~~**Listas de tamaño fijo y tuplas**~~ — hecho el 2026-12-25:
+   literales, índice literal/variable/negativo con FSR/INDF,
+   `len()`, `for x in datos:`, desempaquetado, alias/copia,
+   campos de clase y listas en librerías; ejemplo `listas.py`.

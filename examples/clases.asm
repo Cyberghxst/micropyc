@@ -18,9 +18,9 @@
 000F  1283                   BCF STATUS,RP0
 0010  202A                   CALL __fn___cls_Led____init____verde
 0011  3000                   MOVLW 0
-0012  00A4                   MOVWF cuenta__valor
+0012  00A4                   MOVWF cuenta__limite
 0013  3000                   MOVLW 0
-0014  00A5                   MOVWF cuenta__limite
+0014  00A5                   MOVWF cuenta__valor
 0015  300A                   MOVLW 10
 0016  00A6                   MOVWF __cls_Contador____init____cuenta.limite ; argument
 0017  2030                   CALL __fn___cls_Contador____init____cuenta
@@ -49,9 +49,9 @@
 002E  3000                   MOVLW 0 ; fall off the end: return 0
 002F  0008                   RETURN
 0030  0826  __fn___cls_Contador____init____cuenta: MOVF limite,W
-0031  00A5                   MOVWF cuenta__limite
+0031  00A4                   MOVWF cuenta__limite
 0032  3000                   MOVLW 0
-0033  00A4                   MOVWF cuenta__valor
+0033  00A5                   MOVWF cuenta__valor
 0034  3000                   MOVLW 0 ; fall off the end: return 0
 0035  0008                   RETURN
 0036  1006  __fn___cls_Led__apagar__rojo: BCF PORTB,0
@@ -80,19 +80,19 @@
 004D  00A1                   MOVWF rojo__veces
 004E  3000                   MOVLW 0 ; fall off the end: return 0
 004F  0008                   RETURN
-0050  0824  __fn___cls_Contador__avanzar__cuenta: MOVF cuenta__valor,W
+0050  0825  __fn___cls_Contador__avanzar__cuenta: MOVF cuenta__valor,W
 0051  00A7                   MOVWF __tmp0
 0052  3001                   MOVLW 1
 0053  0727                   ADDWF __tmp0,W
-0054  00A4                   MOVWF cuenta__valor
-0055  0824                   MOVF cuenta__valor,W
+0054  00A5                   MOVWF cuenta__valor
+0055  0825                   MOVF cuenta__valor,W
 0056  00AF                   MOVWF __cmp
-0057  0825                   MOVF cuenta__limite,W
+0057  0824                   MOVF cuenta__limite,W
 0058  022F                   SUBWF __cmp,W
 0059  1C03                   BTFSS STATUS,C
 005A  285F                   GOTO __else_7
 005B  3000                   MOVLW 0
-005C  00A4                   MOVWF cuenta__valor
+005C  00A5                   MOVWF cuenta__valor
 005D  3001                   MOVLW 1
 005E  0008                   RETURN
 005F  3000  __else_7:        MOVLW 0

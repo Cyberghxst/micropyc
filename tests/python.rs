@@ -159,7 +159,7 @@ fn variables_arithmetic_and_u8() {
     assert!(err("x = 1.5\n").contains("only allowed in time.sleep"));
     assert!(err("x = \"hola\"\n").contains("only allowed as a pin name"));
     assert!(err("x = None\n").contains("bare 'return'"));
-    assert!(err("x = [1, 2]\n").contains("lists are not supported"));
+    ok("x = [1, 2]\ny = x[0]\n"); // fixed-size lists (see lists_tuples.rs)
     assert!(err("print(1)\n").contains("no console"));
 }
 
@@ -189,8 +189,8 @@ fn for_range_forms() {
     ok("n = 3\nfor i in range(n):\n    pass\n");
     ok("for i in range(3):\n    for j in range(3):\n        pass\n");
     assert!(err("for i in range(0, 10, 2):\n    pass\n").contains("step must be 1"));
-    assert!(err("for i in [1, 2]:\n    pass\n").contains("lists are not supported"));
-    assert!(err("cosas = 3\nfor i in cosas:\n    pass\n").contains("only support range"));
+    ok("for i in [1, 2]:\n    pass\n"); // for-in over a literal (see lists_tuples.rs)
+    assert!(err("cosas = 3\nfor i in cosas:\n    pass\n").contains("range(...) or a list/tuple"));
     assert!(err("for i in range(3):\n    for i in range(3):\n        pass\n")
         .contains("already used by the enclosing for"));
     ok("while True:\n    break\n");
