@@ -64,10 +64,10 @@ impl Pin {
 pub enum Expr {
     Lit(u32),
     Var(String),
-    /// `$getPin[RB1]` — reads a pin as 0 or 1.
+    /// `boton.value()` — reads a pin as 0 or 1.
     PinRead(Pin),
     Bin(Box<Expr>, BinOp, Box<Expr>),
-    /// `$call[doble;2]` as an expression: evaluates to the return
+    /// `doble(2)` as an expression: evaluates to the return
     /// value the function leaves in W.
     Call {
         name: String,
@@ -101,15 +101,16 @@ pub enum CmpOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
-    /// `$let[x;expr]` (init is optional in the AST; defaults to 0)
+    /// `x = expr` declaring a variable (init is optional in the
+    /// AST; defaults to 0)
     Let { name: String, init: Option<Expr> },
-    /// `$set[x;expr]`
+    /// `x = expr` assigning an existing variable
     Assign { name: String, expr: Expr },
-    /// `$pinMode[RD0;output]` / `$pinMode[RB1;input]`
+    /// `Pin("RD0", Pin.OUT)` / `Pin("RB1", Pin.IN)`
     PinMode { pin: Pin, output: bool },
-    /// `$setPin[RD0;1]` / `$setPin[RB0;0]`
+    /// `led.on()` / `led.off()` (value is 0 or 1)
     PinWrite { pin: Pin, value: u32 },
-    /// `$delay[500]`
+    /// `time.sleep_ms(500)`
     Delay { ms: u32 },
     If {
         cond: Cond,
@@ -117,7 +118,7 @@ pub enum Stmt {
         els: Vec<Stmt>,
     },
     While { cond: Cond, body: Vec<Stmt> },
-    /// `$for[i;inicio;fin;body]` — `var` counts from `start` up to
+    /// `for i in range(start, end):` — `var` counts from `start` up to
     /// (not including) `end`, +1 per iteration. `end` is evaluated
     /// once, before the loop starts.
     For {
@@ -126,22 +127,22 @@ pub enum Stmt {
         end: Expr,
         body: Vec<Stmt>,
     },
-    /// `$call[parpadeo;3]` as a statement: the return value in W is
+    /// `parpadeo(3)` as a statement: the return value in W is
     /// discarded.
     Call {
         name: String,
         args: Vec<Expr>,
         line: usize,
     },
-    /// `$return[expr]` inside a `$fn` body. `None` is `$return[]`,
+    /// `return expr` inside a `def` body. `None` is a bare `return`,
     /// which returns 0.
     Return { expr: Option<Expr>, line: usize },
 }
 
-/// A user function: `$fn[nombre;param1;param2;body]`. Definitions
+/// A user function: `def nombre(param1, param2):`. Definitions
 /// live at the top level only, but may appear anywhere there —
 /// before or after the code that calls them. Parameters are u8
-/// slots private to each function; variables declared with `$let`
+/// slots private to each function; variables assigned inside
 /// inside the body are global, like everywhere else (flat scope).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
@@ -153,7 +154,7 @@ pub struct Function {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
-    /// Top-level statements, run in order from reset. `$fn`
+    /// Top-level statements, run in order from reset. `def`
     /// definitions are not statements and never run inline; they are
     /// collected in `functions` and emitted after main.
     pub body: Vec<Stmt>,

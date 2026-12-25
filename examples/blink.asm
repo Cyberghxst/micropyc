@@ -5,14 +5,14 @@
 0002  1006                   BCF TRISB,0
 0003  1283                   BCF STATUS,RP0
 0004  1406  __while_1:       BSF PORTB,0
-0005  30FF                   MOVLW 255 ; $delay chunk
+0005  30FF                   MOVLW 255 ; delay chunk
 0006  2010                   CALL __delay_ms
-0007  30F5                   MOVLW 245 ; $delay chunk
+0007  30F5                   MOVLW 245 ; delay chunk
 0008  2010                   CALL __delay_ms
 0009  1006                   BCF PORTB,0
-000A  30FF                   MOVLW 255 ; $delay chunk
+000A  30FF                   MOVLW 255 ; delay chunk
 000B  2010                   CALL __delay_ms
-000C  30F5                   MOVLW 245 ; $delay chunk
+000C  30F5                   MOVLW 245 ; delay chunk
 000D  2010                   CALL __delay_ms
 000E  2804                   GOTO __while_1
 000F  280F  __endwhile_2: __halt: GOTO __halt

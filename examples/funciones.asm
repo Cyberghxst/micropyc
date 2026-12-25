@@ -7,13 +7,13 @@
 0004  3003                   MOVLW 3
 0005  00A0                   MOVWF parpadeo.veces ; argument
 0006  2015                   CALL __fn_parpadeo
-0007  30FF                   MOVLW 255 ; $delay chunk
+0007  30FF                   MOVLW 255 ; delay chunk
 0008  202E                   CALL __delay_ms
-0009  30FF                   MOVLW 255 ; $delay chunk
+0009  30FF                   MOVLW 255 ; delay chunk
 000A  202E                   CALL __delay_ms
-000B  30FF                   MOVLW 255 ; $delay chunk
+000B  30FF                   MOVLW 255 ; delay chunk
 000C  202E                   CALL __delay_ms
-000D  30EB                   MOVLW 235 ; $delay chunk
+000D  30EB                   MOVLW 235 ; delay chunk
 000E  202E                   CALL __delay_ms
 000F  3002                   MOVLW 2
 0010  00A2                   MOVWF doble.n ; argument
@@ -22,9 +22,9 @@
 0013  2015                   CALL __fn_parpadeo
 0014  2814  __halt:          GOTO __halt
 0015  0820  __fn_parpadeo:   MOVF veces,W
-0016  00AC                   MOVWF __for_limit0 ; $for bound, evaluated once
+0016  00AC                   MOVWF __for_limit0 ; for bound, evaluated once
 0017  3000                   MOVLW 0
-0018  00A1                   MOVWF i ; $for start
+0018  00A1                   MOVWF i ; for start
 0019  0821  __for_1:         MOVF i,W
 001A  00AB                   MOVWF __cmp
 001B  082C                   MOVF __for_limit0,W
@@ -32,10 +32,10 @@
 001D  1803                   BTFSC STATUS,C
 001E  2827                   GOTO __endfor_2
 001F  1406                   BSF PORTB,0
-0020  30C8                   MOVLW 200 ; $delay chunk
+0020  30C8                   MOVLW 200 ; delay chunk
 0021  202E                   CALL __delay_ms
 0022  1006                   BCF PORTB,0
-0023  30C8                   MOVLW 200 ; $delay chunk
+0023  30C8                   MOVLW 200 ; delay chunk
 0024  202E                   CALL __delay_ms
 0025  0AA1                   INCF i,F
 0026  2819                   GOTO __for_1

@@ -1,17 +1,17 @@
-//! Tests for the Python / MicroPython-style frontend: it must
-//! compile to the same backend as the `$function[...]` language,
-//! with clear line-numbered errors for everything outside the subset.
+//! Tests for the Python / MicroPython-style frontend: the only
+//! syntax the compiler accepts, with clear line-numbered errors
+//! for everything outside the subset.
 
-use pic_compiler::{compile, compile_pic, compile_python, detect_syntax, Syntax};
+use pic_compiler::compile;
 
 const HEADER: &str = "from machine import Pin\nimport time\n\n";
 
 fn ok(source: &str) -> pic_compiler::Compiled {
-    compile_python(source).unwrap_or_else(|err| panic!("should compile: {err}\n{source}"))
+    compile(source).unwrap_or_else(|err| panic!("should compile: {err}\n{source}"))
 }
 
 fn err(source: &str) -> String {
-    compile_python(source).expect_err("should not compile")
+    compile(source).expect_err("should not compile")
 }
 
 #[test]
@@ -34,33 +34,31 @@ fn python_examples_compile() {
         ("blink.py", include_str!("../examples/blink.py")),
         ("button.py", include_str!("../examples/button.py")),
         ("counter.py", include_str!("../examples/counter.py")),
+        ("sequence.py", include_str!("../examples/sequence.py")),
+        ("for.py", include_str!("../examples/for.py")),
         ("funciones.py", include_str!("../examples/funciones.py")),
     ] {
-        let compiled = compile_python(source)
+        let compiled = compile(source)
             .unwrap_or_else(|e| panic!("{name} should compile: {e}"));
         assert!(compiled.word_count() > 0, "{name}");
     }
 }
 
 #[test]
-fn blink_py_matches_blink_pic_words() {
-    // Same program, both syntaxes, same machine code.
-    let py = ok(include_str!("../examples/blink.py"));
-    let pic = compile_pic(include_str!("../examples/blink.pic")).unwrap();
-    assert_eq!(py.words, pic.words);
-    assert_eq!(py.word_count(), 25);
+fn blink_example_word_count_is_stable() {
+    // The canonical blink: 25 words, config record present.
+    let compiled = ok(include_str!("../examples/blink.py"));
+    assert_eq!(compiled.word_count(), 25);
+    assert!(compiled.hex.contains(":02400E00323E40"));
 }
 
 #[test]
-fn detection_picks_the_right_frontend() {
-    assert_eq!(detect_syntax(include_str!("../examples/blink.py")), Syntax::Python);
-    assert_eq!(detect_syntax(include_str!("../examples/blink.pic")), Syntax::Pic);
-    // The IDE path: compile() with no filename.
-    assert_eq!(compile(include_str!("../examples/blink.py")).unwrap().word_count(), 25);
-    assert_eq!(compile(include_str!("../examples/blink.pic")).unwrap().word_count(), 25);
-    // $ code in a .py file gets a helpful error, not a silent misparse.
+fn dollar_syntax_is_rejected_with_a_clear_error() {
+    // The old BDFD-style syntax was removed: a clear error, not a
+    // silent misparse.
     let e = err("$pinMode[RB0;output]\n");
-    assert!(e.contains("line 1") && e.contains(".pic"), "{e}");
+    assert!(e.contains("line 1"), "{e}");
+    assert!(e.contains("only accepts Python/MicroPython-style"), "{e}");
 }
 
 #[test]
@@ -120,7 +118,7 @@ fn pin_validation_and_methods() {
 
 #[test]
 fn sleep_forms_and_limits() {
-    // sleep(0.5) == sleep_ms(500) == $delay[500]
+    // sleep(0.5) == sleep_ms(500)
     let a = ok(&format!("{HEADER}time.sleep(0.5)\n"));
     let b = ok(&format!("{HEADER}time.sleep_ms(500)\n"));
     assert_eq!(a.words, b.words);

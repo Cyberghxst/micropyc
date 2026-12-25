@@ -1,12 +1,9 @@
-//! pic-compiler: compiles to PIC16F877A machine code, with the
-//! assembler/encoder built in. Two frontends share one backend:
-//!
-//! - Python / MicroPython style (`.py`): `from machine import Pin`,
-//!   `led.on()`, `time.sleep(0.5)` — see [`python`]. This is the
-//!   main syntax; it compiles to a .hex, it does not run an
-//!   interpreter on the PIC.
-//! - The original BDFD-style `$function[field;field]` language
-//!   (`.pic`), still fully supported.
+//! pic-compiler: compiles Python / MicroPython-style code
+//! (`.py`): `from machine import Pin`, `led.on()`,
+//! `time.sleep(0.5)` — to PIC16F877A machine code, with the
+//! assembler/encoder built in. See [`python`] for the frontend.
+//! This compiles to a .hex; it does not run an interpreter on
+//! the PIC.
 //!
 //! Pipeline: lexer -> parser -> AST -> codegen -> Intel HEX.
 //! No external tools (no gpasm, no SDCC) are needed at any step.
@@ -15,8 +12,6 @@ pub mod asm;
 pub mod ast;
 pub mod codegen;
 pub mod hex;
-pub mod lexer;
-pub mod parser;
 pub mod python;
 
 /// Configuration word for the PIC16F877A, written at word address
@@ -52,54 +47,10 @@ impl Compiled {
     }
 }
 
-/// Which frontend a source file uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Syntax {
-    /// Python / MicroPython style (`.py`).
-    Python,
-    /// BDFD-style `$function[field;field]` (`.pic`).
-    Pic,
-}
-
-/// Guess the syntax of a source text, for callers without a filename
-/// (the IDE). The CLI does not guess: it uses the file extension.
-///
-/// Rule: a `$name[` call anywhere means `.pic` — the Python lexer
-/// rejects `$`, so that marker is unambiguous. Everything else is
-/// Python, the main syntax (imports, `Pin(`, `def ...:`, ... all
-/// land there). A file that mixes both is rejected by whichever
-/// frontend runs, with a line number.
-pub fn detect_syntax(source: &str) -> Syntax {
-    for raw_line in source.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
-            continue;
-        }
-        let bytes = line.as_bytes();
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'$'
-                && bytes
-                    .get(i + 1)
-                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-                && line[i..].contains('[')
-            {
-                return Syntax::Pic;
-            }
-        }
-    }
-    Syntax::Python
-}
-
-/// Compile source text with an explicit syntax into assembly
+/// Compile Python / MicroPython-style source text into an assembly
 /// listing + Intel HEX.
-pub fn compile_with_syntax(source: &str, syntax: Syntax) -> Result<Compiled, String> {
-    let program = match syntax {
-        Syntax::Python => python::parse_python(source)?,
-        Syntax::Pic => {
-            let tokens = lexer::lex(source)?;
-            parser::parse(tokens)?
-        }
-    };
+pub fn compile(source: &str) -> Result<Compiled, String> {
+    let program = python::parse_python(source)?;
     let assembler = codegen::generate(&program)?;
     let words = assembler.resolve()?;
 
@@ -116,26 +67,11 @@ pub fn compile_with_syntax(source: &str, syntax: Syntax) -> Result<Compiled, Str
     Ok(Compiled { asm, hex, words })
 }
 
-/// Compile Python / MicroPython-style source (`.py`).
-pub fn compile_python(source: &str) -> Result<Compiled, String> {
-    compile_with_syntax(source, Syntax::Python)
-}
-
-/// Compile BDFD-style `$function[...]` source (`.pic`).
-pub fn compile_pic(source: &str) -> Result<Compiled, String> {
-    compile_with_syntax(source, Syntax::Pic)
-}
-
-/// Compile source text, detecting the syntax with [`detect_syntax`].
-pub fn compile(source: &str) -> Result<Compiled, String> {
-    compile_with_syntax(source, detect_syntax(source))
-}
-
 /// Compile source text held in memory (used by the IDE server, which
-/// receives code over HTTP instead of from a file, so the syntax is
-/// detected from the content). Same pipeline and same errors as
-/// [`compile`]; the result carries the `.asm` text, the `.hex`
-/// text, and the program words (see [`Compiled::word_count`]).
+/// receives code over HTTP instead of from a file). Same pipeline
+/// and same errors as [`compile`]; the result carries the `.asm`
+/// text, the `.hex` text, and the program words (see
+/// [`Compiled::word_count`]).
 pub fn compile_source(source: &str) -> Result<Compiled, String> {
     compile(source)
 }
@@ -146,7 +82,12 @@ mod tests {
 
     #[test]
     fn compile_source_blink_ok() {
-        let src = "$pinMode[RB0;output]\n$while[true;\n  $setPin[RB0;1]\n  $delay[500]\n  $setPin[RB0;0]\n  $delay[500]\n]\n";
+        let src = concat!(
+            "from machine import Pin\nimport time\n\n",
+            "led = Pin(\"RB0\", Pin.OUT)\n\nwhile True:\n",
+            "    led.on()\n    time.sleep(0.5)\n",
+            "    led.off()\n    time.sleep(0.5)\n"
+        );
         let compiled = compile_source(src).expect("blink should compile");
         assert_eq!(compiled.word_count(), 25);
         assert!(compiled.hex.contains(":02400E00323E40"));
@@ -155,9 +96,9 @@ mod tests {
 
     #[test]
     fn compile_source_error_has_line_number() {
-        let err = compile_source("$pinMode[RB0;output").unwrap_err();
-        assert!(err.contains("line 1"), "unexpected error: {err}");
-        let err = compile_source("$delay[10]\n$inventada[1]\n").unwrap_err();
+        let err = compile_source("x = 1\ny = noexiste\n").unwrap_err();
         assert!(err.contains("line 2"), "unexpected error: {err}");
+        let err = compile_source("import os\n").unwrap_err();
+        assert!(err.contains("line 1"), "unexpected error: {err}");
     }
 }

@@ -9,24 +9,24 @@
 //!                 scratch blocks below, allocated in that order
 //!   0x60..=0x6E   main-code expression temporaries (__tmp0, ...)
 //!   0x6F          main-code __cmp, left side of a comparison
-//!   0x70, 0x71    delay counters (shared: $delay never re-enters)
-//!   0x72..=0x79   main-code $for limits, one per nesting level
+//!   0x70, 0x71    delay counters (shared: the delay never re-enters)
+//!   0x72..=0x79   main-code for-loop limits, one per nesting level
 //!
 //! Expressions evaluate into W. For `a + b` / `a - b` the left side is
 //! parked in a temporary, the right side is evaluated into W, and one
 //! ADDWF/SUBWF finishes the job. Nested expressions use deeper
 //! temporaries, so `(a + b) - (c + d)` works.
 //!
-//! Functions ($fn/$call/$return) add one wrinkle: a call can happen
+//! Functions (def/call/return) add one wrinkle: a call can happen
 //! while the caller has a value parked in a temporary, a comparison
-//! in __cmp or a $for bound in a limit slot, and the callee needs
-//! scratch space of its own. So scratch (temporaries, __cmp, $for
+//! in __cmp or a for bound in a limit slot, and the callee needs
+//! scratch space of its own. So scratch (temporaries, __cmp, for
 //! limits) is allocated per CALL LEVEL: main is level 0 (the fixed
 //! map above), and each function gets level 1 + the highest level of
 //! its callers. Recursion is rejected by the parser, so the call
 //! graph is a DAG and every active frame sits at a different level
 //! from its caller — scratch blocks can never collide at runtime.
-//! Level >= 1 blocks (8 temporaries + __cmp + 4 $for limits) are
+//! Level >= 1 blocks (8 temporaries + __cmp + 4 for limits) are
 //! carved out of the variable space after all variables and
 //! parameters. Parameters themselves are static slots private to
 //! each function; the return value travels in W.
@@ -51,7 +51,7 @@ const FOR_LIMIT_BASE: u8 = 0x72;
 const MAX_FOR_DEPTH: usize = 8; // main-code limit slots 0x72..=0x79
 
 /// Scratch space for one call level: expression temporaries, the
-/// comparison slot and $for limit slots. Level 0 (main) uses the
+/// comparison slot and for-loop limit slots. Level 0 (main) uses the
 /// fixed addresses above; deeper levels get a block carved out of
 /// the variable space (see the module docs for why).
 #[derive(Clone, Copy)]
@@ -71,7 +71,7 @@ const MAIN_SCRATCH: Scratch = Scratch {
     for_limit_count: MAX_FOR_DEPTH,
 };
 
-/// Block size for level >= 1: 8 temporaries + __cmp + 4 $for limits.
+/// Block size for level >= 1: 8 temporaries + __cmp + 4 for limits.
 const FN_SCRATCH_SIZE: u8 = 8 + 1 + 4;
 
 /// Everything codegen needs to know about one user function.
@@ -96,12 +96,12 @@ pub fn generate(program: &Program) -> Result<Assembler, String> {
         current_level: 0,
     };
 
-    // Allocate every variable and parameter up front: a $call in
+    // Allocate every variable and parameter up front: a call in
     // main needs the callee's parameter slots before the function
     // body is emitted (bodies go after main). Main variables first,
     // in the same preorder the old single pass allocated them, so
     // programs without functions keep identical addresses; then each
-    // function's parameters and its $let/$for variables.
+    // function's parameters and its assigned/for variables.
     gen.alloc_block(&program.body, &[])?;
     let levels = call_levels(program);
     for function in &program.functions {
@@ -306,7 +306,7 @@ struct Codegen {
     vars: HashMap<String, u8>,
     next_var: u8,
     label_counter: usize,
-    /// Current `$for` nesting level; picks the limit slot so nested
+    /// Current for-loop nesting level; picks the limit slot so nested
     /// loops each keep their own bound.
     for_depth: usize,
     functions: HashMap<String, FnInfo>,
@@ -335,7 +335,7 @@ impl Codegen {
             .get(name)
             .or_else(|| self.vars.get(name))
             .copied()
-            .ok_or_else(|| format!("undefined variable '{name}' (declare it with $let[{name};0] first)"))
+            .ok_or_else(|| format!("undefined variable '{name}' (assign it first, e.g. {name} = 0)"))
     }
 
     /// Take the next bank-0 slot from the variable space.
@@ -348,10 +348,10 @@ impl Codegen {
         Ok(address)
     }
 
-    /// Pre-allocate the global variables a block declares ($let and
-    /// auto-declared $for counters), in the preorder emission would
+    /// Pre-allocate the global variables a block declares (assignments
+    /// and auto-declared for counters), in the preorder emission would
     /// have met them. `params` are the enclosing function's
-    /// parameters: a $for reusing one needs no global slot.
+    /// parameters: a for reusing one needs no global slot.
     fn alloc_block(&mut self, stmts: &[Stmt], params: &[String]) -> Result<(), String> {
         for stmt in stmts {
             match stmt {
@@ -382,7 +382,7 @@ impl Codegen {
 
     /// Emit one function body after main: label, body, and a
     /// fall-off-the-end return of 0 (skipped when the body already
-    /// ends in $return).
+    /// ends in return).
     fn function(&mut self, function: &Function) -> Result<(), String> {
         let info = self.functions[&function.name].clone();
         self.current_params = info.params.iter().cloned().collect();
@@ -442,10 +442,10 @@ impl Codegen {
     fn stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
         match stmt {
             Stmt::Let { name, init } => {
-                // Allocated up front (see generate); a $let inside a
+                // Allocated up front (see generate); an assignment inside a
                 // function declares a global, never a parameter.
                 let address = *self.vars.get(name).ok_or_else(|| {
-                    format!("undefined variable '{name}' (declare it with $let[{name};0] first)")
+                    format!("undefined variable '{name}' (assign it first, e.g. {name} = 0)")
                 })?;
                 match init {
                     Some(expr) => {
@@ -502,7 +502,7 @@ impl Codegen {
             }
             Stmt::Delay { ms } => {
                 if *ms == 0 {
-                    self.asm.emit("NOP ; $delay[0]".to_string(), asm::nop());
+                    self.asm.emit("NOP ; sleep_ms(0)".to_string(), asm::nop());
                     return Ok(());
                 }
                 // The subroutine takes the millisecond count in W (1..=255),
@@ -511,7 +511,7 @@ impl Codegen {
                 while remaining > 0 {
                     let chunk = remaining.min(255);
                     self.asm.emit(
-                        format!("MOVLW {chunk} ; $delay chunk"),
+                        format!("MOVLW {chunk} ; delay chunk"),
                         asm::movlw(chunk as u8),
                     );
                     self.asm.call("__delay_ms");
@@ -551,7 +551,7 @@ impl Codegen {
                 let scratch = self.scratch();
                 if self.for_depth >= scratch.for_limit_count {
                     return Err(format!(
-                        "$for nested too deeply (max {} levels{})",
+                        "for loops nested too deeply (max {} levels{})",
                         scratch.for_limit_count,
                         if self.current_level == 0 {
                             ""
@@ -570,12 +570,12 @@ impl Codegen {
                 // variables in the body cannot move the goalposts.
                 self.expr(end, 0)?;
                 self.asm.emit(
-                    format!("MOVWF __for_limit{depth} ; $for bound, evaluated once"),
+                    format!("MOVWF __for_limit{depth} ; for bound, evaluated once"),
                     asm::movwf(limit),
                 );
                 self.expr(start, 0)?;
                 self.asm
-                    .emit(format!("MOVWF {var} ; $for start"), asm::movwf(address));
+                    .emit(format!("MOVWF {var} ; for start"), asm::movwf(address));
 
                 let start_label = self.fresh_label("for");
                 let end_label = self.fresh_label("endfor");
@@ -767,7 +767,7 @@ impl Codegen {
         self.asm.goto(false_label);
     }
 
-    /// __delay_ms (the $delay subroutine): wait roughly W milliseconds at a 4 MHz crystal
+    /// __delay_ms (the delay subroutine): wait roughly W milliseconds at a 4 MHz crystal
     /// (1 us instruction cycle). The inner loop runs 250 times at
     /// 4 cycles per pass (NOP + DECFSZ + GOTO), about 999 cycles,
     /// plus a few cycles of outer-loop overhead: roughly 1.004 ms

@@ -17,7 +17,7 @@
 000E  3001                   MOVLW 1
 000F  0760                   ADDWF __tmp0,W
 0010  00A0                   MOVWF x
-0011  30C8                   MOVLW 200 ; $delay chunk
+0011  30C8                   MOVLW 200 ; delay chunk
 0012  2016                   CALL __delay_ms
 0013  2806                   GOTO __while_1
 0014  1486  __endwhile_2:    BSF PORTB,1

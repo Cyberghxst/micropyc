@@ -215,16 +215,12 @@
   <label for="exampleSelect">Ejemplo:</label>
   <select id="exampleSelect">
     <option value="" disabled hidden>—</option>
-    <option value="blink.py">blink.py — parpadeo en RB0 (Python)</option>
-    <option value="button.py">button.py — botón en RB1 enciende RB0 (Python)</option>
-    <option value="counter.py">counter.py — cuenta hasta 10 (Python)</option>
-    <option value="funciones.py">funciones.py — def, for y return (Python)</option>
-    <option value="blink.pic">blink.pic — parpadeo en RB0 (sintaxis $)</option>
-    <option value="counter.pic">counter.pic — cuenta hasta 10 (sintaxis $)</option>
-    <option value="sequence.pic">sequence.pic — dos LEDs alternando (sintaxis $)</option>
-    <option value="button.pic">button.pic — botón en RB1 (sintaxis $)</option>
-    <option value="for.pic">for.pic — parpadea RD0 cinco veces (sintaxis $)</option>
-    <option value="funciones.pic">funciones.pic — $fn, $call y $return (sintaxis $)</option>
+    <option value="blink.py">blink.py — parpadeo en RB0</option>
+    <option value="button.py">button.py — botón en RB1 enciende RB0</option>
+    <option value="counter.py">counter.py — cuenta hasta 10</option>
+    <option value="sequence.py">sequence.py — dos LEDs alternando</option>
+    <option value="for.py">for.py — parpadea RD0 cinco veces</option>
+    <option value="funciones.py">funciones.py — def, for y return</option>
   </select>
   <div class="spacer"></div>
   <span id="status" role="status"></span>
@@ -238,7 +234,7 @@
       <pre id="highlight" aria-hidden="true"></pre>
       <textarea id="editor" spellcheck="false" autocomplete="off"
         autocapitalize="off" autocorrect="off"
-        aria-label="Editor de código Python o .pic"></textarea>
+        aria-label="Editor de código Python estilo MicroPython"></textarea>
     </div>
   </div>
   <div class="output-wrap">
@@ -254,8 +250,7 @@
   </div>
 </main>
 <footer>
-  Sintaxis Python estilo MicroPython (o la clásica <kbd>$funcion[campo;campo]</kbd>,
-  se detecta sola al compilar) ·
+  Sintaxis Python estilo MicroPython ·
   <kbd>Ctrl</kbd>+<kbd>Enter</kbd> compila · <kbd>Ctrl</kbd>+<kbd>S</kbd> guarda
   en <kbd>proyectos/</kbd> · <kbd>Tab</kbd> inserta 4 espacios
 </footer>
@@ -383,28 +378,22 @@ async function openFile() {
 }
 
 function validName(name) {
-  return /^[A-Za-z0-9._-]+\.(py|pic)$/.test(name) &&
+  return /^[A-Za-z0-9._-]+\.py$/.test(name) &&
     !name.startsWith(".") && !name.includes("..");
-}
-
-// Extension that matches the code in the editor: $function[...]
-// means .pic, everything else is Python (.py).
-function suggestedExtension() {
-  return /\$[A-Za-z_]\w*\[/.test(editor.value) ? ".pic" : ".py";
 }
 
 async function saveFile(alwaysPrompt) {
   let name = currentName;
   if (!name || alwaysPrompt) {
-    const suggested = currentName || ("programa" + suggestedExtension());
+    const suggested = currentName || "programa.py";
     const answer = prompt("Nombre del archivo (en proyectos/):", suggested);
     if (answer === null) return; // cancelled
     name = answer.trim();
-    if (name && !name.endsWith(".py") && !name.endsWith(".pic")) {
-      name += suggestedExtension();
+    if (name && !name.endsWith(".py")) {
+      name += ".py";
     }
     if (!validName(name)) {
-      setStatus("Nombre no válido: usa letras, números, . _ - y termina en .py o .pic",
+      setStatus("Nombre no válido: usa letras, números, . _ - y termina en .py",
         "error");
       return;
     }
@@ -452,8 +441,8 @@ function escapeHtml(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-// Simple hand-written scanner: comments (# and //), strings,
-// $functions, numbers, pins, Python/$ keywords.
+// Simple hand-written scanner: comments (#), strings, numbers,
+// pins, Python keywords.
 function highlightCode(src) {
   let out = "";
   let i = 0;
@@ -461,7 +450,7 @@ function highlightCode(src) {
   const isIdent = c => /[A-Za-z0-9_]/.test(c);
   while (i < src.length) {
     const c = src[i];
-    if (c === "#" || (c === "/" && src[i + 1] === "/")) {
+    if (c === "#") {
       let j = i;
       while (j < src.length && src[j] !== "\n") j++;
       out += '<span class="tok-comment">' + escapeHtml(src.slice(i, j)) + "</span>";
@@ -474,11 +463,6 @@ function highlightCode(src) {
       }
       if (j < src.length && src[j] === c) j++;
       out += '<span class="tok-string">' + escapeHtml(src.slice(i, j)) + "</span>";
-      i = j;
-    } else if (c === "$" && isIdentStart(src[i + 1] || "")) {
-      let j = i + 1;
-      while (j < src.length && isIdent(src[j])) j++;
-      out += '<span class="tok-func">' + escapeHtml(src.slice(i, j)) + "</span>";
       i = j;
     } else if (/[0-9]/.test(c)) {
       let j = i;
@@ -496,8 +480,7 @@ function highlightCode(src) {
       const word = src.slice(i, j);
       if (/^R[BCD][0-7]$/.test(word)) {
         out += '<span class="tok-pin">' + escapeHtml(word) + "</span>";
-      } else if (["output", "input", "true", "false",
-                  "from", "import", "def", "return", "if", "elif", "else",
+      } else if (["from", "import", "def", "return", "if", "elif", "else",
                   "while", "for", "in", "not", "and", "or", "pass",
                   "break", "continue", "True", "False", "None",
                   "Pin", "time", "machine"].includes(word)) {

@@ -5,9 +5,9 @@
 0002  1008                   BCF TRISD,0
 0003  1283                   BCF STATUS,RP0
 0004  3005                   MOVLW 5
-0005  00F2                   MOVWF __for_limit0 ; $for bound, evaluated once
+0005  00F2                   MOVWF __for_limit0 ; for bound, evaluated once
 0006  3000                   MOVLW 0
-0007  00A0                   MOVWF i ; $for start
+0007  00A0                   MOVWF i ; for start
 0008  0820  __for_1:         MOVF i,W
 0009  00EF                   MOVWF __cmp
 000A  0872                   MOVF __for_limit0,W
@@ -15,10 +15,10 @@
 000C  1803                   BTFSC STATUS,C
 000D  2816                   GOTO __endfor_2
 000E  1408                   BSF PORTD,0
-000F  30C8                   MOVLW 200 ; $delay chunk
+000F  30C8                   MOVLW 200 ; delay chunk
 0010  2018                   CALL __delay_ms
 0011  1008                   BCF PORTD,0
-0012  30C8                   MOVLW 200 ; $delay chunk
+0012  30C8                   MOVLW 200 ; delay chunk
 0013  2018                   CALL __delay_ms
 0014  0AA0                   INCF i,F
 0015  2808                   GOTO __for_1

@@ -18,7 +18,7 @@
 000F  1406                   BSF PORTB,0
 0010  2812                   GOTO __endif_4
 0011  1006  __else_3:        BCF PORTB,0
-0012  3014  __endif_4:       MOVLW 20 ; $delay chunk
+0012  3014  __endif_4:       MOVLW 20 ; delay chunk
 0013  2016                   CALL __delay_ms
 0014  2807                   GOTO __while_1
 0015  2815  __endwhile_2: __halt: GOTO __halt

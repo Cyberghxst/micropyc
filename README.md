@@ -29,35 +29,30 @@ while True:
     time.sleep(0.5)
 ```
 
-La sintaxis original estilo **BDFD** (`$funcion[campo;campo]`, la misma
-idea de BDJS y aoi.js) **sigue soportada** en archivos `.pic`: ambos
-frontends producen el mismo AST y comparten codegen, ensamblador y
-escritor HEX. El pipeline es el clásico:
+El pipeline es el clásico:
 
 ```
 lexer -> parser -> AST -> codegen -> Intel HEX
 ```
 
+> Nota histórica: el proyecto nació con una sintaxis propia estilo
+> BDFD (`$funcion[campo;campo]`); se retiró el 2026-12-24 para enfocar
+> el desarrollo solo en la sintaxis estilo MicroPython.
+
 ## Cómo correrlo
 
 ```sh
 cargo run -- examples/blink.py
-cargo run -- examples/blink.pic   # la sintaxis $ de siempre
 cargo test
 ```
 
-La sintaxis se elige por extensión: `.py` es Python, `.pic` es `$`.
-Compilar genera dos salidas **junto al archivo fuente**:
+Solo se compilan archivos `.py` (un `.pic` u otra extensión es error
+claro). Compilar genera dos salidas **junto al archivo fuente**:
 
 - `blink.asm` — listado legible: dirección, palabra codificada,
   etiquetas y mnemónicos, para que veas exactamente qué generó tu código.
 - `blink.hex` — Intel HEX con checksums y la palabra de configuración
   en `0x2007`, listo para tu programador.
-
-(Como las salidas llevan el mismo nombre base, `blink.py` y
-`blink.pic` en la misma carpeta comparten `blink.asm`/`blink.hex`;
-en los ejemplos de este repo generan el mismo código, así que no pasa
-nada.)
 
 ## El lenguaje Python
 
@@ -171,7 +166,7 @@ for i in range(1, 5):     # 1, 2, 3, 4
 - **Sin recursión**, directa ni mutua: los parámetros viven en
   ranuras estáticas, así que una función no puede estar activa dos
   veces; el compilador reporta el ciclo (`f -> g -> f`).
-- Alcance plano, como la sintaxis `$`: las variables son globales.
+- Alcance plano: las variables son globales.
   Una asignación dentro de una función a un nombre nuevo crea una
   global que se reinicializa en cada llamada; asignar a una global
   existente la modifica. Solo los parámetros son privados. Si un
@@ -186,32 +181,35 @@ indentación que no cuadra, pin inválido, método desconocido, variable
 no definida, escribir un pin de entrada, literal que no cabe en `u8`,
 import que no existe, etc.
 
-### Equivalencias MicroPython → qué genera
+### Qué genera cada construcción
 
-| Escribes | Equivale a (sintaxis `$`) | Qué genera |
-|---|---|---|
-| `led = Pin("RB0", Pin.OUT)` | `$pinMode[RB0;output]` | `BSF STATUS,RP0` + `BCF TRISB,0` + `BCF STATUS,RP0` |
-| `boton = Pin("RB1", Pin.IN)` | `$pinMode[RB1;input]` | idem con `BSF TRISB,1` |
-| `led.on()` / `led.off()` | `$setPin[RB0;1]` / `$setPin[RB0;0]` | `BSF PORTB,0` / `BCF PORTB,0` |
-| `boton.value()` | `$getPin[RB1]` | `MOVLW 0` / `BTFSC PORTB,1` / `MOVLW 1` |
-| `led.value(x)` | `$if[$get[x]!=0;$setPin[RB0;1];$setPin[RB0;0]]` | comparación + `BSF`/`BCF` |
-| `time.sleep(0.5)` | `$delay[500]` | `MOVLW 250` + `CALL __delay_ms`, dos veces |
-| `time.sleep_ms(x)` | — | lazo `for` oculto con `$delay[1]` por vuelta |
-| `x = 5` / `x += 1` | `$let[x;5]` / `$set[x;$sum[$get[x];1]]` | `MOVLW`/`ADDWF` + `MOVWF x` |
-| `if x < 10:` | `$if[$get[x]<10;...]` | resta `SUBWF` + revisar banderas Z/C |
-| `for i in range(5):` | `$for[i;0;5;...]` | contador + límite guardado, prueba `i < fin` |
-| `def f(n): return n * 2` | `$fn[f;n;$return[$sum[$get[n];$get[n]]]]` | subrutina tras el main, retorno en W |
+| Escribes | Qué genera |
+|---|---|
+| `led = Pin("RB0", Pin.OUT)` | `BSF STATUS,RP0` + `BCF TRISB,0` + `BCF STATUS,RP0` |
+| `boton = Pin("RB1", Pin.IN)` | idem con `BSF TRISB,1` |
+| `led.on()` / `led.off()` | `BSF PORTB,0` / `BCF PORTB,0` |
+| `boton.value()` | `MOVLW 0` / `BTFSC PORTB,1` / `MOVLW 1` |
+| `led.value(x)` | comparación + `BSF`/`BCF` |
+| `time.sleep(0.5)` | `MOVLW 250` + `CALL __delay_ms`, dos veces |
+| `time.sleep_ms(x)` | lazo `for` oculto con delay de 1 ms por vuelta |
+| `x = 5` / `x += 1` | `MOVLW`/`ADDWF` + `MOVWF x` |
+| `if x < 10:` | resta `SUBWF` + revisar banderas Z/C |
+| `for i in range(5):` | contador + límite guardado, prueba `i < fin` |
+| `def f(n): return n * 2` | subrutina tras el main, retorno en W |
 
 ### Ejemplos Python
 
-- `examples/blink.py` — parpadeo en RB0 (25 palabras, el mismo código
-  máquina que `blink.pic`).
+- `examples/blink.py` — parpadeo en RB0 (25 palabras).
 - `examples/button.py` — botón en RB1 enciende el LED de RB0, con
   `time.sleep_ms(20)` de antirrebote simple (31 palabras). Asume
   pull-down: lee 1 al presionar. Con pull-up es al revés y la
   condición sería `if not boton.value():`.
 - `examples/counter.py` — cuenta de 0 a 10 y enciende RB1
   (31 palabras).
+- `examples/sequence.py` — dos LEDs alternando con `if`/`else`
+  (39 palabras).
+- `examples/for.py` — parpadea RD0 cinco veces con `for` y se queda
+  encendido (33 palabras).
 - `examples/funciones.py` — `def` con parámetros y retorno,
   `for i in range(veces)` y `return n * 2` (55 palabras).
 
@@ -232,17 +230,15 @@ dice con un error claro. Para detenerlo, `Ctrl+C` en la terminal.
 Lo que trae la página (tema oscuro, todo incrustado en el binario, sin
 CDN):
 
-- Editor con números de línea y resaltado de sintaxis para **ambas**
-  sintaxis: palabras Python (`def`, `while`, `Pin`, `time`...),
-  strings, comentarios `#` y `//`, funciones `$...`, números y pines
-  `RB0`–`RD7`. `Tab` inserta 4 espacios.
-- Selector de ejemplos: los `.py` primero (blink, button, counter,
-  funciones) y los clásicos `.pic` después. Al abrir arranca con
-  `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
+- Editor con números de línea y resaltado de sintaxis Python:
+  palabras clave (`def`, `while`, `Pin`, `time`...), strings,
+  comentarios `#`, números y pines `RB0`–`RD7`. `Tab` inserta 4
+  espacios.
+- Selector de ejemplos: blink, button, counter, sequence, for y
+  funciones, todos `.py`. Al abrir arranca con `blink.py`. Los ejemplos son puntos de partida de solo lectura: al
   cargarlos el archivo queda como «blink.py (ejemplo)» y **Guardar**
   te pide un nombre, para guardar tu copia sin tocar el ejemplo.
-- **Compilar** (o `Ctrl+Enter`) detecta la sintaxis sola: si el código
-  trae una llamada `$funcion[` es `.pic`, si no es Python. Muestra el
+- **Compilar** (o `Ctrl+Enter`) compila el código Python. Muestra el
   `.asm` y el `.hex` en pestañas y cuántas palabras salieron
   («Compilado: 25 palabras»). Si hay error, lo muestra con su número
   de línea y te lleva a esa línea del editor.
@@ -250,73 +246,24 @@ CDN):
   `proyectos/` junto a donde corre el servidor (se crea sola al
   arrancar). **Nuevo** limpia el editor con una plantilla Python,
   **Guardar** (o `Ctrl+S`) escribe el archivo ahí — si es «sin título»
-  o un ejemplo, primero te pide el nombre, sugiriendo la extensión
-  que va con tu código (`.py` o `.pic`) —, **Guardar como** siempre
-  pide nombre, y la lista **Archivos** con el botón **Abrir** carga
-  cualquier `.py`/`.pic` de la carpeta. El nombre actual se ve en la
+  o un ejemplo, primero te pide el nombre (sugiere `programa.py`) —,
+  **Guardar como** siempre pide nombre, y la lista **Archivos** con el
+  botón **Abrir** carga cualquier `.py` de la carpeta. El nombre actual se ve en la
   barra superior, con un ● cuando hay cambios sin guardar; abrir otro
   archivo, cargar un ejemplo o dar **Nuevo** con cambios pendientes
   te pide confirmación antes de descartarlos. Los nombres solo pueden
-  llevar letras, números, `.`, `_` y `-`, y deben terminar en `.py` o
-  `.pic`: nada de rutas, para que ningún archivo salga de
-  `proyectos/`.
+  llevar letras, números, `.`, `_` y `-`, y deben terminar en `.py`:
+  nada de rutas, para que ningún archivo salga de `proyectos/`.
 - Botón **Descargar .hex**: baja el último HEX compilado como
   `programa.hex`, listo para grabar con tu programador.
 
 Por debajo es HTTP/1.1 hecho a mano sobre `std::net::TcpListener`
 (`src/bin/ide.rs`, la página vive en `assets/ide.html` y se incrusta
 con `include_str!`): `GET /` sirve el editor, `POST /compile` recibe
-el código fuente y responde JSON, `GET /files` lista los `.py`/`.pic`
-de `proyectos/`, y `GET`/`POST /file?name=x.py` lee y escribe un
+el código fuente y responde JSON, `GET /files` lista los `.py` de
+`proyectos/`, y `GET`/`POST /file?name=x.py` lee y escribe un
 programa de esa carpeta (con el nombre validado de forma estricta).
 Atiende una petición a la vez, que para un solo usuario local sobra.
-
-## La sintaxis `$` (clásica, sigue soportada)
-
-Todo es una llamada `$funcion[campo;campo]`, sin operadores infijos.
-Los campos se separan con `;`, los bloques se anidan con corchetes y
-los comentarios van con `//`. Es el mismo backend: un programa `.pic`
-y su equivalente `.py` generan el mismo código máquina.
-
-```text
-// Parpadeo en RB0
-$pinMode[RB0;output]
-$while[true;
-  $setPin[RB0;1]
-  $delay[500]
-  $setPin[RB0;0]
-  $delay[500]
-]
-```
-
-Las funciones que existen:
-
-- `$pinMode[RD0;output]` / `$pinMode[RB1;input]` — dirección de un
-  pin (puertos B, C y D; ver la tabla de equivalencias).
-- `$setPin[RD0;1]` / `$setPin[RB0;0]` — escribir un pin (solo 0 o 1).
-- `$getPin[RB1]` — leer un pin como expresión (0 o 1).
-- `$delay[500]` — espera aproximada en milisegundos.
-- `$let[x;5]` declara una variable `u8`; `$set[x;expr]` asigna;
-  `$get[x]` la lee dentro de una expresión.
-- `$sum[a;b]` y `$sub[a;b]` — suma y resta, anidables. Todo es `u8`
-  y desborda en silencio.
-- `$if[cond;...;...]` (el else es opcional), `$while[cond;...]`,
-  `$for[i;inicio;fin;...]` (fin exclusivo, evaluado una sola vez,
-  contador auto-declarado si es nuevo).
-- `$fn[nombre;param1;...]` define una función (solo nivel superior,
-  antes o después de quien la llama), `$call[nombre;args]` la llama
-  como instrucción o como expresión, `$return[expr]` devuelve un
-  valor en W (`$return[]` o llegar al final devuelve 0).
-- La condición es `true`, `false` o una comparación entre expresiones:
-  `==`, `!=`, `<`, `>`, `<=`, `>=`.
-- Literales en decimal, `0x` hex y `0b` binario. Los espacios
-  alrededor de campos, `;` y comparaciones no importan.
-
-Ejemplos `.pic`: `blink` (25 palabras), `counter` (cuenta a 10 y
-enciende RB1), `sequence` (dos LEDs alternando, para ver el anidado),
-`button` (botón con antirrebote), `for` (parpadea RD0 cinco veces,
-33 palabras) y `funciones` (55 palabras). Los errores traen número de
-línea igual que en Python.
 
 ## Detalles que vale la pena mirar en el código
 
@@ -325,13 +272,10 @@ línea igual que en Python.
   en blanco y de comentario no afectan la indentación, y dentro de
   paréntesis se puede partir una línea), un parser descendente
   recursivo con la precedencia de Python, y una traducción semántica
-  al AST compartido: `led.value(x)` se vuelve un `if`, `x * 3` se
+  al AST: `led.value(x)` se vuelve un `if`, `x * 3` se
   vuelve sumas repetidas, `time.sleep_ms(x)` se vuelve un `for`
   oculto, y todo lo que no cabe en el PIC es un error con línea y
   explicación, no un silencio.
-- **`src/parser.rs`** — el parser de la sintaxis `$`. Lo interesante:
-  no hay una pasada que «parta campos»; cada `$funcion[...]` anidada
-  consume sus propios `;` y `]` al parsearse.
 - **`src/asm.rs`** — la tabla de codificación de instrucciones
   (MOVLW, BSF, DECFSZ, GOTO...) y un ensamblador de dos pasadas que
   resuelve etiquetas a direcciones.
@@ -395,5 +339,6 @@ línea igual que en Python.
 3. **Multiplicación completa** `x * y` por sumas repetidas en una
    subrutina del compilador, para sentir por qué los PIC chicos no
    traen instrucción de multiplicar.
-4. **Ponerle nombre** al lenguaje y al IDE: ya tienen dos sintaxis,
-   editor, funciones, puertos y ejemplos; solo les falta identidad.
+4. **Ponerle nombre** al proyecto y al IDE: ya tienen sintaxis estilo
+   MicroPython, editor, funciones, puertos y ejemplos; solo les falta
+   identidad.

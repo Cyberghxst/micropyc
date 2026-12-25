@@ -2,7 +2,7 @@
 name = "pic-compiler"
 version = "0.1.0"
 edition = "2021"
-description = "Compiles Python/MicroPython-style code (and a BDFD-style $ language) to PIC16F877A machine code, written in Rust to learn compilers and Rust."
+description = "Compiles Python/MicroPython-style code to PIC16F877A machine code, written in Rust to learn compilers and Rust."
 license = "MIT"
 default-run = "pic-compiler"
 

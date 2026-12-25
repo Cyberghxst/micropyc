@@ -1,7 +1,7 @@
 //! Python / MicroPython-style frontend: `from machine import Pin`,
-//! `led.on()`, `time.sleep(0.5)`, indentation blocks — compiled to
-//! the same AST the `$function[...]` language produces, so codegen,
-//! the assembler and the HEX writer are shared unchanged.
+//! `led.on()`, `time.sleep(0.5)`, indentation blocks — translated
+//! into the shared AST (`crate::ast`) that codegen, the assembler
+//! and the HEX writer consume.
 //!
 //! This is NOT MicroPython running on the PIC (a 16F877A has 368
 //! bytes of RAM; no interpreter fits). It is a compiler that accepts
@@ -21,8 +21,8 @@
 //!
 //! Pipeline inside this module: indentation-aware lexer -> recursive
 //! descent parser (a small Python AST with line numbers) -> semantic
-//! translation into `crate::ast::Program`. Errors use the same
-//! `line N: ...` shape as the `$` parser.
+//! translation into `crate::ast::Program`. Errors use a
+//! `line N: ...` shape.
 
 use std::collections::{HashMap, HashSet};
 
@@ -182,8 +182,8 @@ fn tokenize_line(
             '$' => {
                 return Err(err(
                     line,
-                    "'$' belongs to the .pic syntax; this file is Python \
-                     (use a .pic file for $function[...] code)",
+                    "unexpected character '$': this compiler only \
+                     accepts Python/MicroPython-style syntax",
                 ));
             }
             '"' | '\'' => {
@@ -1219,7 +1219,7 @@ impl Imports {
 }
 
 /// Where a block is being translated, for name resolution. Scope is
-/// flat, like the `$` language: variables are global u8 slots, only
+/// flat: variables are global u8 slots, only
 /// function parameters are private.
 struct Scope {
     in_function: bool,
@@ -2452,7 +2452,7 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
         imports: Imports::default(),
     };
 
-    // Collect top-level defs first: like $fn, a def may appear before
+    // Collect top-level defs first: a def may appear before
     // or after the code that calls it, and bodies are emitted after
     // main. Imports are also pre-scanned so function bodies see the
     // final import state; main still enforces use-after-import.

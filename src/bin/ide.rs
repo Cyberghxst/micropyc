@@ -7,11 +7,10 @@
 //!
 //! Endpoints:
 //!   GET  /              -> the IDE page
-//!   POST /compile       -> body is raw source (Python/MicroPython
-//!                          style or $function[...] style, detected
-//!                          from the content); JSON reply with
+//!   POST /compile       -> body is raw Python/MicroPython-style
+//!                          source; JSON reply with
 //!                          {ok, asm, hex, words} or {ok:false, error}
-//!   GET  /files         -> JSON {files:[...]} listing ./proyectos/*.py|*.pic
+//!   GET  /files         -> JSON {files:[...]} listing ./proyectos/*.py
 //!   GET  /file?name=x   -> contents of ./proyectos/x (text/plain)
 //!   POST /file?name=x   -> body is source; writes ./proyectos/x
 //!   anything else       -> 404
@@ -41,12 +40,8 @@ const EXAMPLE_BLINK_PY: &str = include_str!("../../examples/blink.py");
 const EXAMPLE_BUTTON_PY: &str = include_str!("../../examples/button.py");
 const EXAMPLE_COUNTER_PY: &str = include_str!("../../examples/counter.py");
 const EXAMPLE_FUNCIONES_PY: &str = include_str!("../../examples/funciones.py");
-const EXAMPLE_BLINK: &str = include_str!("../../examples/blink.pic");
-const EXAMPLE_COUNTER: &str = include_str!("../../examples/counter.pic");
-const EXAMPLE_SEQUENCE: &str = include_str!("../../examples/sequence.pic");
-const EXAMPLE_BUTTON: &str = include_str!("../../examples/button.pic");
-const EXAMPLE_FOR: &str = include_str!("../../examples/for.pic");
-const EXAMPLE_FUNCIONES: &str = include_str!("../../examples/funciones.pic");
+const EXAMPLE_SEQUENCE_PY: &str = include_str!("../../examples/sequence.py");
+const EXAMPLE_FOR_PY: &str = include_str!("../../examples/for.py");
 
 fn main() {
     if let Err(err) = std::fs::create_dir_all(PROJECTS_DIR) {
@@ -84,19 +79,14 @@ fn main() {
 /// The IDE page with the example sources injected as a JSON object.
 fn ide_page() -> String {
     let examples = format!(
-        "{{\"blink.py\":{},\"button.py\":{},\"counter.py\":{},\"funciones.py\":{},\
-         \"blink.pic\":{},\"counter.pic\":{},\"sequence.pic\":{},\"button.pic\":{},\
-         \"for.pic\":{},\"funciones.pic\":{}}}",
+        "{{\"blink.py\":{},\"button.py\":{},\"counter.py\":{},\
+         \"sequence.py\":{},\"for.py\":{},\"funciones.py\":{}}}",
         json_string(EXAMPLE_BLINK_PY),
         json_string(EXAMPLE_BUTTON_PY),
         json_string(EXAMPLE_COUNTER_PY),
+        json_string(EXAMPLE_SEQUENCE_PY),
+        json_string(EXAMPLE_FOR_PY),
         json_string(EXAMPLE_FUNCIONES_PY),
-        json_string(EXAMPLE_BLINK),
-        json_string(EXAMPLE_COUNTER),
-        json_string(EXAMPLE_SEQUENCE),
-        json_string(EXAMPLE_BUTTON),
-        json_string(EXAMPLE_FOR),
-        json_string(EXAMPLE_FUNCIONES),
     );
     IDE_HTML.replace("__EXAMPLES_JSON__", &examples)
 }
@@ -126,13 +116,12 @@ fn json_error(message: &str) -> String {
 }
 
 /// Strict filename check for ./proyectos/: only [A-Za-z0-9._-]+ ending
-/// in `.py` or `.pic`, no path separators, no leading dot, no `..`
-/// anywhere. Anything else is rejected, so a name can never escape
-/// the folder.
+/// in `.py`, no path separators, no leading dot, no `..` anywhere.
+/// Anything else is rejected, so a name can never escape the folder.
 fn valid_filename(name: &str) -> bool {
     !name.is_empty()
         && name.len() > ".py".len()
-        && (name.ends_with(".py") || name.ends_with(".pic"))
+        && name.ends_with(".py")
         && !name.starts_with('.')
         && !name.contains("..")
         && name
@@ -178,7 +167,7 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<String> {
     })
 }
 
-/// Sorted names of the *.py/*.pic files in ./proyectos/ (empty if the
+/// Sorted names of the *.py files in ./proyectos/ (empty if the
 /// folder is missing or unreadable).
 fn list_project_files() -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -415,10 +404,7 @@ mod tests {
 
     #[test]
     fn valid_filename_accepts_plain_program_names() {
-        for name in [
-            "a.pic", "blink.pic", "mi-programa_2.pic", "A1.B2.pic",
-            "a.py", "blink.py", "mi-programa_2.py",
-        ] {
+        for name in ["a.py", "blink.py", "mi-programa_2.py", "A1.B2.py"] {
             assert!(valid_filename(name), "{name} should be valid");
         }
     }
@@ -427,21 +413,20 @@ mod tests {
     fn valid_filename_rejects_traversal_and_odd_names() {
         for name in [
             "",
-            ".pic",
-            ".hidden.pic",
-            "../evil.pic",
-            "..pic",
-            "a..pic",
-            "a/b.pic",
-            "a\\b.pic",
+            ".py",
+            ".hidden.py",
+            "../evil.py",
+            "..py",
+            "a..py",
+            "a/b.py",
+            "a\\b.py",
             "sin-extension",
             "programa.txt",
-            "programa.PIC",
+            "programa.pic",
             "programa.PY",
-            ".py",
-            "con espacios.pic",
-            "con%20espacios.pic",
-            "ñandú.pic",
+            "con espacios.py",
+            "con%20espacios.py",
+            "ñandú.py",
         ] {
             assert!(!valid_filename(name), "{name:?} should be rejected");
         }
@@ -449,18 +434,18 @@ mod tests {
 
     #[test]
     fn url_decode_and_query_param() {
-        assert_eq!(url_decode("prueba.pic").as_deref(), Some("prueba.pic"));
-        assert_eq!(url_decode("..%2Fevil.pic").as_deref(), Some("../evil.pic"));
-        assert_eq!(url_decode("a+b.pic").as_deref(), Some("a b.pic"));
+        assert_eq!(url_decode("prueba.py").as_deref(), Some("prueba.py"));
+        assert_eq!(url_decode("..%2Fevil.py").as_deref(), Some("../evil.py"));
+        assert_eq!(url_decode("a+b.py").as_deref(), Some("a b.py"));
         assert_eq!(url_decode("%zz"), None);
         assert_eq!(url_decode("%"), None);
         assert_eq!(
-            query_param("name=prueba.pic&x=1", "name").as_deref(),
-            Some("prueba.pic")
+            query_param("name=prueba.py&x=1", "name").as_deref(),
+            Some("prueba.py")
         );
         assert_eq!(query_param("x=1", "name"), None);
         // A traversal attempt decodes first, then fails validation.
-        let decoded = query_param("name=..%2Fevil.pic", "name").unwrap();
+        let decoded = query_param("name=..%2Fevil.py", "name").unwrap();
         assert!(!valid_filename(&decoded));
     }
 
@@ -470,11 +455,10 @@ mod tests {
         assert!(!page.contains("__EXAMPLES_JSON__"));
         assert!(page.contains("from machine import Pin")); // blink.py
         assert!(page.contains("def parpadeo(veces):")); // funciones.py
-        assert!(page.contains("$pinMode[RB0;output]")); // blink.pic
-        assert!(page.contains("$while[$get[x]<10;")); // counter
-        assert!(page.contains("$getPin[RB1]==1")); // button
-        assert!(page.contains("$for[i;0;5;")); // for
-        assert!(page.contains("$fn[parpadeo;veces;")); // funciones
+        assert!(page.contains("while x < 10:")); // counter.py
+        assert!(page.contains("if boton.value():")); // button.py
+        assert!(page.contains("for i in range(5):")); // for.py
+        assert!(page.contains("led1 = Pin")); // sequence.py
         assert!(page.contains("Compilar"));
     }
 }

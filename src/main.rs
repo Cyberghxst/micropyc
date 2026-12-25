@@ -1,8 +1,7 @@
 //! CLI: `cargo run -- examples/blink.py`
 //!
-//! The syntax is chosen by file extension: `.py` is Python /
-//! MicroPython style, `.pic` is the BDFD-style `$function[...]`
-//! language. Writes `blink.asm` and `blink.hex` next to the source.
+//! Only Python / MicroPython-style source (`.py`) is compiled.
+//! Writes `blink.asm` and `blink.hex` next to the source.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,22 +9,18 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 2 {
-        eprintln!("usage: pic-compiler <file.py|file.pic>");
+        eprintln!("usage: pic-compiler <file.py>");
         return ExitCode::FAILURE;
     }
     let source_path = PathBuf::from(&args[1]);
-    let syntax = match source_path.extension().and_then(|ext| ext.to_str()) {
-        Some("py") => pic_compiler::Syntax::Python,
-        Some("pic") => pic_compiler::Syntax::Pic,
-        _ => {
-            eprintln!(
-                "error: {}: unknown extension; use .py (Python/MicroPython \
-                 style) or .pic ($function[...] style)",
-                source_path.display()
-            );
-            return ExitCode::FAILURE;
-        }
-    };
+    if source_path.extension().and_then(|ext| ext.to_str()) != Some("py") {
+        eprintln!(
+            "error: {}: only .py files are compiled now \
+             (Python/MicroPython-style syntax)",
+            source_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
     let source = match std::fs::read_to_string(&source_path) {
         Ok(text) => text,
         Err(err) => {
@@ -33,7 +28,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let compiled = match pic_compiler::compile_with_syntax(&source, syntax) {
+    let compiled = match pic_compiler::compile(&source) {
         Ok(compiled) => compiled,
         Err(err) => {
             eprintln!("error: {err}");
