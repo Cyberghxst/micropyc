@@ -429,9 +429,11 @@ fn reserved_names_cannot_be_redefined() {
     assert!(err("Pin = 5\n").contains("built-in"));
     assert!(err("def print(x):\n    pass\n").contains("built-in"));
     assert!(err("__py_sleep_i = 0\n").contains("reserved"));
-    // An empty class is fine now; inheritance is not.
+    // An empty class is fine; an unknown base is not.
     ok("class Led:\n    pass\n");
-    assert!(err("class Led(Other):\n    pass\n").contains("inheritance"));
+    assert!(err("class Led(Other):\n    pass\n").contains("unknown base"));
+    assert!(err("super = 1\n").contains("built-in"));
+    assert!(err("def isinstance(x):\n    pass\n").contains("built-in"));
 }
 
 

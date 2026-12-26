@@ -46,6 +46,7 @@ const EXAMPLE_SEARCH_PY: &str = include_str!("../../examples/search.py");
 const EXAMPLE_SENSOR_PY: &str = include_str!("../../examples/sensor.py");
 const EXAMPLE_MOTOR_PY: &str = include_str!("../../examples/motor.py");
 const EXAMPLE_CLASSES_PY: &str = include_str!("../../examples/classes.py");
+const EXAMPLE_INHERITANCE_PY: &str = include_str!("../../examples/inheritance.py");
 const EXAMPLE_LISTS_PY: &str = include_str!("../../examples/lists.py");
 const EXAMPLE_STRINGS_PY: &str = include_str!("../../examples/strings.py");
 const EXAMPLE_U16_PY: &str = include_str!("../../examples/u16.py");
@@ -91,8 +92,9 @@ fn ide_page() -> String {
         "{{\"blink.py\":{},\"button.py\":{},\"counter.py\":{},\
          \"sequence.py\":{},\"for.py\":{},\"functions.py\":{},\
          \"search.py\":{},\"sensor.py\":{},\"motor.py\":{},\
-         \"classes.py\":{},\"lists.py\":{},\"strings.py\":{},\
-         \"u16.py\":{},\"uart.py\":{},\"operators.py\":{}}}",
+         \"classes.py\":{},\"inheritance.py\":{},\"lists.py\":{},\
+         \"strings.py\":{},\"u16.py\":{},\"uart.py\":{},\
+         \"operators.py\":{}}}",
         json_string(EXAMPLE_BLINK_PY),
         json_string(EXAMPLE_BUTTON_PY),
         json_string(EXAMPLE_COUNTER_PY),
@@ -103,6 +105,7 @@ fn ide_page() -> String {
         json_string(EXAMPLE_SENSOR_PY),
         json_string(EXAMPLE_MOTOR_PY),
         json_string(EXAMPLE_CLASSES_PY),
+        json_string(EXAMPLE_INHERITANCE_PY),
         json_string(EXAMPLE_LISTS_PY),
         json_string(EXAMPLE_STRINGS_PY),
         json_string(EXAMPLE_U16_PY),

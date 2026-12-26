@@ -626,9 +626,15 @@ enum PyStmtKind {
         return16: bool,
         body: Vec<PyStmt>,
     },
-    /// `class Name:` with only `def` methods inside (checked
-    /// during desugaring; inheritance is rejected by the parser).
-    Class { name: String, body: Vec<PyStmt> },
+    /// `class Name:` / `class Name(Base):` with only `def`
+    /// methods inside (checked during desugaring). The base is
+    /// a name or dotted name (`module.Base`); single inheritance
+    /// only, resolved after modules are merged.
+    Class {
+        name: String,
+        base: Option<PyExpr>,
+        body: Vec<PyStmt>,
+    },
     Return(Option<PyExpr>),
     Pass,
     Break,
@@ -972,16 +978,55 @@ impl Parser {
         let line = self.line();
         self.bump(); // class
         let name = self.expect_name("a class name")?;
-        if self.peek() == &Tok::Op("(") {
-            return Err(err(
-                line,
-                "inheritance is not supported: write 'class Name:'                  with no base class (instances are static, compiled                  per object)",
-            ));
+        let mut base = None;
+        if self.accept_op("(") {
+            if !self.accept_op(")") {
+                // `class Led(metaclass=...)`: keyword bases are
+                // not a thing here.
+                if let Tok::Ident(word) = self.peek().clone() {
+                    if self.peek2() == &Tok::Op("=") {
+                        return Err(err(
+                            line,
+                            format!(
+                                "keyword arguments in a class header \
+                                 ('{word}=...') are not supported; \
+                                 write 'class {name}(Base):' with a \
+                                 single base class"
+                            ),
+                        ));
+                    }
+                }
+                let base_expr = self.parse_expr()?;
+                if !matches!(
+                    base_expr.kind,
+                    PyExprKind::Name(_) | PyExprKind::Attr(_, _)
+                ) {
+                    return Err(err(
+                        line,
+                        "the base class must be a class name: \
+                         'class Led(Device):' or \
+                         'class Led(module.Device):'",
+                    ));
+                }
+                base = Some(base_expr);
+                if self.accept_op(",") {
+                    if !self.accept_op(")") {
+                        return Err(err(
+                            line,
+                            "multiple inheritance is not supported; \
+                             a class has a single base class: \
+                             'class Led(Device):'",
+                        ));
+                    }
+                } else {
+                    self.expect_op(")")?;
+                }
+            }
         }
         self.expect_op(":")?;
         let body = self.parse_suite(line)?;
         Ok(PyStmt {
-            kind: PyStmtKind::Class { name, body },
+            kind: PyStmtKind::Class { name, base, body },
             line,
             file: self.file.clone(),
         })
@@ -1778,7 +1823,7 @@ impl Parser {
 const RESERVED: &[&str] = &[
     "Pin", "ADC", "PWM", "UART", "machine", "time", "print", "range", "sleep",
     "sleep_ms",
-    "sleep_us", "u8", "u16",
+    "sleep_us", "u8", "u16", "super", "isinstance",
 ];
 
 /// Longest literal sleep accepted, in milliseconds. The backend
@@ -8612,7 +8657,7 @@ impl<'a> Rewriter<'a> {
                     body: self.rewrite_stmts(body, &inner)?,
                 })])
             }
-            PyStmtKind::Class { name, body } => {
+            PyStmtKind::Class { name, base, body } => {
                 if !scope.top_level {
                     return Err(err(
                         line,
@@ -8624,6 +8669,10 @@ impl<'a> Rewriter<'a> {
                 let new_name = match self.module().symbols.get(name) {
                     Some(Binding::Class(mangled)) => mangled.clone(),
                     _ => name.clone(),
+                };
+                let new_base = match base {
+                    Some(base) => Some(self.rewrite_base(base, scope)?),
+                    None => None,
                 };
                 let mut new_body = Vec::new();
                 for item in body {
@@ -8655,6 +8704,7 @@ impl<'a> Rewriter<'a> {
                 }
                 Ok(vec![make(PyStmtKind::Class {
                     name: new_name,
+                    base: new_base,
                     body: new_body,
                 })])
             }
@@ -8849,6 +8899,41 @@ impl<'a> Rewriter<'a> {
                     Ok(self.qualify_local(name))
                 }
             }
+        }
+    }
+
+    /// Rewrite a base-class expression to the internal class
+    /// name. A class defined here or imported by name becomes
+    /// its qualified internal name; `module.Base` resolves
+    /// through the module; a built-in (`Pin`, also via an alias
+    /// or `machine.Pin`) keeps its built-in name so class
+    /// collection can reject inheriting from it; anything else
+    /// is kept as written so the error can name it.
+    fn rewrite_base(
+        &self,
+        expr: &PyExpr,
+        scope: &RwScope,
+    ) -> Result<PyExpr, String> {
+        let line = expr.line;
+        match &expr.kind {
+            PyExprKind::Name(name) => {
+                let rewritten = match self.module().lookup(name) {
+                    Some(Binding::Class(mangled)) => mangled.clone(),
+                    Some(Binding::Builtin(builtin)) => builtin.clone(),
+                    _ => name.clone(),
+                };
+                Ok(PyExpr {
+                    kind: PyExprKind::Name(rewritten),
+                    line,
+                })
+            }
+            PyExprKind::Attr(_, _) => {
+                if let Some(resolved) = self.resolve_module_attr(expr, scope)? {
+                    return Ok(resolved);
+                }
+                Ok(expr.clone())
+            }
+            _ => Ok(expr.clone()),
         }
     }
 
@@ -9272,9 +9357,14 @@ fn prune_unreachable(stmts: Vec<PyStmt>) -> Vec<PyStmt> {
 // field becomes a named pin object (`led__pin`), and every method
 // compiles to a plain function per instance
 // (`__cls_Led__toggle__led`) with `self` resolved to that
-// instance. No inheritance, no dynamic attributes, no objects as
-// parameters or return values: instances are static, like
-// everything else on a 368-byte-RAM microcontroller.
+// instance. Single inheritance (`class Led(Device):`) flattens
+// the base's fields and methods into the subclass at compile
+// time: an override wins, `self.other()` inside a base method
+// dispatches to the subclass override for that instance, and
+// `super().method()` / `super().__init__(...)` call the base
+// version. No multiple inheritance, no dynamic attributes, no
+// objects as parameters or return values: instances are static,
+// like everything else on a 368-byte-RAM microcontroller.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -9299,6 +9389,11 @@ enum FieldKind {
 
 #[derive(Clone)]
 struct MethodInfo {
+    /// Internal name of the class that defines this method
+    /// (the subclass for an override, the base for an inherited
+    /// method). Generated function names and `super()` are
+    /// resolved from it.
+    owner: String,
     params: Vec<String>,
     param16: Vec<bool>,
     return16: bool,
@@ -9313,15 +9408,34 @@ struct FieldInfo {
     kind: FieldKind,
     /// For FieldKind::Param, the __init__ parameter it comes from.
     param: Option<String>,
+    /// Internal name of the class whose __init__ parameter
+    /// `param` is (the defining class; a subclass may feed it
+    /// through `super().__init__(...)` under another name).
+    param_owner: Option<String>,
+    line: usize,
+    file: String,
 }
 
 #[derive(Clone)]
 struct ClassInfo {
     display: String,
-    /// Methods in source order: field discovery scans them in
-    /// this order, so field RAM addresses (and the generated
-    /// .asm/.hex) are deterministic across runs.
+    /// Internal name of the single base class, if any.
+    base: Option<String>,
+    line: usize,
+    file: String,
+    /// Methods defined in this class only, in source order.
+    own_methods: Vec<(String, MethodInfo)>,
+    /// Fields discovered in this class only, in source order.
+    own_fields: Vec<FieldInfo>,
+    /// Effective methods (inherited, with overrides winning),
+    /// in deterministic order: base order first, an override
+    /// keeps the base slot, new methods append in source order.
     methods: Vec<(String, MethodInfo)>,
+    /// Effective fields: base fields first (RAM order), then
+    /// fields first seen in this class, in source order. Field
+    /// discovery scans methods in source order, so field RAM
+    /// addresses (and the generated .asm/.hex) are deterministic
+    /// across runs.
     fields: Vec<FieldInfo>,
 }
 
@@ -9335,6 +9449,47 @@ impl ClassInfo {
             .iter()
             .find(|(method_name, _)| method_name == name)
             .map(|(_, info)| info)
+    }
+
+    fn own_method(&self, name: &str) -> Option<&MethodInfo> {
+        self.own_methods
+            .iter()
+            .find(|(method_name, _)| method_name == name)
+            .map(|(_, info)| info)
+    }
+}
+
+/// Display form of a base-class expression as written
+/// (`Device`, `module.Device`, `machine.Pin`).
+fn base_display(expr: &PyExpr) -> String {
+    match &expr.kind {
+        PyExprKind::Name(name) => name
+            .rsplit("__")
+            .next()
+            .unwrap_or(name.as_str())
+            .to_string(),
+        PyExprKind::Attr(obj, attr) => format!("{}.{attr}", base_display(obj)),
+        _ => "the base".to_string(),
+    }
+}
+
+/// The built-in a base expression names, if any: `Pin` (also
+/// through an alias, already rewritten to the built-in name) or
+/// `machine.Pin`.
+fn base_builtin(expr: &PyExpr) -> Option<String> {
+    match &expr.kind {
+        PyExprKind::Name(name)
+            if matches!(name.as_str(), "Pin" | "ADC" | "PWM" | "UART") =>
+        {
+            Some(name.clone())
+        }
+        PyExprKind::Attr(obj, attr)
+            if matches!(&obj.kind, PyExprKind::Name(name) if name == "machine")
+                && matches!(attr.as_str(), "Pin" | "ADC" | "PWM" | "UART") =>
+        {
+            Some(attr.clone())
+        }
+        _ => None,
     }
 }
 
@@ -9405,9 +9560,16 @@ fn collect_classes(
     stmts: Vec<PyStmt>,
 ) -> Result<(HashMap<String, ClassInfo>, Vec<PyStmt>), String> {
     let mut classes: HashMap<String, ClassInfo> = HashMap::new();
+    // Base expressions as rewritten, resolved after every class
+    // is collected (a base may be defined later in the file or
+    // arrive from a library merged after main).
+    let mut bases: HashMap<String, Option<PyExpr>> = HashMap::new();
+    let mut indexed_map: HashMap<String, Vec<(String, usize, String)>> =
+        HashMap::new();
+    let mut order: Vec<String> = Vec::new();
     let mut rest: Vec<PyStmt> = Vec::new();
     for stmt in stmts {
-        let PyStmtKind::Class { name, body } = &stmt.kind else {
+        let PyStmtKind::Class { name, base, body } = &stmt.kind else {
             rest.push(stmt);
             continue;
         };
@@ -9444,6 +9606,7 @@ fn collect_classes(
                     methods.push((
                         method.clone(),
                         MethodInfo {
+                            owner: name.clone(),
                             params: params.clone(),
                             param16: param16.clone(),
                             return16: *return16,
@@ -9490,7 +9653,7 @@ fn collect_classes(
         // Indexed fields are checked after every method was
         // scanned: the method that creates a list field in
         // __init__ may be visited after a method that indexes it.
-        let mut indexed_fields: Vec<(String, usize)> = Vec::new();
+        let mut indexed_fields: Vec<(String, usize, String)> = Vec::new();
         for (method_name, method) in &methods {
             let self_name = &method.params[0];
             fn scan(
@@ -9501,7 +9664,7 @@ fn collect_classes(
                 display: &str,
                 fields: &mut Vec<FieldInfo>,
                 field_index: &mut HashMap<String, usize>,
-                indexed_fields: &mut Vec<(String, usize)>,
+                indexed_fields: &mut Vec<(String, usize, String)>,
             ) -> Result<(), String> {
                 for stmt in stmts {
                     set_current_file(&stmt.file);
@@ -9649,6 +9812,9 @@ fn collect_classes(
                                             name: attr.clone(),
                                             kind,
                                             param,
+                                            param_owner: None,
+                                            line: stmt.line,
+                                            file: stmt.file.clone(),
                                         });
                                     }
                                 }
@@ -9667,6 +9833,9 @@ fn collect_classes(
                                         FieldKind::U8
                                     },
                                     param: None,
+                                    param_owner: None,
+                                    line: stmt.line,
+                                    file: stmt.file.clone(),
                                 });
                             }
                         }
@@ -9674,7 +9843,7 @@ fn collect_classes(
                         | PyStmtKind::AugAssignIndex { obj, .. } => {
                             if let PyExprKind::Attr(inner, attr) = &obj.kind {
                                 if matches!(&inner.kind, PyExprKind::Name(name) if name == self_name) {
-                                    indexed_fields.push((attr.clone(), stmt.line));
+                                    indexed_fields.push((attr.clone(), stmt.line, stmt.file.clone()));
                                 }
                             }
                         }
@@ -9704,35 +9873,397 @@ fn collect_classes(
                 &mut indexed_fields,
             )?;
         }
-        for (attr, line) in &indexed_fields {
-            if !field_index.contains_key(attr) {
-                return Err(err(
-                    *line,
-                    format!(
-                        "field 'self.{attr}' of class {display} is \
-                         indexed but never created; create it in \
-                         __init__ with a fixed-size list: \
-                         self.{attr} = [0, 0, 0]"
-                    ),
-                ));
-            }
-        }
+        // Indexed fields are validated after inheritance is
+        // resolved: a subclass may index a list field created
+        // by its base.
         if classes.contains_key(name) {
             return Err(err(
                 stmt.line,
                 format!("class {display} is already defined"),
             ));
         }
+        for field in &mut fields {
+            if field.param.is_some() {
+                field.param_owner = Some(name.clone());
+            }
+        }
+        bases.insert(name.clone(), base.clone());
+        indexed_map.insert(name.clone(), indexed_fields);
+        order.push(name.clone());
         classes.insert(
             name.clone(),
             ClassInfo {
                 display,
+                base: None,
+                line: stmt.line,
+                file: stmt.file.clone(),
+                own_methods: methods.clone(),
+                own_fields: fields.clone(),
                 methods,
                 fields,
             },
         );
     }
+    // Resolve single inheritance: validate bases, reject
+    // cycles, and flatten base fields/methods into each
+    // subclass (overrides win).
+    fn resolve_class(
+        name: &str,
+        classes: &mut HashMap<String, ClassInfo>,
+        bases: &HashMap<String, Option<PyExpr>>,
+        stack: &mut Vec<String>,
+        resolved: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        if resolved.contains(name) {
+            return Ok(());
+        }
+        if let Some(start) = stack.iter().position(|item| item == name) {
+            let mut chain: Vec<String> = stack[start..]
+                .iter()
+                .map(|item| classes[item].display.clone())
+                .collect();
+            chain.push(classes[name].display.clone());
+            set_current_file(&classes[name].file);
+            return Err(err(
+                classes[name].line,
+                format!("inheritance cycle: {}", chain.join(" -> ")),
+            ));
+        }
+        let Some(base_expr) = bases.get(name).cloned().flatten() else {
+            resolved.insert(name.to_string());
+            return Ok(());
+        };
+        let (display, line, file) = {
+            let class = &classes[name];
+            (class.display.clone(), class.line, class.file.clone())
+        };
+        set_current_file(&file);
+        if let Some(builtin) = base_builtin(&base_expr) {
+            return Err(err(
+                line,
+                format!(
+                    "class {display} cannot inherit from the \
+                     built-in {builtin}; inherit from a class you \
+                     define and hold the {builtin} in a field: \
+                     self.pin = pin"
+                ),
+            ));
+        }
+        let base_name = match &base_expr.kind {
+            PyExprKind::Name(base_name) if classes.contains_key(base_name) => {
+                base_name.clone()
+            }
+            _ => {
+                let mut available: Vec<String> = classes
+                    .values()
+                    .map(|class| class.display.clone())
+                    .collect();
+                available.sort();
+                available.dedup();
+                return Err(err(
+                    line,
+                    format!(
+                        "inheritance: unknown base class '{}' for \
+                         class {display}{}; define it or import it \
+                         first (from module import Base)",
+                        base_display(&base_expr),
+                        if available.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (classes here: {})", available.join(", "))
+                        }
+                    ),
+                ));
+            }
+        };
+        stack.push(name.to_string());
+        let result = resolve_class(&base_name, classes, bases, stack, resolved);
+        stack.pop();
+        result?;
+        let base_class = classes[&base_name].clone();
+        let own_methods = classes[name].own_methods.clone();
+        let own_fields = classes[name].own_fields.clone();
+        // Methods: base order, override keeps the base slot,
+        // new methods append in source order.
+        let mut methods = base_class.methods.clone();
+        for (method_name, method) in own_methods {
+            if let Some(slot) = methods
+                .iter_mut()
+                .find(|(existing, _)| existing == &method_name)
+            {
+                slot.1 = method;
+            } else {
+                methods.push((method_name, method));
+            }
+        }
+        // Fields: base fields first, then new fields from this
+        // class. Assigning an inherited field in a subclass
+        // method reconciles with the base field instead of
+        // creating a second slot.
+        let mut fields = base_class.fields.clone();
+        for own in own_fields {
+            if let Some(existing) =
+                fields.iter_mut().find(|field| field.name == own.name)
+            {
+                let compatible = existing.kind == own.kind
+                    || (existing.kind == FieldKind::Param
+                        && matches!(own.kind, FieldKind::U8 | FieldKind::U16))
+                    || (matches!(existing.kind, FieldKind::U8 | FieldKind::U16)
+                        && own.kind == FieldKind::Param)
+                    || (existing.kind == FieldKind::U8
+                        && own.kind == FieldKind::U16)
+                    || (existing.kind == FieldKind::U16
+                        && own.kind == FieldKind::U8);
+                if !compatible {
+                    set_current_file(&own.file);
+                    return Err(err(
+                        own.line,
+                        format!(
+                            "field 'self.{}' of class {display} is \
+                             assigned an incompatible kind of value \
+                             for the field inherited from {}",
+                            own.name, base_class.display
+                        ),
+                    ));
+                }
+                if own.kind == FieldKind::U16
+                    && matches!(existing.kind, FieldKind::U8 | FieldKind::Param)
+                {
+                    existing.kind = FieldKind::U16;
+                } else if existing.kind == FieldKind::U8
+                    && own.kind == FieldKind::Param
+                {
+                    existing.kind = FieldKind::Param;
+                }
+                // A subclass __init__ that stores the field from
+                // its own parameter feeds it directly; otherwise
+                // the base parameter (fed via super().__init__)
+                // stays the source.
+                if own.param.is_some() {
+                    existing.param = own.param.clone();
+                    existing.param_owner = own.param_owner.clone();
+                }
+            } else {
+                fields.push(own);
+            }
+        }
+        let class = classes.get_mut(name).unwrap();
+        class.base = Some(base_name);
+        class.methods = methods;
+        class.fields = fields;
+        resolved.insert(name.to_string());
+        Ok(())
+    }
+    let mut resolved: HashSet<String> = HashSet::new();
+    for name in &order {
+        resolve_class(
+            name,
+            &mut classes,
+            &bases,
+            &mut Vec::new(),
+            &mut resolved,
+        )?;
+    }
+    for name in &order {
+        let class = &classes[name];
+        if let Some(indexed) = indexed_map.get(name) {
+            for (attr, line, file) in indexed {
+                if class.field(attr).is_none() {
+                    set_current_file(file);
+                    return Err(err(
+                        *line,
+                        format!(
+                            "field 'self.{attr}' of class {} is \
+                             indexed but never created; create it in \
+                             __init__ with a fixed-size list: \
+                             self.{attr} = [0, 0, 0]",
+                            class.display
+                        ),
+                    ));
+                }
+            }
+        }
+    }
     Ok((classes, rest))
+}
+
+/// Every `super().__init__(...)` call in a method body, with
+/// its argument expressions, in source order.
+fn find_super_init_calls(stmts: &[PyStmt]) -> Vec<Vec<PyExpr>> {
+    fn in_expr(expr: &PyExpr, out: &mut Vec<Vec<PyExpr>>) {
+        match &expr.kind {
+            PyExprKind::Call { func, args, kwargs } => {
+                let is_super_init = matches!(
+                    &func.kind,
+                    PyExprKind::Attr(obj, method)
+                        if method == "__init__"
+                            && matches!(
+                                &obj.kind,
+                                PyExprKind::Call { func: inner, args: inner_args, .. }
+                                    if inner_args.is_empty()
+                                        && matches!(
+                                            &inner.kind,
+                                            PyExprKind::Name(name)
+                                                if name == "super"
+                                        )
+                            )
+                );
+                if is_super_init {
+                    out.push(args.clone());
+                }
+                in_expr(func, out);
+                for arg in args {
+                    in_expr(arg, out);
+                }
+                for (_, value) in kwargs {
+                    in_expr(value, out);
+                }
+            }
+            PyExprKind::Bin(left, _, right)
+            | PyExprKind::BoolOp(_, left, right)
+            | PyExprKind::Compare(left, _, right) => {
+                in_expr(left, out);
+                in_expr(right, out);
+            }
+            PyExprKind::Neg(inner)
+            | PyExprKind::Invert(inner)
+            | PyExprKind::Not(inner) => in_expr(inner, out),
+            PyExprKind::Attr(obj, _) => in_expr(obj, out),
+            PyExprKind::List(items) | PyExprKind::Tuple(items) => {
+                for item in items {
+                    in_expr(item, out);
+                }
+            }
+            PyExprKind::Index(obj, index) => {
+                in_expr(obj, out);
+                in_expr(index, out);
+            }
+            _ => {}
+        }
+    }
+    fn in_stmts(stmts: &[PyStmt], out: &mut Vec<Vec<PyExpr>>) {
+        for stmt in stmts {
+            match &stmt.kind {
+                PyStmtKind::Assign { expr, .. }
+                | PyStmtKind::AugAssign { expr, .. }
+                | PyStmtKind::ExprStmt(expr) => in_expr(expr, out),
+                PyStmtKind::AssignAttr { obj, expr, .. }
+                | PyStmtKind::AugAssignAttr { obj, expr, .. } => {
+                    in_expr(obj, out);
+                    in_expr(expr, out);
+                }
+                PyStmtKind::AssignIndex { obj, index, expr }
+                | PyStmtKind::AugAssignIndex { obj, index, expr, .. } => {
+                    in_expr(obj, out);
+                    in_expr(index, out);
+                    in_expr(expr, out);
+                }
+                PyStmtKind::AssignTuple { expr, .. } => in_expr(expr, out),
+                PyStmtKind::If { branches, els } => {
+                    for (cond, body) in branches {
+                        in_expr(cond, out);
+                        in_stmts(body, out);
+                    }
+                    in_stmts(els, out);
+                }
+                PyStmtKind::While { cond, body } => {
+                    in_expr(cond, out);
+                    in_stmts(body, out);
+                }
+                PyStmtKind::For { iter, body, .. } => {
+                    in_expr(iter, out);
+                    in_stmts(body, out);
+                }
+                PyStmtKind::Return(Some(expr)) => in_expr(expr, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    in_stmts(stmts, &mut out);
+    out
+}
+
+/// The effective `__init__` of a class and the class that
+/// defines it (itself, or the nearest ancestor that does).
+fn effective_init(
+    classes: &HashMap<String, ClassInfo>,
+    class_name: &str,
+) -> Option<(String, MethodInfo)> {
+    let init = classes.get(class_name)?.method("__init__")?;
+    Some((init.owner.clone(), init.clone()))
+}
+
+/// Fields of an instance fed by one `__init__` parameter:
+/// directly (`self.pin = pin` in the defining class) or passed
+/// through `super().__init__(...)` under any name, recursively.
+/// This is how a hardware/string argument passed to a subclass
+/// constructor reaches the base field that stores it.
+fn mapped_init_fields(
+    classes: &HashMap<String, ClassInfo>,
+    instance_class: &str,
+    init_owner: &str,
+    param: &str,
+) -> Vec<FieldInfo> {
+    let mut out: Vec<FieldInfo> = Vec::new();
+    if let Some(class) = classes.get(instance_class) {
+        for field in &class.fields {
+            if field.param.as_deref() == Some(param)
+                && field.param_owner.as_deref() == Some(init_owner)
+            {
+                out.push(field.clone());
+            }
+        }
+    }
+    // Through super().__init__(param) in the defining class.
+    if let Some(owner_class) = classes.get(init_owner) {
+        if let (Some(base), Some(init)) =
+            (&owner_class.base, owner_class.own_method("__init__"))
+        {
+            if let Some((base_owner, base_init)) = effective_init(classes, base) {
+                for args in find_super_init_calls(&init.body) {
+                    for (index, arg) in args.iter().enumerate() {
+                        if matches!(&arg.kind, PyExprKind::Name(name) if name == param)
+                        {
+                            if let Some(base_param) =
+                                base_init.params.get(index + 1)
+                            {
+                                for field in mapped_init_fields(
+                                    classes,
+                                    instance_class,
+                                    &base_owner,
+                                    base_param,
+                                ) {
+                                    if !out.iter().any(|f| f.name == field.name)
+                                    {
+                                        out.push(field);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Is `class_name` the same class as `ancestor` or a subclass
+/// of it? (For `isinstance`, decided at compile time.)
+fn class_is_a(
+    classes: &HashMap<String, ClassInfo>,
+    class_name: &str,
+    ancestor: &str,
+) -> bool {
+    let mut current = Some(class_name.to_string());
+    while let Some(name) = current {
+        if name == ancestor {
+            return true;
+        }
+        current = classes.get(&name).and_then(|class| class.base.clone());
+    }
+    false
 }
 
 struct Desugar {
@@ -9751,6 +10282,9 @@ struct DsScope {
     /// Instance that `self` refers to, inside a generated method.
     self_instance: Option<String>,
     self_name: Option<String>,
+    /// Class that defines the method being desugared, so
+    /// `super()` resolves against its base.
+    self_class: Option<String>,
     top_level: bool,
 }
 
@@ -9781,8 +10315,60 @@ impl Desugar {
         )
     }
 
+    /// Is this `__init__` parameter consumed at the
+    /// instantiation site (it became a hardware or string
+    /// field, directly or through `super().__init__(...)`), so
+    /// the generated function does not take it?
+    fn init_param_consumed(
+        &self,
+        instance_class: &str,
+        init_owner: &str,
+        param: &str,
+        instance_info: &InstanceInfo,
+    ) -> bool {
+        mapped_init_fields(&self.classes, instance_class, init_owner, param)
+            .iter()
+            .any(|field| {
+                matches!(
+                    instance_info.field_kinds.get(&field.name),
+                    Some(
+                        FieldKind::Pin
+                            | FieldKind::Adc
+                            | FieldKind::Pwm
+                            | FieldKind::Uart
+                            | FieldKind::List {
+                                kind: ArrayKind::Str,
+                                ..
+                            }
+                    )
+                )
+            })
+    }
+
+    /// Does this `__init__` parameter feed a u16 field for this
+    /// instance (directly or through `super().__init__(...)`)?
+    fn init_param_u16(
+        &self,
+        instance_class: &str,
+        init_owner: &str,
+        param: &str,
+        instance_info: &InstanceInfo,
+    ) -> bool {
+        mapped_init_fields(&self.classes, instance_class, init_owner, param)
+            .iter()
+            .any(|field| {
+                matches!(
+                    instance_info.field_kinds.get(&field.name),
+                    Some(FieldKind::U16)
+                )
+            })
+    }
+
     /// Generate (once) the plain function behind
-    /// `instance.method(...)` and return its name.
+    /// `instance.method(...)` and return its name. Dispatch is
+    /// static per instance: the effective method of the
+    /// instance's class wins, so a base method calling
+    /// `self.other()` reaches the subclass override.
     fn ensure_method(
         &mut self,
         instance: &str,
@@ -9790,10 +10376,28 @@ impl Desugar {
         line: usize,
         file: &str,
     ) -> Result<String, String> {
-        let canonical = self.instances[instance].canonical.clone();
         let class_name = self.instances[instance].class_name.clone();
-        let class = &self.classes[&class_name];
-        let Some(method_info) = class.method(method) else {
+        self.ensure_method_from(instance, &class_name, method, line, file)
+    }
+
+    /// Like `ensure_method`, but resolving the method starting
+    /// at `start_class` instead of the instance's class: this
+    /// is `super().method(...)`, which must reach the base
+    /// version even when the subclass overrides it. The
+    /// generated function is named after the defining class,
+    /// so the base and override versions coexist per instance.
+    fn ensure_method_from(
+        &mut self,
+        instance: &str,
+        start_class: &str,
+        method: &str,
+        line: usize,
+        file: &str,
+    ) -> Result<String, String> {
+        let canonical = self.instances[instance].canonical.clone();
+        let instance_class = self.instances[instance].class_name.clone();
+        let class = &self.classes[start_class];
+        let Some(method_info) = class.method(method).cloned() else {
             set_current_file(file);
             let mut available: Vec<&String> =
                 class.methods.iter().map(|(name, _)| name).collect();
@@ -9818,8 +10422,9 @@ impl Desugar {
                 ),
             ));
         };
+        let owner = method_info.owner.clone();
         let function_name =
-            Self::method_function_name(&class_name, method, &canonical);
+            Self::method_function_name(&owner, method, &canonical);
         if self.generated_names.contains(&function_name) {
             return Ok(function_name);
         }
@@ -9832,35 +10437,24 @@ impl Desugar {
         let mut param16: Vec<bool> = Vec::new();
         for (index, param) in method_info.params[1..].iter().enumerate() {
             let consumed = method == "__init__"
-                && class.fields.iter().any(|field| {
-                    field.param.as_deref() == Some(param.as_str())
-                        && matches!(
-                            instance_info.field_kinds.get(&field.name),
-                            Some(
-                                FieldKind::Pin
-                                    | FieldKind::Adc
-                                    | FieldKind::Pwm
-                                    | FieldKind::Uart
-                                    | FieldKind::List {
-                                        kind: ArrayKind::Str,
-                                        ..
-                                    }
-                            )
-                        )
-                });
+                && self.init_param_consumed(
+                    &instance_class,
+                    &owner,
+                    param,
+                    &instance_info,
+                );
             if !consumed {
                 params.push(param.clone());
                 // Annotated width, or a u16 field fed by this
                 // __init__ parameter (self.total = total with a
                 // u16 argument at the instantiation site).
                 let field16 = method == "__init__"
-                    && class.fields.iter().any(|field| {
-                        field.param.as_deref() == Some(param.as_str())
-                            && matches!(
-                                instance_info.field_kinds.get(&field.name),
-                                Some(FieldKind::U16)
-                            )
-                    });
+                    && self.init_param_u16(
+                        &instance_class,
+                        &owner,
+                        param,
+                        &instance_info,
+                    );
                 param16.push(
                     method_info.param16.get(index + 1).copied().unwrap_or(false)
                         || field16,
@@ -9876,6 +10470,7 @@ impl Desugar {
             params: params.iter().cloned().collect(),
             self_instance: Some(canonical.clone()),
             self_name: Some(self_name),
+            self_class: Some(owner),
             top_level: false,
         };
         let body = self.desugar_stmts(&body, &scope)?;
@@ -9929,6 +10524,7 @@ impl Desugar {
                     params: params.iter().cloned().collect(),
                     self_instance: None,
                     self_name: None,
+                    self_class: None,
                     top_level: false,
                 };
                 Ok(vec![make(PyStmtKind::Def {
@@ -10161,15 +10757,31 @@ impl Desugar {
         // self.name = name in __init__, where the instance
         // passed a string literal: already emitted at the
         // instantiation site and the parameter was consumed.
+        // The parameter may reach the field through
+        // super().__init__(...) under another name, so check
+        // the mapping from the defining class too.
         if matches!(kind, FieldKind::List { kind: ArrayKind::Str, .. })
             && scope.self_instance.as_deref() == Some(instance.as_str())
             && aug_op.is_none()
         {
-            if let (Some(param), PyExprKind::Name(expr_name)) =
-                (&field.param, &expr.kind)
-            {
-                if param == expr_name && !scope.params.contains(expr_name) {
-                    return Ok(Vec::new());
+            if let PyExprKind::Name(expr_name) = &expr.kind {
+                if !scope.params.contains(expr_name) {
+                    let direct = field.param.as_deref()
+                        == Some(expr_name.as_str());
+                    let mapped = match &scope.self_class {
+                        Some(owner) => mapped_init_fields(
+                            &self.classes,
+                            &self.instances[&instance].class_name,
+                            owner,
+                            expr_name,
+                        )
+                        .iter()
+                        .any(|mapped| mapped.name == attr),
+                        None => false,
+                    };
+                    if direct || mapped {
+                        return Ok(Vec::new());
+                    }
                 }
             }
         }
@@ -10282,10 +10894,16 @@ impl Desugar {
         }
         let class = self.classes[class_name].clone();
         let display = class.display.clone();
-        let init_params: Vec<String> = match class.method("__init__") {
-            Some(init) => init.params[1..].to_vec(),
-            None => Vec::new(),
-        };
+        // The effective __init__ may be inherited: its owner is
+        // the class that defines it.
+        let init = effective_init(&self.classes, class_name);
+        let (init_owner, init_params): (Option<String>, Vec<String>) =
+            match &init {
+                Some((owner, init)) => {
+                    (Some(owner.clone()), init.params[1..].to_vec())
+                }
+                None => (None, Vec::new()),
+            };
         if args.len() != init_params.len() {
             return Err(err(
                 line,
@@ -10297,7 +10915,9 @@ impl Desugar {
             ));
         }
         // Resolve field kinds for this instance and collect the
-        // hardware objects to create here.
+        // hardware objects to create here. A parameter may feed
+        // a field directly or through super().__init__(...)
+        // under another name (mapped_init_fields).
         let mut field_kinds: HashMap<String, FieldKind> = HashMap::new();
         let mut hardware_assigns: Vec<PyStmt> = Vec::new();
         let mut init_args: Vec<PyExpr> = Vec::new();
@@ -10314,16 +10934,18 @@ impl Desugar {
                     ),
                 ));
             }
-            let param_field = class
-                .fields
-                .iter()
-                .find(|field| field.param.as_deref() == Some(param.as_str()));
+            let param_fields = match &init_owner {
+                Some(owner) => {
+                    mapped_init_fields(&self.classes, class_name, owner, param)
+                }
+                None => Vec::new(),
+            };
             // A string literal argument can only be stored in a
             // field (self.name = name): the field becomes a
             // fixed-size string of that length for this instance,
             // created here like a hardware object.
             if let Some(bytes) = const_string(arg) {
-                let Some(field) = param_field else {
+                if param_fields.is_empty() {
                     return Err(err(
                         line,
                         format!(
@@ -10333,22 +10955,24 @@ impl Desugar {
                              cannot be passed as plain parameters"
                         ),
                     ));
-                };
-                field_kinds.insert(
-                    field.name.clone(),
-                    FieldKind::List {
-                        len: bytes.len(),
-                        kind: ArrayKind::Str,
-                    },
-                );
-                hardware_assigns.push(PyStmt {
-                    kind: PyStmtKind::Assign {
-                        name: format!("{name}__{}", field.name),
-                        expr: arg.clone(),
-                    },
-                    line,
-                    file: stmt.file.clone(),
-                });
+                }
+                for field in &param_fields {
+                    field_kinds.insert(
+                        field.name.clone(),
+                        FieldKind::List {
+                            len: bytes.len(),
+                            kind: ArrayKind::Str,
+                        },
+                    );
+                    hardware_assigns.push(PyStmt {
+                        kind: PyStmtKind::Assign {
+                            name: format!("{name}__{}", field.name),
+                            expr: arg.clone(),
+                        },
+                        line,
+                        file: stmt.file.clone(),
+                    });
+                }
                 continue;
             }
             if matches!(arg.kind, PyExprKind::Str(_)) {
@@ -10367,34 +10991,38 @@ impl Desugar {
                 }
                 _ => None,
             });
-            match (param_field, arg_kind) {
-                (Some(field), Some(kind)) => {
-                    field_kinds.insert(field.name.clone(), kind);
-                    hardware_assigns.push(PyStmt {
-                        kind: PyStmtKind::Assign {
-                            name: format!("{name}__{}", field.name),
-                            expr: arg.clone(),
-                        },
-                        line,
-                        file: stmt.file.clone(),
-                    });
+            match (param_fields.is_empty(), arg_kind) {
+                (false, Some(kind)) => {
+                    for field in &param_fields {
+                        field_kinds.insert(field.name.clone(), kind);
+                        hardware_assigns.push(PyStmt {
+                            kind: PyStmtKind::Assign {
+                                name: format!("{name}__{}", field.name),
+                                expr: arg.clone(),
+                            },
+                            line,
+                            file: stmt.file.clone(),
+                        });
+                    }
                 }
-                (Some(field), None) => {
+                (false, None) => {
                     // A u16-shaped argument (literal past 255,
                     // u16(...), read_u16()) makes the field u16
                     // for this instance; the generated __init__
                     // parameter follows (see ensure_method).
-                    let kind = if field.kind == FieldKind::U16
-                        || expr_is_u16_shape(arg)
-                    {
-                        FieldKind::U16
-                    } else {
-                        FieldKind::U8
-                    };
-                    field_kinds.insert(field.name.clone(), kind);
+                    for field in &param_fields {
+                        let kind = if field.kind == FieldKind::U16
+                            || expr_is_u16_shape(arg)
+                        {
+                            FieldKind::U16
+                        } else {
+                            FieldKind::U8
+                        };
+                        field_kinds.insert(field.name.clone(), kind);
+                    }
                     init_args.push(self.desugar_expr(arg, scope)?);
                 }
-                (None, Some(_)) => {
+                (true, Some(_)) => {
                     return Err(err(
                         line,
                         format!(
@@ -10405,9 +11033,160 @@ impl Desugar {
                         ),
                     ));
                 }
-                (None, None) => {
+                (true, None) => {
                     init_args.push(self.desugar_expr(arg, scope)?);
                 }
+            }
+        }
+        // Hardware/string arguments written directly in a
+        // super().__init__(...) call along the chain
+        // (super().__init__(Pin("RB0", Pin.OUT))): created here
+        // like an argument passed to the instance itself. An
+        // argument that is just a parameter name was handled
+        // above from the instantiation site.
+        {
+            let mut current = Some(class_name.to_string());
+            while let Some(current_name) = current {
+                let current_class = self.classes[&current_name].clone();
+                if let (Some(base), Some(init)) = (
+                    &current_class.base,
+                    current_class.own_method("__init__").cloned(),
+                ) {
+                    if let Some((base_owner, base_init)) =
+                        effective_init(&self.classes, base)
+                    {
+                        for call_args in find_super_init_calls(&init.body) {
+                            for (index, arg) in call_args.iter().enumerate() {
+                                // A parameter name was handled from
+                                // the instantiation site; a global
+                                // hardware object name is created
+                                // here like a constructor.
+                                if let PyExprKind::Name(arg_name) = &arg.kind {
+                                    if init.params.contains(arg_name)
+                                        || !self
+                                            .hardware_objects
+                                            .contains_key(arg_name)
+                                    {
+                                        continue;
+                                    }
+                                }
+                                let Some(base_param) =
+                                    base_init.params.get(index + 1)
+                                else {
+                                    continue;
+                                };
+                                let fields = mapped_init_fields(
+                                    &self.classes,
+                                    class_name,
+                                    &base_owner,
+                                    base_param,
+                                );
+                                if let Some(bytes) = const_string(arg) {
+                                    for field in &fields {
+                                        field_kinds.insert(
+                                            field.name.clone(),
+                                            FieldKind::List {
+                                                len: bytes.len(),
+                                                kind: ArrayKind::Str,
+                                            },
+                                        );
+                                        hardware_assigns.push(PyStmt {
+                                            kind: PyStmtKind::Assign {
+                                                name: format!(
+                                                    "{name}__{}",
+                                                    field.name
+                                                ),
+                                                expr: arg.clone(),
+                                            },
+                                            line: arg.line,
+                                            file: init.file.clone(),
+                                        });
+                                    }
+                                } else if let Some(kind) =
+                                    constructor_kind(arg).or_else(|| {
+                                        match &arg.kind {
+                                            PyExprKind::Name(object) => self
+                                                .hardware_objects
+                                                .get(object)
+                                                .copied(),
+                                            _ => None,
+                                        }
+                                    })
+                                {
+                                    for field in &fields {
+                                        field_kinds
+                                            .insert(field.name.clone(), kind);
+                                        hardware_assigns.push(PyStmt {
+                                            kind: PyStmtKind::Assign {
+                                                name: format!(
+                                                    "{name}__{}",
+                                                    field.name
+                                                ),
+                                                expr: arg.clone(),
+                                            },
+                                            line: arg.line,
+                                            file: init.file.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                current = current_class.base.clone();
+            }
+        }
+        // A parameter field of a base class that nothing fed
+        // (the subclass overrode __init__ without calling
+        // super().__init__(...) and never stores the field
+        // itself) would leave a hardware/string field with no
+        // object behind it: say so at the instantiation site.
+        for field in &class.fields {
+            if field.kind != FieldKind::Param
+                || field_kinds.contains_key(&field.name)
+            {
+                continue;
+            }
+            let mut initialized = false;
+            let mut current = Some(class_name.to_string());
+            while let Some(current_name) = current {
+                let current_class = self.classes[&current_name].clone();
+                if let Some(init) = current_class.own_method("__init__") {
+                    for item in &init.body {
+                        if let PyStmtKind::AssignAttr { obj, attr, expr } =
+                            &item.kind
+                        {
+                            let is_self = matches!(&obj.kind, PyExprKind::Name(n)
+                                if n == &init.params[0]);
+                            let is_unfed_store = field.param_owner.as_deref()
+                                == Some(current_name.as_str())
+                                && matches!(&expr.kind, PyExprKind::Name(n)
+                                    if Some(n.as_str()) == field.param.as_deref());
+                            if is_self && attr == &field.name && !is_unfed_store
+                            {
+                                initialized = true;
+                            }
+                        }
+                    }
+                }
+                current = current_class.base.clone();
+            }
+            if !initialized {
+                let owner_display = field
+                    .param_owner
+                    .as_ref()
+                    .map(|owner| self.classes[owner].display.clone())
+                    .unwrap_or_else(|| display.clone());
+                return Err(err(
+                    line,
+                    format!(
+                        "field 'self.{}' inherited from {owner_display} \
+                         is never initialized for {display}: call \
+                         super().__init__(...) in {display}.__init__ \
+                         (or store the field there)",
+                        field.name
+                    ),
+                ));
             }
         }
         for field in &class.fields {
@@ -10416,24 +11195,48 @@ impl Desugar {
                 other => other,
             });
         }
-        // Hardware fields created inside __init__ itself.
-        if let Some(init) = class.method("__init__") {
-            for item in &init.body {
-                if let PyStmtKind::AssignAttr { obj, attr, expr } = &item.kind {
-                    let is_self = matches!(&obj.kind, PyExprKind::Name(n)
-                        if n == &init.params[0]);
-                    if is_self && constructor_kind(expr).is_some() {
-                        hardware_assigns.push(PyStmt {
-                            kind: PyStmtKind::Assign {
-                                name: format!("{name}__{attr}"),
-                                expr: expr.clone(),
-                            },
-                            line: item.line,
-                            file: item.file.clone(),
-                        });
+        // Hardware fields created inside an __init__ of the
+        // chain itself (self.pin = Pin(...) in the base or the
+        // subclass): allocation happens here, so the object
+        // exists even before __init__ runs.
+        {
+            let mut current = Some(class_name.to_string());
+            while let Some(current_name) = current {
+                let current_class = self.classes[&current_name].clone();
+                if let Some(init) = current_class.own_method("__init__") {
+                    for item in &init.body {
+                        if let PyStmtKind::AssignAttr { obj, attr, expr } =
+                            &item.kind
+                        {
+                            let is_self = matches!(&obj.kind, PyExprKind::Name(n)
+                                if n == &init.params[0]);
+                            if is_self && constructor_kind(expr).is_some() {
+                                hardware_assigns.push(PyStmt {
+                                    kind: PyStmtKind::Assign {
+                                        name: format!("{name}__{attr}"),
+                                        expr: expr.clone(),
+                                    },
+                                    line: item.line,
+                                    file: item.file.clone(),
+                                });
+                            }
+                        }
                     }
                 }
+                current = current_class.base.clone();
             }
+        }
+        // One creation per field: the first source wins (an
+        // argument passed in, then a super().__init__ literal,
+        // then a constructor in the subclass, then the base).
+        {
+            let mut seen: HashSet<String> = HashSet::new();
+            hardware_assigns.retain(|assign| match &assign.kind {
+                PyStmtKind::Assign { name: target, .. } => {
+                    seen.insert(target.clone())
+                }
+                _ => true,
+            });
         }
         self.instances.insert(
             name.to_string(),
@@ -10535,6 +11338,191 @@ impl Desugar {
         Ok(out)
     }
 
+    /// `isinstance(obj, Class)` / `isinstance(obj, (A, B))`:
+    /// instances are static, so this folds to 1 or 0 at compile
+    /// time (true for the class itself and every ancestor).
+    fn desugar_isinstance(
+        &mut self,
+        args: &[PyExpr],
+        kwargs: &[(String, PyExpr)],
+        line: usize,
+        scope: &DsScope,
+    ) -> Result<PyExpr, String> {
+        if !kwargs.is_empty() || args.len() != 2 {
+            return Err(err(
+                line,
+                "isinstance takes exactly two arguments: \
+                 isinstance(obj, Class)",
+            ));
+        }
+        let Some(instance) = self.resolve_instance(&args[0], scope) else {
+            return Err(err(
+                line,
+                "isinstance needs a static instance created at the \
+                 top level: isinstance(obj, Class)",
+            ));
+        };
+        let instance_class = self.instances[&instance].class_name.clone();
+        let class_names: Vec<&PyExpr> = match &args[1].kind {
+            PyExprKind::Tuple(items) => items.iter().collect(),
+            _ => vec![&args[1]],
+        };
+        if class_names.is_empty() {
+            return Err(err(
+                line,
+                "isinstance needs a class: isinstance(obj, Class)",
+            ));
+        }
+        let mut result = 0;
+        for class_expr in class_names {
+            let PyExprKind::Name(class_name) = &class_expr.kind else {
+                return Err(err(
+                    line,
+                    "isinstance needs a class name: \
+                     isinstance(obj, Class)",
+                ));
+            };
+            if !self.classes.contains_key(class_name) {
+                let mut available: Vec<String> = self
+                    .classes
+                    .values()
+                    .map(|class| class.display.clone())
+                    .collect();
+                available.sort();
+                available.dedup();
+                return Err(err(
+                    line,
+                    format!(
+                        "isinstance: unknown class '{}'{}",
+                        base_display(class_expr),
+                        if available.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (classes here: {})", available.join(", "))
+                        }
+                    ),
+                ));
+            }
+            if class_is_a(&self.classes, &instance_class, class_name) {
+                result = 1;
+            }
+        }
+        Ok(PyExpr {
+            kind: PyExprKind::Int(result),
+            line,
+        })
+    }
+
+    /// `super().method(args)` / `super().__init__(args)` inside
+    /// a method: call the base class version for this instance,
+    /// even when the subclass overrides it. Consumed
+    /// `__init__` arguments (hardware/string fields created at
+    /// the instantiation site) are dropped, like at the
+    /// instantiation site itself.
+    fn desugar_super_call(
+        &mut self,
+        method: &str,
+        args: &[PyExpr],
+        kwargs: &[(String, PyExpr)],
+        line: usize,
+        scope: &DsScope,
+    ) -> Result<PyExpr, String> {
+        if !kwargs.is_empty() {
+            return Err(err(
+                line,
+                "keyword arguments are not supported in method \
+                 calls; pass them in order",
+            ));
+        }
+        let (Some(instance), Some(owner)) =
+            (&scope.self_instance, &scope.self_class)
+        else {
+            return Err(err(
+                line,
+                "super() is only available inside a method of a \
+                 subclass: super().__init__(...) / \
+                 super().method(...)",
+            ));
+        };
+        let instance = instance.clone();
+        let owner = owner.clone();
+        let Some(base) = self.classes[&owner].base.clone() else {
+            return Err(err(
+                line,
+                format!(
+                    "super() in class {}: it has no base class to \
+                     call",
+                    self.classes[&owner].display
+                ),
+            ));
+        };
+        let expected = self.classes[&base]
+            .method(method)
+            .map(|info| info.params.len() - 1);
+        let function_name =
+            self.ensure_method_from(&instance, &base, method, line, &current_file_string())?;
+        if let Some(expected) = expected {
+            if expected != args.len() {
+                return Err(err(
+                    line,
+                    format!(
+                        "method '{method}' expects {expected} \
+                         argument(s), got {}",
+                        args.len()
+                    ),
+                ));
+            }
+        }
+        // Drop consumed __init__ arguments: the hardware/string
+        // object was already created at the instantiation site.
+        let mut kept_args: Vec<PyExpr> = Vec::new();
+        if method == "__init__" {
+            if let Some((init_owner, init)) =
+                effective_init(&self.classes, &base)
+            {
+                let instance_class =
+                    self.instances[&instance].class_name.clone();
+                let instance_info = self.instances[&instance].clone();
+                for (index, arg) in args.iter().enumerate() {
+                    let consumed = init
+                        .params
+                        .get(index + 1)
+                        .map(|param| {
+                            self.init_param_consumed(
+                                &instance_class,
+                                &init_owner,
+                                param,
+                                &instance_info,
+                            )
+                        })
+                        .unwrap_or(false);
+                    if !consumed {
+                        kept_args.push(self.desugar_expr(arg, scope)?);
+                    }
+                }
+            } else {
+                for arg in args {
+                    kept_args.push(self.desugar_expr(arg, scope)?);
+                }
+            }
+        } else {
+            for arg in args {
+                kept_args.push(self.desugar_expr(arg, scope)?);
+            }
+        }
+        Ok(PyExpr {
+            kind: PyExprKind::Call {
+                func: Box::new(PyExpr {
+                    kind: PyExprKind::Name(function_name),
+                    line,
+                }),
+                args: kept_args,
+                kwargs: Vec::new(),
+            },
+            line,
+        })
+    }
+
     fn desugar_expr(
         &mut self,
         expr: &PyExpr,
@@ -10543,6 +11531,19 @@ impl Desugar {
         let line = expr.line;
         match &expr.kind {
             PyExprKind::Name(name) => {
+                if name == "super" || name == "isinstance" {
+                    return Err(err(
+                        line,
+                        format!(
+                            "'{name}' needs a call: {}",
+                            if name == "super" {
+                                "super().__init__(...) / super().method(...)"
+                            } else {
+                                "isinstance(obj, Class)"
+                            }
+                        ),
+                    ));
+                }
                 if scope.self_name.as_deref() == Some(name.as_str()) {
                     return Err(err(
                         line,
@@ -10576,6 +11577,18 @@ impl Desugar {
                 Ok(expr.clone())
             }
             PyExprKind::Attr(obj, attr) => {
+                if let PyExprKind::Call { func: inner, .. } = &obj.kind {
+                    if matches!(&inner.kind, PyExprKind::Name(name) if name == "super")
+                    {
+                        return Err(err(
+                            line,
+                            format!(
+                                "super().{attr} needs a call: \\
+                                 super().{attr}(...)"
+                            ),
+                        ));
+                    }
+                }
                 // self.pin / obj.pin as a base for a method call
                 // is handled in the Call arm; here it is a field
                 // read.
@@ -10626,6 +11639,43 @@ impl Desugar {
                 })
             }
             PyExprKind::Call { func, args, kwargs } => {
+                // isinstance(obj, Class): folds at compile time.
+                if matches!(&func.kind, PyExprKind::Name(name) if name == "isinstance")
+                {
+                    return self.desugar_isinstance(args, kwargs, line, scope);
+                }
+                // super().method(...) / super().__init__(...)
+                if let PyExprKind::Attr(obj, method) = &func.kind {
+                    if let PyExprKind::Call {
+                        func: inner,
+                        args: inner_args,
+                        kwargs: inner_kwargs,
+                    } = &obj.kind
+                    {
+                        if matches!(&inner.kind, PyExprKind::Name(name) if name == "super")
+                        {
+                            if !inner_args.is_empty() || !inner_kwargs.is_empty()
+                            {
+                                return Err(err(
+                                    line,
+                                    "super() takes no arguments here: \\
+                                     super().__init__(...) / \\
+                                     super().method(...)",
+                                ));
+                            }
+                            return self.desugar_super_call(
+                                method, args, kwargs, line, scope,
+                            );
+                        }
+                    }
+                }
+                if matches!(&func.kind, PyExprKind::Name(name) if name == "super") {
+                    return Err(err(
+                        line,
+                        "super() needs a method call: \\
+                         super().__init__(...) / super().method(...)",
+                    ));
+                }
                 if let PyExprKind::Attr(obj, method) = &func.kind {
                     // obj.method(...) / self.method(...)
                     if let Some(instance) = self.resolve_instance(obj, scope) {
@@ -10888,29 +11938,42 @@ fn desugar_classes(stmts: Vec<PyStmt>) -> Result<Vec<PyStmt>, String> {
         let Some(class) = desugar.classes.get(class_name).cloned() else {
             continue;
         };
-        let init_params: Vec<String> = match class.method("__init__") {
-            Some(init) => init.params[1..].to_vec(),
-            None => Vec::new(),
-        };
+        let init = effective_init(&desugar.classes, class_name);
+        let (init_owner, init_params): (Option<String>, Vec<String>) =
+            match &init {
+                Some((owner, init)) => {
+                    (Some(owner.clone()), init.params[1..].to_vec())
+                }
+                None => (None, Vec::new()),
+            };
         let mut field_kinds: HashMap<String, FieldKind> = HashMap::new();
         for (index, param) in init_params.iter().enumerate() {
             let Some(arg) = args.get(index) else { break };
-            let Some(field) = class
-                .fields
-                .iter()
-                .find(|field| field.param.as_deref() == Some(param.as_str()))
-            else {
-                continue;
-            };
-            let kind = constructor_kind(arg)
-                .or_else(|| match &arg.kind {
+            let Some(owner) = &init_owner else { continue };
+            let fields =
+                mapped_init_fields(&desugar.classes, class_name, owner, param);
+            let kind = if let Some(bytes) = const_string(arg) {
+                FieldKind::List {
+                    len: bytes.len(),
+                    kind: ArrayKind::Str,
+                }
+            } else if let Some(kind) = constructor_kind(arg).or_else(|| {
+                match &arg.kind {
                     PyExprKind::Name(object) => {
                         desugar.hardware_objects.get(object).copied()
                     }
                     _ => None,
-                })
-                .unwrap_or(FieldKind::U8);
-            field_kinds.insert(field.name.clone(), kind);
+                }
+            }) {
+                kind
+            } else if expr_is_u16_shape(arg) {
+                FieldKind::U16
+            } else {
+                FieldKind::U8
+            };
+            for field in fields {
+                field_kinds.insert(field.name.clone(), kind);
+            }
         }
         for field in &class.fields {
             field_kinds.entry(field.name.clone()).or_insert(match field.kind {

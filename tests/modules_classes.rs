@@ -278,8 +278,9 @@ fn classes_example_compiles() {
 
 #[test]
 fn class_errors_are_clear() {
-    // Inheritance and nested classes.
-    assert!(err("class Led(Other):\n    pass\n").contains("inheritance"));
+    // Unknown base class and nested classes (inheritance
+    // itself is covered in tests/inheritance.rs).
+    assert!(err("class Led(Other):\n    pass\n").contains("unknown base"));
     let e = err("class A:\n    class B:\n        pass\n");
     assert!(e.contains("nested"), "{e}");
     // Class attributes.

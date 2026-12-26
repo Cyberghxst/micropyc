@@ -764,15 +764,34 @@ while True:
   (`same = red` is the same object).
 - Classes can also live in a library and be imported:
   `from things import Led`.
-- Limits, all with clear errors: no inheritance
-  (`class Led(Other)` is not allowed), no nested classes, no class
-  attributes (fields go in `__init__`), no objects as parameters or
-  return values, and instances are created only at the top level.
-  Each `u8` field of each instance takes one of the 64 bank-0 bytes
-  (a `u16` field, two): if they do not fit, the error says so.
+- **Single inheritance**: `class Led(Device):` inherits the base
+  fields and methods, can add fields in its own `__init__` and
+  override methods (the override wins). Call the base constructor
+  with `super().__init__(...)` to initialize the inherited fields
+  (a hardware or string argument reaches the base field even
+  under another parameter name), and any base method with
+  `super().method(...)`. Dispatch is static per instance: a base
+  method calling `self.alarm()` reaches the subclass override for
+  that instance, while `super().alarm()` reaches the base version.
+  A subclass without `__init__` inherits the base constructor.
+  The base can live in the same file or in a library
+  (`from things import Device`, `class Led(things.Device):`).
+  `isinstance(obj, Class)` folds to 1 or 0 at compile time (true
+  for the class and every ancestor; a tuple of classes works too).
+- Limits, all with clear errors: no multiple inheritance, no
+  inheritance cycles, no inheriting from the built-ins
+  (`class Led(Pin)`; hold the Pin in a field instead), no nested
+  classes, no class attributes (fields go in `__init__`), no
+  objects as parameters or return values, and instances are
+  created only at the top level. Each `u8` field of each instance
+  takes one of the 64 bank-0 bytes (a `u16` field, two): if they
+  do not fit, the error says so.
 
-Example in `examples/classes.py` (`Led` and `Counter` classes, two
-independent Led instances, 132 words), also in the IDE selector.
+Examples in `examples/classes.py` (`Led` and `Counter` classes, two
+independent Led instances, 132 words) and
+`examples/inheritance.py` (`Device` → `Led`/`Buzzer` sharing
+pin/state, overriding `alarm()`/`toggle()`, `super()` and
+`isinstance`, 150 words), also in the IDE selector.
 
 ### Fixed-size lists and tuples
 
@@ -1010,6 +1029,9 @@ character, 215 words), also in the IDE selector.
   goes straight to `duty_u8` (103 words).
 - `examples/classes.py` — `Led` (Pin field) and `Counter` classes,
   two independent instances (132 words).
+- `examples/inheritance.py` — single inheritance: `Device` with
+  pin/state, `Led` and `Buzzer` subclasses overriding
+  `alarm()`/`toggle()`, `super()` and `isinstance` (150 words).
 - `examples/lists.py` — a 4-LED sequence from a list of patterns
   with `range(len(patterns))` and a variable index (93 words).
 - `examples/strings.py` — fixed-size strings: a simulated
@@ -1054,8 +1076,8 @@ no CDN):
   `#` comments, numbers and `RB0`–`RD7` pins. `Tab` inserts 4
   spaces.
 - An example selector: blink, button, counter, sequence, for,
-  functions, search, sensor, motor, classes, lists, strings, u16
-  and uart, all `.py`. On open it starts with `blink.py`. Examples are
+  functions, search, sensor, motor, classes, inheritance, lists,
+  strings, u16, uart and operators, all `.py`. On open it starts with `blink.py`. Examples are
   read-only starting points: when loaded, the file shows as
   "blink.py (example)" and **Save** asks you for a name, to save your
   copy without touching the example.
@@ -1135,9 +1157,10 @@ a time, which is plenty for a single local user.
   compile time (9600/19200 at 4 MHz), no `readline()`, no f-strings.
   It is
   a subset of Python shaped like MicroPython that compiles to
-  `.hex`. Classes are static templates: no inheritance, no dynamic
-  objects or objects as parameters/return, instances only at the
-  top level. Lists/tuples/strings are fixed-size (no `append` or
+  `.hex`. Classes are static templates with single inheritance
+  (no multiple inheritance, no inheriting from `Pin`/`ADC`/`PWM`/
+  `UART`), no dynamic objects or objects as parameters/return,
+  instances only at the top level. Lists/tuples/strings are fixed-size (no `append` or
   growing `+=`), are not passed as parameters or returned, and a
   variable index is not checked at runtime. Strings have no runtime
   methods or f-strings; `upper`/`lower` only fold on literals.
