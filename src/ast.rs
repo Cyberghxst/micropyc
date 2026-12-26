@@ -184,6 +184,15 @@ pub enum Expr {
     /// and an overrun (OERR) is cleared by toggling CREN, so
     /// a noisy line cannot wedge the receiver forever.
     UartReadChar,
+    /// Internal conditional value built by the frontend for
+    /// padded f-string digits: evaluate `then` when `cond`
+    /// holds, otherwise `els`; the result stays in W. This is
+    /// not source-level ternary syntax.
+    Select {
+        cond: Box<Cond>,
+        then: Box<Expr>,
+        els: Box<Expr>,
+    },
 }
 
 /// One argument of a user-function call: u8 parameters take a

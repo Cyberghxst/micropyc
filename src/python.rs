@@ -80,12 +80,23 @@ fn set_current_file(file: &str) {
 // Lexer
 // ---------------------------------------------------------------------------
 
+/// One piece of an f-string literal as lexed: literal text
+/// (escapes already resolved, `{{`/`}}` folded) or an
+/// interpolation whose expression source and format spec the
+/// parser turns into a real expression.
+#[derive(Debug, Clone, PartialEq)]
+enum FStrPart {
+    Lit(String),
+    Expr { source: String, spec: Option<String> },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Ident(String),
     Int(i64),
     Float(f64),
     Str(String),
+    FStr(Vec<FStrPart>),
     /// Operators and punctuation: `(`, `==`, `+=`, `//`, ...
     Op(&'static str),
     Newline,
@@ -208,6 +219,207 @@ fn lex(source: &str) -> Result<Vec<Spanned>, String> {
     Ok(tokens)
 }
 
+/// One escape sequence: `chars[i]` is the character after the
+/// backslash. Returns the decoded character and the index just
+/// past the escape.
+fn lex_escape(chars: &[char], i: usize, line: usize) -> Result<(char, usize), String> {
+    match chars.get(i) {
+        None => Err(err(line, "unterminated string")),
+        Some('n') => Ok(('\n', i + 1)),
+        Some('t') => Ok(('\t', i + 1)),
+        Some('r') => Ok(('\r', i + 1)),
+        Some('0') => Ok(('\0', i + 1)),
+        Some('\\') => Ok(('\\', i + 1)),
+        Some('\'') => Ok(('\'', i + 1)),
+        Some('"') => Ok(('"', i + 1)),
+        Some('x') => {
+            // \xNN: one raw byte, exactly two hex digits.
+            let hex: String = chars.iter().skip(i + 1).take(2).collect();
+            let byte = u8::from_str_radix(&hex, 16)
+                .ok()
+                .filter(|_| hex.len() == 2)
+                .ok_or_else(|| {
+                    err(
+                        line,
+                        "invalid \\x escape: write two hex digits, e.g. \\x41",
+                    )
+                })?;
+            Ok((byte as char, i + 3))
+        }
+        Some(&other) => Err(err(
+            line,
+            format!(
+                "unknown escape '\\{other}' in string; supported: \
+                 \\n \\t \\r \\0 \\\\ \\' \\\" \\xNN"
+            ),
+        )),
+    }
+}
+
+/// Lex an f-string body: `chars[i]` is the opening quote.
+/// Literal pieces get the usual escapes plus `{{` / `}}` for
+/// literal braces; `{expr}` and `{expr:spec}` interpolations
+/// keep their source for the parser. Braces and brackets nest
+/// inside an interpolation, and a quoted string inside one may
+/// use either quote character.
+fn lex_fstring(
+    chars: &[char],
+    start: usize,
+    line: usize,
+) -> Result<(Tok, usize), String> {
+    let quote = chars[start];
+    if chars.get(start + 1) == Some(&quote)
+        && chars.get(start + 2) == Some(&quote)
+    {
+        return Err(err(
+            line,
+            "triple-quoted f-strings are not supported; use a \
+             one-line f-string with \\n escapes",
+        ));
+    }
+    let mut i = start + 1;
+    let mut parts: Vec<FStrPart> = Vec::new();
+    let mut literal = String::new();
+    loop {
+        match chars.get(i) {
+            None => return Err(err(line, "unterminated f-string")),
+            Some(&ch) if ch == quote => {
+                i += 1;
+                break;
+            }
+            Some('\\') => {
+                let (decoded, next) = lex_escape(chars, i + 1, line)?;
+                literal.push(decoded);
+                i = next;
+            }
+            Some('{') if chars.get(i + 1) == Some(&'{') => {
+                literal.push('{');
+                i += 2;
+            }
+            Some('}') if chars.get(i + 1) == Some(&'}') => {
+                literal.push('}');
+                i += 2;
+            }
+            Some('}') => {
+                return Err(err(
+                    line,
+                    "single '}' in f-string; write '}}' for a \
+                     literal brace",
+                ));
+            }
+            Some('{') => {
+                if !literal.is_empty() {
+                    parts.push(FStrPart::Lit(std::mem::take(&mut literal)));
+                }
+                i += 1; // past '{'
+                let mut source = String::new();
+                let mut spec: Option<String> = None;
+                // Nesting inside the interpolation: brackets and
+                // braces nest, a ':' at depth 0 starts the
+                // format spec, '}' at depth 0 ends it.
+                let mut depth = 0usize;
+                let mut inner_quote: Option<char> = None;
+                loop {
+                    match chars.get(i) {
+                        None => {
+                            return Err(err(
+                                line,
+                                "unterminated f-string interpolation: \
+                                 missing '}'",
+                            ));
+                        }
+                        Some(&ch) => {
+                            if let Some(open) = inner_quote {
+                                if ch == '\\' {
+                                    source.push(ch);
+                                    if let Some(&next) = chars.get(i + 1) {
+                                        source.push(next);
+                                        i += 2;
+                                    } else {
+                                        i += 1;
+                                    }
+                                    continue;
+                                }
+                                if ch == open {
+                                    inner_quote = None;
+                                }
+                                source.push(ch);
+                                i += 1;
+                                continue;
+                            }
+                            match ch {
+                                '"' | '\'' => {
+                                    inner_quote = Some(ch);
+                                    source.push(ch);
+                                    i += 1;
+                                }
+                                '(' | '[' | '{' => {
+                                    depth += 1;
+                                    source.push(ch);
+                                    i += 1;
+                                }
+                                ')' | ']' => {
+                                    depth = depth.saturating_sub(1);
+                                    source.push(ch);
+                                    i += 1;
+                                }
+                                '}' if depth == 0 => {
+                                    i += 1;
+                                    break;
+                                }
+                                '}' => {
+                                    depth -= 1;
+                                    source.push(ch);
+                                    i += 1;
+                                }
+                                ':' if depth == 0 && spec.is_none() => {
+                                    spec = Some(String::new());
+                                    i += 1;
+                                }
+                                '!' if depth == 0
+                                    && spec.is_none()
+                                    && chars.get(i + 1) != Some(&'=') =>
+                                {
+                                    return Err(err(
+                                        line,
+                                        "f-string conversions (!r, !s, \
+                                         !a) are not supported; format \
+                                         the value directly: {x} / \
+                                         {x:03d}",
+                                    ));
+                                }
+                                _ => {
+                                    match &mut spec {
+                                        Some(spec) => spec.push(ch),
+                                        None => source.push(ch),
+                                    }
+                                    i += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if source.trim().is_empty() {
+                    return Err(err(
+                        line,
+                        "empty f-string interpolation '{}'; write \
+                         the value: {x}",
+                    ));
+                }
+                parts.push(FStrPart::Expr { source, spec });
+            }
+            Some(&ch) => {
+                literal.push(ch);
+                i += 1;
+            }
+        }
+    }
+    if !literal.is_empty() || parts.is_empty() {
+        parts.push(FStrPart::Lit(literal));
+    }
+    Ok((Tok::FStr(parts), i))
+}
+
 /// Tokenize one physical line (comment stripped, strings honoured),
 /// updating the bracket stack. Newline/indent tokens are the
 /// caller's job.
@@ -327,29 +539,26 @@ fn tokenize_line(
                     i += 1;
                 }
                 let word: String = chars[start..i].iter().collect();
-                // String prefixes glued to a quote: f"..." would
-                // need runtime formatting, and
-                // b"..." / r"..." have no meaning here. Catch them
-                // with a clear error instead of a parse error.
+                // String prefixes glued to a quote: f"..." is an
+                // f-string; b"..." / r"..." have no meaning here
+                // and get a clear error instead of a parse error.
                 if word.len() <= 2
                     && word.chars().all(|ch| "fFbBrR".contains(ch))
                     && matches!(chars.get(i), Some('"' | '\''))
                 {
-                    let lower = word.to_ascii_lowercase();
+                    if word.eq_ignore_ascii_case("f") {
+                        let (tok, next) = lex_fstring(&chars, i, line)?;
+                        push(tokens, tok);
+                        i = next;
+                        continue;
+                    }
                     return Err(err(
                         line,
-                        if lower.contains('f') {
-                            "f-strings are not supported; print the \
-                             pieces instead: print(\"value:\", x), or \
-                             build the string with concatenation: \
-                             message = \"value=\" + chr(x)"
-                                .to_string()
-                        } else {
-                            format!(
-                                "string prefix '{word}' is not supported; \
-                                 write a plain string: \"hello\""
-                            )
-                        },
+                        format!(
+                            "string prefix '{word}' is not supported; \
+                             write a plain string \"hello\" or an \
+                             f-string f\"value: {{x}}\""
+                        ),
                     ));
                 }
                 push(tokens, Tok::Ident(word));
@@ -439,6 +648,7 @@ fn tokenize_line(
                     '<' => "<",
                     '>' => ">",
                     ';' => ";",
+                    '@' => "@",
                     _ => {
                         return Err(err(line, format!("unexpected character '{c}'")));
                     }
@@ -542,6 +752,113 @@ struct PyExpr {
     line: usize,
 }
 
+/// How one f-string interpolation is formatted: `{x}`,
+/// `{x:03d}`, `{x:3d}`, `{x:x}`, `{x:04X}`, `{x:08b}`.
+/// The width is a minimum, like Python: a wider value simply
+/// takes more room when printing, and the fixed-size string
+/// an f-string assignment builds reserves the larger of the
+/// width and the widest value the type can hold.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FmtSpec {
+    width: Option<usize>,
+    zero_pad: bool,
+    kind: FmtKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FmtKind {
+    Dec,
+    Hex,
+    HexUpper,
+    Bin,
+}
+
+impl FmtSpec {
+    fn plain() -> Self {
+        FmtSpec { width: None, zero_pad: false, kind: FmtKind::Dec }
+    }
+
+    /// Widest rendering of a value of the given width
+    /// (3/5 decimal digits, 2/4 hex, 8/16 binary).
+    fn max_digits(&self, is16: bool) -> usize {
+        match (self.kind, is16) {
+            (FmtKind::Dec, false) => 3,
+            (FmtKind::Dec, true) => 5,
+            (FmtKind::Hex | FmtKind::HexUpper, false) => 2,
+            (FmtKind::Hex | FmtKind::HexUpper, true) => 4,
+            (FmtKind::Bin, false) => 8,
+            (FmtKind::Bin, true) => 16,
+        }
+    }
+
+    fn max_len(&self, is16: bool) -> usize {
+        self.max_digits(is16).max(self.width.unwrap_or(0))
+    }
+
+    fn base(&self) -> u32 {
+        match self.kind {
+            FmtKind::Dec => 10,
+            FmtKind::Hex | FmtKind::HexUpper => 16,
+            FmtKind::Bin => 2,
+        }
+    }
+
+    fn pad_byte(&self) -> u8 {
+        if self.zero_pad { b'0' } else { b' ' }
+    }
+
+    fn is_plain(&self) -> bool {
+        self.width.is_none() && !self.zero_pad && self.kind == FmtKind::Dec
+    }
+
+    /// Exact Python rendering of a constant (minimum digits,
+    /// padded only up to the requested width).
+    fn format_exact(&self, value: u32) -> Vec<u8> {
+        let text = match self.kind {
+            FmtKind::Dec => format!("{value}"),
+            FmtKind::Hex => format!("{value:x}"),
+            FmtKind::HexUpper => format!("{value:X}"),
+            FmtKind::Bin => format!("{value:b}"),
+        };
+        let width = self.width.unwrap_or(0);
+        let mut out = Vec::new();
+        for _ in text.len()..width {
+            out.push(self.pad_byte());
+        }
+        out.extend(text.bytes());
+        out
+    }
+
+    /// Fixed-size rendering: padded to the widest value the
+    /// type can hold, so the length is known at compile time.
+    fn format_fixed(&self, value: u32, is16: bool) -> Vec<u8> {
+        let mut out = self.format_exact(value);
+        let target = self.max_len(is16);
+        while out.len() < target {
+            out.insert(0, self.pad_byte());
+        }
+        out
+    }
+}
+
+/// One piece of a parsed f-string.
+#[derive(Debug, Clone)]
+enum FPart {
+    Lit(String),
+    Expr(Box<PyExpr>, FmtSpec),
+}
+
+/// A decorator on a `def` inside a class: the only two that
+/// exist here. Anything else is a parse error naming what is
+/// supported.
+#[derive(Debug, Clone, PartialEq)]
+enum Decorator {
+    /// `@property` — the getter.
+    Property,
+    /// `@name.setter` — the setter for property `name`.
+    Setter(String),
+}
+
 #[derive(Debug, Clone)]
 enum PyExprKind {
     Int(i64),
@@ -549,6 +866,20 @@ enum PyExprKind {
     Bool(bool),
     NoneLit,
     Str(String),
+    /// `f"value: {x:03d}"` — literal pieces and formatted
+    /// interpolations. In print/write it streams piece by
+    /// piece; assigned, it builds a fixed-size string padded
+    /// to the widest rendering (see the strings section).
+    FString(Vec<FPart>),
+    /// Internal only (never parsed): `then` when `cond` holds,
+    /// else `els`. Builds the padded digits of an f-string
+    /// assigned to a fixed-size string. The ternary syntax
+    /// itself stays unsupported in source.
+    Select {
+        cond: Box<PyExpr>,
+        then: Box<PyExpr>,
+        els: Box<PyExpr>,
+    },
     Name(String),
     Bin(Box<PyExpr>, PyBinOp, Box<PyExpr>),
     Neg(Box<PyExpr>),
@@ -619,11 +950,21 @@ enum PyStmtKind {
     Def {
         name: String,
         params: Vec<String>,
-        /// Per-parameter width annotation (`x: u16` = true).
+        /// Per-parameter width annotation (`x: u16` = true). A
+        /// default past 255 (`wait=1000`) also makes it u16.
         param16: Vec<bool>,
+        /// Per-parameter default value, when written
+        /// (`def blink(times=3, wait=200):`). Defaults are
+        /// constants (a number, True/False, or a string for an
+        /// `__init__` field); call sites fill them in.
+        defaults: Vec<Option<PyExpr>>,
         /// Return annotation (`-> u16`); a u16 return value is
         /// also inferred during translation when unannotated.
         return16: bool,
+        /// `@property` / `@name.setter` lines above the def.
+        /// Only meaningful inside a class; anywhere else they
+        /// are an error during translation.
+        decorators: Vec<Decorator>,
         body: Vec<PyStmt>,
     },
     /// `class Name:` / `class Name(Base):` with only `def`
@@ -681,6 +1022,7 @@ impl Parser {
             Tok::Int(value) => format!("number {value}"),
             Tok::Float(value) => format!("number {value}"),
             Tok::Str(_) => "a string".to_string(),
+            Tok::FStr(_) => "an f-string".to_string(),
             Tok::Op(op) => format!("'{op}'"),
             Tok::Newline => "end of line".to_string(),
             Tok::Indent => "an indented block".to_string(),
@@ -815,12 +1157,62 @@ impl Parser {
     /// One statement; `;`-separated simple statements expand to many.
     fn parse_stmt(&mut self) -> Result<Vec<PyStmt>, String> {
         let line = self.line();
+        if self.peek() == &Tok::Op("@") {
+            // Decorator lines above a def: only @property and
+            // @name.setter exist here, and only inside a class
+            // (checked when classes are collected; a decorated
+            // top-level def errors during translation).
+            let mut decorators = Vec::new();
+            while self.peek() == &Tok::Op("@") {
+                let deco_line = self.line();
+                self.bump(); // @
+                let name = self.expect_name("a decorator name")?;
+                if self.accept_op(".") {
+                    let attr = self.expect_name("a decorator attribute")?;
+                    if attr == "setter" {
+                        decorators.push(Decorator::Setter(name));
+                    } else {
+                        return Err(err(
+                            deco_line,
+                            format!(
+                                "decorator '@{name}.{attr}' is not \
+                                 supported; the only decorators here \
+                                 are @property and @name.setter, on \
+                                 methods inside a class"
+                            ),
+                        ));
+                    }
+                } else if name == "property" {
+                    decorators.push(Decorator::Property);
+                } else {
+                    return Err(err(
+                        deco_line,
+                        format!(
+                            "decorator '@{name}' is not supported; \
+                             the only decorators here are @property \
+                             and @name.setter, on methods inside a \
+                             class (no @staticmethod/@classmethod: \
+                             methods always take self)"
+                        ),
+                    ));
+                }
+                self.expect_newline()?;
+            }
+            if self.peek() != &Tok::Ident("def".to_string()) {
+                return Err(err(
+                    line,
+                    "a decorator must be followed by a def method \
+                     inside a class: @property / def percent(self):",
+                ));
+            }
+            return Ok(vec![self.parse_def(decorators)?]);
+        }
         if let Tok::Ident(word) = self.peek().clone() {
             match word.as_str() {
                 "if" => return Ok(vec![self.parse_if()?]),
                 "while" => return Ok(vec![self.parse_while()?]),
                 "for" => return Ok(vec![self.parse_for()?]),
-                "def" => return Ok(vec![self.parse_def()?]),
+                "def" => return Ok(vec![self.parse_def(Vec::new())?]),
                 "class" => return Ok(vec![self.parse_class()?]),
                 "elif" | "else" => {
                     return Err(err(line, format!("'{word}' without a matching 'if'")));
@@ -901,30 +1293,76 @@ impl Parser {
         Ok(PyStmt { kind: PyStmtKind::For { var, iter, body }, line, file: self.file.clone() })
     }
 
-    fn parse_def(&mut self) -> Result<PyStmt, String> {
+    fn parse_def(
+        &mut self,
+        decorators: Vec<Decorator>,
+    ) -> Result<PyStmt, String> {
         let line = self.line();
         self.bump(); // def
         let name = self.expect_name("a function name")?;
         self.expect_op("(")?;
         let mut params = Vec::new();
         let mut param16 = Vec::new();
+        let mut defaults: Vec<Option<PyExpr>> = Vec::new();
+        let mut seen_default: Option<String> = None;
         if self.peek() != &Tok::Op(")") {
             loop {
-                if self.peek() == &Tok::Op("*") {
-                    return Err(err(line, "*args/**kwargs are not supported"));
+                if self.peek() == &Tok::Op("*") || self.peek() == &Tok::Op("**") {
+                    return Err(err(
+                        line,
+                        "*args/**kwargs are not supported; name every \
+                         parameter, with a default when it is \
+                         optional: def blink(times=3, wait=200):",
+                    ));
                 }
                 let param = self.expect_name("a parameter name")?;
                 // Optional width annotation: def f(x: u16):
-                let mut is16 = false;
+                let mut annotated: Option<bool> = None;
                 if self.accept_op(":") {
-                    is16 = self.parse_width_annotation(line)?;
+                    annotated = Some(self.parse_width_annotation(line)?);
                 }
-                if self.peek() == &Tok::Op("=") {
+                // Optional default value: def f(wait=200):
+                // Constants only, so the call site can fill the
+                // argument in without running code at def time.
+                let mut default = None;
+                if self.accept_op("=") {
+                    let value = self.parse_expr()?;
+                    validate_default(&name, &param, &value)?;
+                    seen_default = Some(param.clone());
+                    default = Some(value);
+                } else if let Some(with_default) = &seen_default {
                     return Err(err(
                         line,
-                        "default parameter values are not supported",
+                        format!(
+                            "parameter '{param}' has no default but \
+                             follows '{with_default}', which has one; \
+                             parameters with defaults go last: \
+                             def {name}({param}, {with_default}=...):"
+                        ),
                     ));
                 }
+                // A default past 255 makes the parameter u16,
+                // like assigning a big literal declares a u16.
+                let default16 = default
+                    .as_ref()
+                    .and_then(const_eval)
+                    .is_some_and(|value| value > 255);
+                let is16 = match annotated {
+                    Some(true) => true,
+                    Some(false) if default16 => {
+                        return Err(err(
+                            line,
+                            format!(
+                                "parameter '{param}' is annotated u8 \
+                                 but its default does not fit in u8 \
+                                 (0..=255); annotate it u16 or use a \
+                                 smaller default"
+                            ),
+                        ));
+                    }
+                    Some(false) => false,
+                    None => default16,
+                };
                 if params.contains(&param) {
                     return Err(err(
                         line,
@@ -933,6 +1371,7 @@ impl Parser {
                 }
                 params.push(param);
                 param16.push(is16);
+                defaults.push(default);
                 if !self.accept_op(",") {
                     break;
                 }
@@ -950,7 +1389,15 @@ impl Parser {
         self.expect_op(":")?;
         let body = self.parse_suite(line)?;
         Ok(PyStmt {
-            kind: PyStmtKind::Def { name, params, param16, return16, body },
+            kind: PyStmtKind::Def {
+                name,
+                params,
+                param16,
+                defaults,
+                return16,
+                decorators,
+                body,
+            },
             line,
             file: self.file.clone(),
         })
@@ -1481,6 +1928,12 @@ impl Parser {
 
     fn parse_bitor(&mut self) -> Result<PyExpr, String> {
         let mut left = self.parse_bitxor()?;
+        if self.peek() == &Tok::Op("@") {
+            return Err(err(
+                self.line(),
+                "'@' is only for decorators (@property) here;                  matrix multiplication is not supported",
+            ));
+        }
         while self.peek() == &Tok::Op("|") {
             let line = self.line();
             self.bump();
@@ -1675,8 +2128,17 @@ impl Parser {
                 let mut kwargs: Vec<(String, PyExpr)> = Vec::new();
                 if self.peek() != &Tok::Op(")") {
                     loop {
+                        if self.peek() == &Tok::Op("**") {
+                            return Err(err(
+                                line,
+                                "**kwargs in calls are not supported;                                  pass keyword arguments by name:                                  blink(times=3, wait=200)",
+                            ));
+                        }
                         if self.peek() == &Tok::Op("*") {
-                            return Err(err(line, "*args in calls are not supported"));
+                            return Err(err(
+                                line,
+                                "*args in calls are not supported;                                  pass arguments by position or name:                                  blink(3, wait=200)",
+                            ));
                         }
                         // Keyword argument: name = value. Parsed
                         // generically; translation only accepts
@@ -1743,12 +2205,33 @@ impl Parser {
             Tok::Float(value) => PyExprKind::Float(value),
             Tok::Str(mut value) => {
                 // Adjacent literals concatenate, like Python:
-                // "he" "llo" is "hello".
-                while let Tok::Str(next) = self.peek().clone() {
-                    self.bump();
-                    value.push_str(&next);
+                // "he" "llo" is "hello", and "value: " f"{x}"
+                // is one f-string.
+                loop {
+                    match self.peek().clone() {
+                        Tok::Str(next) => {
+                            self.bump();
+                            value.push_str(&next);
+                        }
+                        Tok::FStr(parts) => {
+                            self.bump();
+                            let mut all = vec![FPart::Lit(value)];
+                            all.extend(self.parse_fstring_parts(parts, line)?);
+                            return Ok(PyExpr {
+                                kind: PyExprKind::FString(
+                                    self.adjacent_fstring_tail(all, line)?,
+                                ),
+                                line,
+                            });
+                        }
+                        _ => break,
+                    }
                 }
                 PyExprKind::Str(value)
+            }
+            Tok::FStr(parts) => {
+                let all = self.parse_fstring_parts(parts, line)?;
+                PyExprKind::FString(self.adjacent_fstring_tail(all, line)?)
             }
             Tok::Ident(name) => match name.as_str() {
                 "True" => PyExprKind::Bool(true),
@@ -1812,6 +2295,204 @@ impl Parser {
         };
         Ok(PyExpr { kind, line })
     }
+
+    /// Adjacent string/f-string literals after an f-string
+    /// concatenate into it: f"{x}" " units".
+    fn adjacent_fstring_tail(
+        &mut self,
+        mut parts: Vec<FPart>,
+        line: usize,
+    ) -> Result<Vec<FPart>, String> {
+        loop {
+            match self.peek().clone() {
+                Tok::Str(next) => {
+                    self.bump();
+                    parts.push(FPart::Lit(next));
+                }
+                Tok::FStr(more) => {
+                    self.bump();
+                    parts.extend(self.parse_fstring_parts(more, line)?);
+                }
+                _ => break,
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Turn lexed f-string pieces into parsed parts: each
+    /// interpolation source is parsed as an expression of its
+    /// own, and its format spec is validated.
+    fn parse_fstring_parts(
+        &mut self,
+        parts: Vec<FStrPart>,
+        line: usize,
+    ) -> Result<Vec<FPart>, String> {
+        let mut out = Vec::new();
+        for part in parts {
+            match part {
+                FStrPart::Lit(text) => out.push(FPart::Lit(text)),
+                FStrPart::Expr { source, spec } => {
+                    // The debug form f"{x=}" prints the source
+                    // text and an equals sign before the value.
+                    let trimmed = source.trim_end();
+                    let (expr_source, label) =
+                        if trimmed.ends_with('=')
+                            && !trimmed.ends_with("==")
+                            && !trimmed.ends_with("<=")
+                            && !trimmed.ends_with(">=")
+                            && !trimmed.ends_with("!=")
+                            && spec.is_none()
+                        {
+                            let label = format!(
+                                "{}{}",
+                                &source[..source.len()
+                                    - (source.len() - trimmed.len())],
+                                &source[trimmed.len()..]
+                            );
+                            (trimmed[..trimmed.len() - 1].to_string(), Some(label))
+                        } else {
+                            (source.clone(), None)
+                        };
+                    if let Some(label) = label {
+                        out.push(FPart::Lit(label));
+                    }
+                    let expr = parse_fstring_expr(&expr_source, line, &self.file)?;
+                    let spec = match &spec {
+                        Some(spec) => parse_fmt_spec(spec, line)?,
+                        None => FmtSpec::plain(),
+                    };
+                    out.push(FPart::Expr(Box::new(expr), spec));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Parse the expression inside one f-string interpolation.
+/// It is a fragment of the same line, so errors are re-pointed
+/// at the f-string's line.
+fn parse_fstring_expr(
+    source: &str,
+    line: usize,
+    file: &str,
+) -> Result<PyExpr, String> {
+    let tokens = lex(source).map_err(|message| {
+        err(line, format!("in f-string expression '{{{source}}}': {message}"))
+    })?;
+    let mut parser = Parser { tokens, pos: 0, file: file.to_string() };
+    let mut expr = parser.parse_expr().map_err(|message| {
+        err(line, format!("in f-string expression '{{{source}}}': {message}"))
+    })?;
+    if !matches!(parser.peek(), Tok::Newline | Tok::Eof) {
+        return Err(err(
+            line,
+            format!(
+                "in f-string expression '{{{source}}}': unexpected {}",
+                Parser::describe(parser.peek())
+            ),
+        ));
+    }
+    fn set_line(expr: &mut PyExpr, line: usize) {
+        expr.line = line;
+        match &mut expr.kind {
+            PyExprKind::Bin(left, _, right)
+            | PyExprKind::Compare(left, _, right)
+            | PyExprKind::BoolOp(_, left, right) => {
+                set_line(left, line);
+                set_line(right, line);
+            }
+            PyExprKind::Neg(inner)
+            | PyExprKind::Invert(inner)
+            | PyExprKind::Not(inner)
+            | PyExprKind::Attr(inner, _) => set_line(inner, line),
+            PyExprKind::Call { func, args, kwargs } => {
+                set_line(func, line);
+                for arg in args {
+                    set_line(arg, line);
+                }
+                for (_, value) in kwargs {
+                    set_line(value, line);
+                }
+            }
+            PyExprKind::List(items) | PyExprKind::Tuple(items) => {
+                for item in items {
+                    set_line(item, line);
+                }
+            }
+            PyExprKind::Index(obj, index) => {
+                set_line(obj, line);
+                set_line(index, line);
+            }
+            PyExprKind::FString(parts) => {
+                for part in parts {
+                    if let FPart::Expr(inner, _) = part {
+                        set_line(inner, line);
+                    }
+                }
+            }
+            PyExprKind::Select { cond, then, els } => {
+                set_line(cond, line);
+                set_line(then, line);
+                set_line(els, line);
+            }
+            _ => {}
+        }
+    }
+    set_line(&mut expr, line);
+    Ok(expr)
+}
+
+/// Validate an f-string format spec: an optional leading `0`
+/// (zero-pad), an optional width, and an optional type
+/// (`d`, `x`, `X`, `b`): `{x}`, `{x:3d}`, `{x:03d}`,
+/// `{x:04x}`, `{x:08b}`. Alignment, fill, sign, grouping and
+/// precision have no meaning for unsigned fixed-width values
+/// here and get a clear error.
+fn parse_fmt_spec(spec: &str, line: usize) -> Result<FmtSpec, String> {
+    let unsupported = |spec: &str| {
+        err(
+            line,
+            format!(
+                "format spec ':{spec}' is not supported; supported: \
+                 {{x}}, {{x:3d}} (space-pad to width), {{x:03d}} \
+                 (zero-pad), {{x:x}} / {{x:04X}} (hex), {{x:08b}} \
+                 (binary)"
+            ),
+        )
+    };
+    let mut rest = spec;
+    let mut zero_pad = false;
+    if let Some(stripped) = rest.strip_prefix('0') {
+        // A lone "0" is a width of 0, not zero-padding.
+        if !stripped.is_empty()
+            && stripped.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            zero_pad = true;
+            rest = stripped;
+        }
+    }
+    let digit_len = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    let (width_text, type_text) = rest.split_at(digit_len);
+    let width = if width_text.is_empty() {
+        None
+    } else {
+        match width_text.parse::<usize>() {
+            Ok(width) if width <= 32 => Some(width),
+            _ => return Err(unsupported(spec)),
+        }
+    };
+    let kind = match type_text {
+        "" | "d" => FmtKind::Dec,
+        "x" => FmtKind::Hex,
+        "X" => FmtKind::HexUpper,
+        "b" => FmtKind::Bin,
+        _ => return Err(unsupported(spec)),
+    };
+    if zero_pad && width.is_none() {
+        return Err(unsupported(spec));
+    }
+    Ok(FmtSpec { width, zero_pad, kind })
 }
 
 // ---------------------------------------------------------------------------
@@ -2044,12 +2725,94 @@ struct ArrayInfo {
 }
 
 /// A user function's signature: parameter names and widths,
-/// and whether it returns u16.
+/// default values, and whether it returns u16.
 #[derive(Debug, Clone)]
 struct FnSig {
     params: Vec<String>,
     param16: Vec<bool>,
+    defaults: Vec<Option<PyExpr>>,
     return16: bool,
+}
+
+/// Bind call arguments to parameters the Python way:
+/// positional arguments fill parameters in order, keyword
+/// arguments fill by name, and whatever is left takes its
+/// default. Returns one expression per parameter, in order.
+/// `display` names the callee in errors (`blink`, `Led
+/// __init__`, `method 'toggle'`...).
+fn bind_arguments(
+    display: &str,
+    params: &[String],
+    defaults: &[Option<PyExpr>],
+    args: &[PyExpr],
+    kwargs: &[(String, PyExpr)],
+    line: usize,
+) -> Result<Vec<PyExpr>, String> {
+    if args.len() > params.len() {
+        return Err(err(
+            line,
+            format!(
+                "{display} expects {} argument(s) at most, got {}",
+                params.len(),
+                args.len()
+            ),
+        ));
+    }
+    let mut bound: Vec<Option<PyExpr>> = vec![None; params.len()];
+    for (index, arg) in args.iter().enumerate() {
+        bound[index] = Some(arg.clone());
+    }
+    for (name, value) in kwargs {
+        let Some(index) = params.iter().position(|param| param == name)
+        else {
+            return Err(err(
+                line,
+                format!(
+                    "{display} got an unexpected keyword argument \
+                     '{name}='{}",
+                    if params.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (parameters: {})", params.join(", "))
+                    }
+                ),
+            ));
+        };
+        if bound[index].is_some() {
+            return Err(err(
+                line,
+                format!(
+                    "{display} got multiple values for argument \
+                     '{name}'"
+                ),
+            ));
+        }
+        bound[index] = Some(value.clone());
+    }
+    let mut out = Vec::with_capacity(params.len());
+    for (index, slot) in bound.into_iter().enumerate() {
+        match slot {
+            Some(expr) => out.push(expr),
+            None => match defaults.get(index).cloned().flatten() {
+                Some(default) => out.push(default),
+                None => {
+                    return Err(err(
+                        line,
+                        format!(
+                            "{display} expects {} argument(s) and \
+                             is missing the required argument '{}' \
+                             ({} of {})",
+                            params.len(),
+                            params[index],
+                            index + 1,
+                            params.len()
+                        ),
+                    ));
+                }
+            },
+        }
+    }
+    Ok(out)
 }
 
 struct Translator {
@@ -2138,7 +2901,68 @@ fn expr_has_call(expr: &PyExpr) -> bool {
         PyExprKind::List(items) | PyExprKind::Tuple(items) => {
             items.iter().any(expr_has_call)
         }
+        PyExprKind::FString(parts) => parts.iter().any(|part| match part {
+            FPart::Expr(inner, _) => expr_has_call(inner),
+            FPart::Lit(_) => false,
+        }),
+        PyExprKind::Select { cond, then, els } => {
+            expr_has_call(cond) || expr_has_call(then) || expr_has_call(els)
+        }
         _ => false,
+    }
+}
+
+/// Does this expression contain an f-string anywhere?
+fn contains_fstring(expr: &PyExpr) -> bool {
+    match &expr.kind {
+        PyExprKind::FString(_) => true,
+        PyExprKind::Bin(left, _, right)
+        | PyExprKind::Compare(left, _, right)
+        | PyExprKind::BoolOp(_, left, right) => {
+            contains_fstring(left) || contains_fstring(right)
+        }
+        PyExprKind::Neg(inner)
+        | PyExprKind::Invert(inner)
+        | PyExprKind::Not(inner)
+        | PyExprKind::Attr(inner, _) => contains_fstring(inner),
+        PyExprKind::Call { func, args, kwargs } => {
+            contains_fstring(func)
+                || args.iter().any(contains_fstring)
+                || kwargs.iter().any(|(_, value)| contains_fstring(value))
+        }
+        PyExprKind::List(items) | PyExprKind::Tuple(items) => {
+            items.iter().any(contains_fstring)
+        }
+        PyExprKind::Index(obj, index) => {
+            contains_fstring(obj) || contains_fstring(index)
+        }
+        PyExprKind::Select { cond, then, els } => {
+            contains_fstring(cond)
+                || contains_fstring(then)
+                || contains_fstring(els)
+        }
+        _ => false,
+    }
+}
+
+fn py_int(value: i64, line: usize) -> PyExpr {
+    PyExpr { kind: PyExprKind::Int(value), line }
+}
+
+fn py_bin(left: PyExpr, op: PyBinOp, right: PyExpr, line: usize) -> PyExpr {
+    PyExpr { kind: PyExprKind::Bin(Box::new(left), op, Box::new(right)), line }
+}
+
+fn clone_scope(scope: &Scope) -> Scope {
+    Scope {
+        in_function: scope.in_function,
+        function_name: scope.function_name.clone(),
+        params: scope.params.clone(),
+        params16: scope.params16.clone(),
+        return16: scope.return16,
+        available: scope.available.clone(),
+        active_for: scope.active_for.clone(),
+        loop_depth: scope.loop_depth,
     }
 }
 
@@ -2334,6 +3158,43 @@ fn string_bytes(value: &str, line: usize) -> Result<Vec<u8>, String> {
 fn const_string(expr: &PyExpr) -> Option<Vec<u8>> {
     match &expr.kind {
         PyExprKind::Str(value) => string_bytes(value, expr.line).ok(),
+        PyExprKind::FString(parts) => {
+            let mut out = Vec::new();
+            for part in parts {
+                match part {
+                    FPart::Lit(text) => {
+                        out.extend(string_bytes(text, expr.line).ok()?);
+                    }
+                    FPart::Expr(inner, spec) => {
+                        if let PyExprKind::Bool(value) = &inner.kind {
+                            if spec.is_plain() {
+                                out.extend(if *value {
+                                    b"True".to_vec()
+                                } else {
+                                    b"False".to_vec()
+                                });
+                                continue;
+                            }
+                        }
+                        if let Some(bytes) = const_string(inner) {
+                            if !spec.is_plain() {
+                                return None;
+                            }
+                            out.extend(bytes);
+                            continue;
+                        }
+                        let value = const_eval(inner)?;
+                        if !(0..=65535).contains(&value) {
+                            return None;
+                        }
+                        out.extend(
+                            spec.format_fixed(value as u32, value > 255),
+                        );
+                    }
+                }
+            }
+            Some(out)
+        }
         PyExprKind::Bin(left, PyBinOp::Add, right) => {
             let mut bytes = const_string(left)?;
             bytes.extend(const_string(right)?);
@@ -2381,6 +3242,42 @@ fn const_string(expr: &PyExpr) -> Option<Vec<u8>> {
         }
         _ => None,
     }
+}
+
+/// A parameter default must be a constant: a number (or
+/// constant arithmetic), True/False, or a string. Call sites
+/// fill defaults in as if written there, so nothing may run
+/// at def time and no name may be read.
+fn validate_default(
+    function: &str,
+    param: &str,
+    value: &PyExpr,
+) -> Result<(), String> {
+    if let Some(number) = const_eval(value) {
+        if !(0..=65535).contains(&number) {
+            return Err(err(
+                value.line,
+                format!(
+                    "default {number} for parameter '{param}' of \\
+                     '{function}' does not fit in u8 (0..=255) or \\
+                     u16 (0..=65535): variables are unsigned"
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    if const_string(value).is_some() {
+        return Ok(());
+    }
+    Err(err(
+        value.line,
+        format!(
+            "the default for parameter '{param}' of '{function}' \\
+             must be a constant: a number, True/False or a string \\
+             (def {function}({param}=200):); a variable or call \\
+             cannot be a default here"
+        ),
+    ))
 }
 
 /// One element of a string operand being resolved: a known byte
@@ -2487,6 +3384,836 @@ impl Translator {
         }
     }
 
+
+    /// Fixed-size elements of an f-string: literal bytes plus,
+    /// per interpolation, the widest rendering of its type
+    /// padded on the left (spaces, or zeros with `03d`-style
+    /// specs), so `message = f"value: {x}"` with a u8 `x`
+    /// reserves 3 characters (`"value:   5"` / `"value: 255"`).
+    /// Print/write do NOT use this: they stream exact digits.
+    fn fstring_elems(
+        &self,
+        parts: &[FPart],
+        scope: &Scope,
+        line: usize,
+    ) -> Result<Vec<StrElem>, String> {
+        let mut out = Vec::new();
+        for part in parts {
+            match part {
+                FPart::Lit(text) => {
+                    out.extend(
+                        string_bytes(text, line)?
+                            .into_iter()
+                            .map(StrElem::Byte),
+                    );
+                }
+                FPart::Expr(inner, spec) => {
+                    out.extend(
+                        self.fixed_interpolation_elems(inner, *spec, scope)?,
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn fixed_interpolation_elems(
+        &self,
+        inner: &PyExpr,
+        spec: FmtSpec,
+        scope: &Scope,
+    ) -> Result<Vec<StrElem>, String> {
+        if let PyExprKind::Bool(value) = &inner.kind {
+            if spec.is_plain() {
+                let text: &[u8] = if *value { b"True" } else { b"False" };
+                return Ok(text.iter().map(|b| StrElem::Byte(*b)).collect());
+            }
+            return Ok(spec
+                .format_fixed(*value as u32, false)
+                .into_iter()
+                .map(StrElem::Byte)
+                .collect());
+        }
+        if let Some(bytes) = const_string(inner) {
+            if !spec.is_plain() {
+                return Err(err(
+                    inner.line,
+                    "a format spec like :03d only applies to numbers; \
+                     a string interpolation takes no spec: f\"{message}\"",
+                ));
+            }
+            return Ok(bytes.into_iter().map(StrElem::Byte).collect());
+        }
+        if let Some(operand) = self.str_operand(inner, scope)? {
+            if !spec.is_plain() {
+                return Err(err(
+                    inner.line,
+                    "a format spec like :03d only applies to numbers; \
+                     a string interpolation takes no spec: f\"{message}\"",
+                ));
+            }
+            return Ok(operand.elems);
+        }
+        if let PyExprKind::Name(name) = &inner.kind {
+            if let Some(info) = self.array_info(name, scope) {
+                if info.kind != ArrayKind::Str {
+                    return Err(err(
+                        inner.line,
+                        "lists/tuples cannot be interpolated in an \
+                         f-string; print them separately: print(data) \
+                         or interpolate one element: f\"{data[0]}\"",
+                    ));
+                }
+            }
+        }
+        match &inner.kind {
+            PyExprKind::List(_) | PyExprKind::Tuple(_) => {
+                return Err(err(
+                    inner.line,
+                    "lists/tuples cannot be interpolated in an \
+                     f-string; print them separately: print(data) \
+                     or interpolate one element: f\"{data[0]}\"",
+                ));
+            }
+            PyExprKind::NoneLit => {
+                return Err(err(
+                    inner.line,
+                    "None cannot be interpolated in an f-string",
+                ));
+            }
+            PyExprKind::Float(_) => {
+                return Err(err(
+                    inner.line,
+                    "floats cannot be interpolated in an f-string \
+                     (variables are u8/u16 integers)",
+                ));
+            }
+            PyExprKind::Compare(..)
+            | PyExprKind::BoolOp(..)
+            | PyExprKind::Not(_) => {
+                return Err(err(
+                    inner.line,
+                    "a comparison cannot be interpolated in an \
+                     f-string; assign the flag first with an if, \
+                     then interpolate the variable",
+                ));
+            }
+            _ => {}
+        }
+        if expr_has_call(inner) {
+            return Err(err(
+                inner.line,
+                "a call inside an f-string interpolation is only \
+                 evaluated once in print/write or a plain string \
+                 assignment; here assign the value first: \
+                 value = ... then f\"{value}\"",
+            ));
+        }
+        if let Some(value) = const_eval(inner) {
+            if !(0..=65535).contains(&value) {
+                return Err(err(
+                    inner.line,
+                    format!(
+                        "value {value} does not fit in u8 (0..=255) \
+                         or u16 (0..=65535): variables are unsigned"
+                    ),
+                ));
+            }
+            return Ok(spec
+                .format_fixed(value as u32, value > 255)
+                .into_iter()
+                .map(StrElem::Byte)
+                .collect());
+        }
+        let is16 = self.is_u16_expr(inner, scope);
+        Ok(self.fixed_digit_elems(inner, spec, is16))
+    }
+
+    /// Padded digit elements for one numeric interpolation,
+    /// built as internal Select expressions (digit character
+    /// when the value reaches that power, pad byte otherwise).
+    fn fixed_digit_elems(
+        &self,
+        value: &PyExpr,
+        spec: FmtSpec,
+        is16: bool,
+    ) -> Vec<StrElem> {
+        let line = value.line;
+        let base = spec.base();
+        let max_digits = spec.max_digits(is16);
+        let total = spec.max_len(is16);
+        let pad = spec.pad_byte();
+        let mut out = Vec::new();
+        for power in (0..total).rev() {
+            if power >= max_digits {
+                out.push(StrElem::Byte(pad));
+                continue;
+            }
+            let divisor = base.pow(power as u32);
+            let digit = if spec.kind == FmtKind::Bin {
+                py_bin(
+                    py_bin(
+                        value.clone(),
+                        PyBinOp::Shr,
+                        py_int(power as i64, line),
+                        line,
+                    ),
+                    PyBinOp::BitAnd,
+                    py_int(1, line),
+                    line,
+                )
+            } else {
+                py_bin(
+                    py_bin(
+                        value.clone(),
+                        PyBinOp::FloorDiv,
+                        py_int(divisor as i64, line),
+                        line,
+                    ),
+                    PyBinOp::Mod,
+                    py_int(base as i64, line),
+                    line,
+                )
+            };
+            let digit_u8 = PyExpr {
+                kind: PyExprKind::Call {
+                    func: Box::new(PyExpr {
+                        kind: PyExprKind::Name("u8".to_string()),
+                        line,
+                    }),
+                    args: vec![digit.clone()],
+                    kwargs: Vec::new(),
+                },
+                line,
+            };
+            let char_expr = match spec.kind {
+                FmtKind::Hex | FmtKind::HexUpper => {
+                    let letter = if spec.kind == FmtKind::Hex {
+                        b'a' as i64
+                    } else {
+                        b'A' as i64
+                    };
+                    PyExpr {
+                        kind: PyExprKind::Select {
+                            cond: Box::new(PyExpr {
+                                kind: PyExprKind::Compare(
+                                    Box::new(digit),
+                                    CmpOp::Ge,
+                                    Box::new(py_int(10, line)),
+                                ),
+                                line,
+                            }),
+                            then: Box::new(py_bin(
+                                py_bin(
+                                    py_int(letter, line),
+                                    PyBinOp::Add,
+                                    digit_u8.clone(),
+                                    line,
+                                ),
+                                PyBinOp::Sub,
+                                py_int(10, line),
+                                line,
+                            )),
+                            els: Box::new(py_bin(
+                                py_int(b'0' as i64, line),
+                                PyBinOp::Add,
+                                digit_u8,
+                                line,
+                            )),
+                        },
+                        line,
+                    }
+                }
+                _ => py_bin(
+                    py_int(b'0' as i64, line),
+                    PyBinOp::Add,
+                    digit_u8,
+                    line,
+                ),
+            };
+            let cond = if power == 0 {
+                PyExpr { kind: PyExprKind::Bool(true), line }
+            } else {
+                PyExpr {
+                    kind: PyExprKind::Compare(
+                        Box::new(value.clone()),
+                        CmpOp::Ge,
+                        Box::new(py_int(divisor as i64, line)),
+                    ),
+                    line,
+                }
+            };
+            out.push(StrElem::Expr(PyExpr {
+                kind: PyExprKind::Select {
+                    cond: Box::new(cond),
+                    then: Box::new(char_expr),
+                    els: Box::new(py_int(pad as i64, line)),
+                },
+                line,
+            }));
+        }
+        out
+    }
+
+    /// Evaluate call interpolations inside f-strings once,
+    /// into hidden temporaries, before the statement that uses
+    /// the string: `print(f"{sensor.read()}")` and
+    /// `message = f"{obj.percent}"` must not re-run the call
+    /// per digit. Returns the rewritten expression plus the
+    /// temporary assignments to emit first.
+    fn extract_fstring_calls(
+        &mut self,
+        expr: &PyExpr,
+        scope: &mut Scope,
+    ) -> Result<(PyExpr, Vec<Stmt>), String> {
+        let mut counter = 0usize;
+        let mut prelude = Vec::new();
+        let rewritten =
+            self.extract_fstring_calls_inner(expr, scope, &mut counter, &mut prelude)?;
+        Ok((rewritten, prelude))
+    }
+
+    fn extract_fstring_calls_inner(
+        &mut self,
+        expr: &PyExpr,
+        scope: &mut Scope,
+        counter: &mut usize,
+        prelude: &mut Vec<Stmt>,
+    ) -> Result<PyExpr, String> {
+        let line = expr.line;
+        let kind = match &expr.kind {
+            PyExprKind::FString(parts) => {
+                let mut new_parts = Vec::new();
+                for part in parts {
+                    match part {
+                        FPart::Lit(text) => {
+                            new_parts.push(FPart::Lit(text.clone()));
+                        }
+                        FPart::Expr(inner, spec) => {
+                            let mut inner = self.extract_fstring_calls_inner(
+                                inner, scope, counter, prelude,
+                            )?;
+                            // chr(call): keep the character shape,
+                            // park the code in a u8 temporary.
+                            let chr_arg = match &inner.kind {
+                                PyExprKind::Call { func, args, kwargs }
+                                    if matches!(&func.kind, PyExprKind::Name(n) if n == "chr")
+                                        && args.len() == 1
+                                        && kwargs.is_empty()
+                                        && expr_has_call(&args[0]) =>
+                                {
+                                    Some(args[0].clone())
+                                }
+                                _ => None,
+                            };
+                            if let Some(arg) = chr_arg {
+                                let temp = self.fmt_temp_for_value(
+                                    &arg, true, scope, counter, prelude,
+                                )?;
+                                inner = PyExpr {
+                                    kind: PyExprKind::Call {
+                                        func: Box::new(PyExpr {
+                                            kind: PyExprKind::Name(
+                                                "chr".to_string(),
+                                            ),
+                                            line,
+                                        }),
+                                        args: vec![temp],
+                                        kwargs: Vec::new(),
+                                    },
+                                    line,
+                                };
+                            } else if expr_has_call(&inner)
+                                && self.str_operand(&inner, scope)?.is_none()
+                            {
+                                inner = self.fmt_temp_for_value(
+                                    &inner, false, scope, counter, prelude,
+                                )?;
+                            }
+                            new_parts
+                                .push(FPart::Expr(Box::new(inner), *spec));
+                        }
+                    }
+                }
+                PyExprKind::FString(new_parts)
+            }
+            PyExprKind::Bin(left, op, right) => PyExprKind::Bin(
+                Box::new(self.extract_fstring_calls_inner(left, scope, counter, prelude)?),
+                *op,
+                Box::new(self.extract_fstring_calls_inner(right, scope, counter, prelude)?),
+            ),
+            PyExprKind::Compare(left, op, right) => PyExprKind::Compare(
+                Box::new(self.extract_fstring_calls_inner(left, scope, counter, prelude)?),
+                *op,
+                Box::new(self.extract_fstring_calls_inner(right, scope, counter, prelude)?),
+            ),
+            PyExprKind::BoolOp(word, left, right) => PyExprKind::BoolOp(
+                word,
+                Box::new(self.extract_fstring_calls_inner(left, scope, counter, prelude)?),
+                Box::new(self.extract_fstring_calls_inner(right, scope, counter, prelude)?),
+            ),
+            PyExprKind::Neg(inner) => PyExprKind::Neg(Box::new(
+                self.extract_fstring_calls_inner(inner, scope, counter, prelude)?,
+            )),
+            PyExprKind::Invert(inner) => PyExprKind::Invert(Box::new(
+                self.extract_fstring_calls_inner(inner, scope, counter, prelude)?,
+            )),
+            PyExprKind::Not(inner) => PyExprKind::Not(Box::new(
+                self.extract_fstring_calls_inner(inner, scope, counter, prelude)?,
+            )),
+            PyExprKind::Attr(obj, attr) => PyExprKind::Attr(
+                Box::new(self.extract_fstring_calls_inner(obj, scope, counter, prelude)?),
+                attr.clone(),
+            ),
+            PyExprKind::Call { func, args, kwargs } => PyExprKind::Call {
+                func: Box::new(self.extract_fstring_calls_inner(func, scope, counter, prelude)?),
+                args: args
+                    .iter()
+                    .map(|arg| {
+                        self.extract_fstring_calls_inner(arg, scope, counter, prelude)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                kwargs: kwargs
+                    .iter()
+                    .map(|(name, value)| {
+                        Ok((
+                            name.clone(),
+                            self.extract_fstring_calls_inner(value, scope, counter, prelude)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            },
+            PyExprKind::List(items) => PyExprKind::List(
+                items
+                    .iter()
+                    .map(|item| {
+                        self.extract_fstring_calls_inner(item, scope, counter, prelude)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            PyExprKind::Tuple(items) => PyExprKind::Tuple(
+                items
+                    .iter()
+                    .map(|item| {
+                        self.extract_fstring_calls_inner(item, scope, counter, prelude)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            PyExprKind::Index(obj, index) => PyExprKind::Index(
+                Box::new(self.extract_fstring_calls_inner(obj, scope, counter, prelude)?),
+                Box::new(self.extract_fstring_calls_inner(index, scope, counter, prelude)?),
+            ),
+            PyExprKind::Select { cond, then, els } => PyExprKind::Select {
+                cond: Box::new(self.extract_fstring_calls_inner(cond, scope, counter, prelude)?),
+                then: Box::new(self.extract_fstring_calls_inner(then, scope, counter, prelude)?),
+                els: Box::new(self.extract_fstring_calls_inner(els, scope, counter, prelude)?),
+            },
+            _ => return Ok(expr.clone()),
+        };
+        Ok(PyExpr { kind, line })
+    }
+
+    fn fmt_temp_for_value(
+        &mut self,
+        value: &PyExpr,
+        force_u8: bool,
+        scope: &mut Scope,
+        counter: &mut usize,
+        prelude: &mut Vec<Stmt>,
+    ) -> Result<PyExpr, String> {
+        let is16 = !force_u8
+            && (self.is_u16_expr(value, scope)
+                || const_eval(value).is_some_and(|v| v > 255));
+        let name = format!(
+            "__py_fmt{}_{}",
+            if is16 { 16 } else { 8 },
+            *counter
+        );
+        *counter += 1;
+        if is16 {
+            let translated = self.expr16(value, scope)?;
+            if self.declared.insert(name.clone()) {
+                prelude.push(Stmt::Let16 {
+                    name: name.clone(),
+                    init: Some(translated),
+                });
+            } else {
+                prelude.push(Stmt::Assign16 {
+                    name: name.clone(),
+                    expr: translated,
+                });
+            }
+            self.vars16.insert(name.clone());
+        } else {
+            let translated = self.expr(value, scope)?;
+            if self.declared.insert(name.clone()) {
+                prelude.push(Stmt::Let {
+                    name: name.clone(),
+                    init: Some(translated),
+                });
+            } else {
+                prelude.push(Stmt::Assign {
+                    name: name.clone(),
+                    expr: translated,
+                });
+            }
+        }
+        scope.available.insert(name.clone());
+        Ok(PyExpr { kind: PyExprKind::Name(name), line: value.line })
+    }
+
+    /// Exact streaming form for print/write: literal bytes and
+    /// interpolations with Python digit counts (no padding to
+    /// the type maximum; width is a minimum). Returns None
+    /// when the expression is not string-shaped.
+    fn stream_string_stmts(
+        &mut self,
+        expr: &PyExpr,
+        scope: &Scope,
+    ) -> Result<Option<Vec<Stmt>>, String> {
+        match &expr.kind {
+            PyExprKind::FString(parts) => {
+                let mut stmts = Vec::new();
+                for part in parts {
+                    match part {
+                        FPart::Lit(text) => {
+                            for byte in string_bytes(text, expr.line)? {
+                                stmts.push(Stmt::UartWriteByte(Expr::Lit(
+                                    byte as u32,
+                                )));
+                            }
+                        }
+                        FPart::Expr(inner, spec) => {
+                            stmts.extend(self.stream_interpolation_stmts(
+                                inner, *spec, scope,
+                            )?);
+                        }
+                    }
+                }
+                Ok(Some(stmts))
+            }
+            PyExprKind::Bin(left, PyBinOp::Add, right) => {
+                let left_stmts = self.stream_string_stmts(left, scope)?;
+                let right_stmts = self.stream_string_stmts(right, scope)?;
+                match (left_stmts, right_stmts) {
+                    (Some(mut a), Some(b)) => {
+                        a.extend(b);
+                        Ok(Some(a))
+                    }
+                    (Some(_), None) | (None, Some(_)) => Err(err(
+                        expr.line,
+                        "cannot concatenate a string with a \
+                         non-string; both sides of + must be strings",
+                    )),
+                    (None, None) => Ok(None),
+                }
+            }
+            PyExprKind::Bin(left, PyBinOp::Mul, right) => {
+                let left_stmts = self.stream_string_stmts(left, scope)?;
+                let right_stmts = self.stream_string_stmts(right, scope)?;
+                let (stmts, count_expr) = match (left_stmts, right_stmts) {
+                    (Some(a), None) => (a, right),
+                    (None, Some(b)) => (b, left),
+                    (Some(_), Some(_)) => {
+                        return Err(err(
+                            expr.line,
+                            "cannot multiply two strings; repetition \
+                             is string * count: \"ab\" * 3",
+                        ));
+                    }
+                    (None, None) => return Ok(None),
+                };
+                let Some(count) = const_eval(count_expr) else {
+                    return Err(err(
+                        count_expr.line,
+                        "string repetition count must be a literal: \
+                         \"ab\" * 3 (the length is fixed at compile time)",
+                    ));
+                };
+                if !(0..=64).contains(&count) {
+                    return Err(err(
+                        count_expr.line,
+                        format!(
+                            "string repetition count {count} is out of \
+                             range 0..=64"
+                        ),
+                    ));
+                }
+                let mut out = Vec::new();
+                for _ in 0..count {
+                    out.extend(stmts.iter().cloned());
+                }
+                Ok(Some(out))
+            }
+            _ => {
+                if let Some(operand) = self.str_operand(expr, scope)? {
+                    let mut stmts = Vec::new();
+                    for elem in &operand.elems {
+                        stmts.push(Stmt::UartWriteByte(
+                            self.str_elem_expr(elem, scope)?,
+                        ));
+                    }
+                    return Ok(Some(stmts));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn stream_interpolation_stmts(
+        &mut self,
+        inner: &PyExpr,
+        spec: FmtSpec,
+        scope: &Scope,
+    ) -> Result<Vec<Stmt>, String> {
+        if let PyExprKind::Bool(value) = &inner.kind {
+            if spec.is_plain() {
+                let text: &[u8] = if *value { b"True" } else { b"False" };
+                return Ok(text
+                    .iter()
+                    .map(|b| Stmt::UartWriteByte(Expr::Lit(*b as u32)))
+                    .collect());
+            }
+            return Ok(spec
+                .format_exact(*value as u32)
+                .into_iter()
+                .map(|b| Stmt::UartWriteByte(Expr::Lit(b as u32)))
+                .collect());
+        }
+        if let Some(bytes) = const_string(inner) {
+            if !spec.is_plain() {
+                return Err(err(
+                    inner.line,
+                    "a format spec like :03d only applies to numbers; \
+                     a string interpolation takes no spec: f\"{message}\"",
+                ));
+            }
+            return Ok(bytes
+                .into_iter()
+                .map(|b| Stmt::UartWriteByte(Expr::Lit(b as u32)))
+                .collect());
+        }
+        if let Some(operand) = self.str_operand(inner, scope)? {
+            if !spec.is_plain() {
+                return Err(err(
+                    inner.line,
+                    "a format spec like :03d only applies to numbers; \
+                     a string interpolation takes no spec: f\"{message}\"",
+                ));
+            }
+            let mut stmts = Vec::new();
+            for elem in &operand.elems {
+                stmts.push(Stmt::UartWriteByte(
+                    self.str_elem_expr(elem, scope)?,
+                ));
+            }
+            return Ok(stmts);
+        }
+        if let PyExprKind::Name(name) = &inner.kind {
+            if let Some(info) = self.array_info(name, scope) {
+                if info.kind != ArrayKind::Str {
+                    return Err(err(
+                        inner.line,
+                        "lists/tuples cannot be interpolated in an \
+                         f-string; print them separately: print(data) \
+                         or interpolate one element: f\"{data[0]}\"",
+                    ));
+                }
+            }
+        }
+        match &inner.kind {
+            PyExprKind::List(_) | PyExprKind::Tuple(_) => {
+                return Err(err(
+                    inner.line,
+                    "lists/tuples cannot be interpolated in an \
+                     f-string; print them separately: print(data) \
+                     or interpolate one element: f\"{data[0]}\"",
+                ));
+            }
+            PyExprKind::NoneLit => {
+                return Err(err(
+                    inner.line,
+                    "None cannot be interpolated in an f-string",
+                ));
+            }
+            PyExprKind::Float(_) => {
+                return Err(err(
+                    inner.line,
+                    "floats cannot be interpolated in an f-string \
+                     (variables are u8/u16 integers)",
+                ));
+            }
+            PyExprKind::Compare(..)
+            | PyExprKind::BoolOp(..)
+            | PyExprKind::Not(_) => {
+                return Err(err(
+                    inner.line,
+                    "a comparison cannot be interpolated in an \
+                     f-string; assign the flag first with an if, \
+                     then interpolate the variable",
+                ));
+            }
+            _ => {}
+        }
+        if let Some(value) = const_eval(inner) {
+            if !(0..=65535).contains(&value) {
+                return Err(err(
+                    inner.line,
+                    format!(
+                        "value {value} does not fit in u8 (0..=255) \
+                         or u16 (0..=65535): variables are unsigned"
+                    ),
+                ));
+            }
+            return Ok(spec
+                .format_exact(value as u32)
+                .into_iter()
+                .map(|b| Stmt::UartWriteByte(Expr::Lit(b as u32)))
+                .collect());
+        }
+        let is16 = self.is_u16_expr(inner, scope);
+        let width = spec.width.unwrap_or(0);
+        if spec.kind == FmtKind::Dec && width == 0 && !spec.zero_pad {
+            // Plain decimal reuses the UART decimal subroutine.
+            return Ok(vec![Stmt::UartPrintDec(
+                self.expr16(inner, scope)?,
+            )]);
+        }
+        // Formatted forms park the value in a u16 temporary so
+        // digit tests never re-evaluate it.
+        let temp = "__py_fmt16_0".to_string();
+        let translated = self.expr16(inner, scope)?;
+        let mut stmts = Vec::new();
+        if self.declared.insert(temp.clone()) {
+            stmts.push(Stmt::Let16 {
+                name: temp.clone(),
+                init: Some(translated),
+            });
+        } else {
+            stmts.push(Stmt::Assign16 {
+                name: temp.clone(),
+                expr: translated,
+            });
+        }
+        self.vars16.insert(temp.clone());
+        let temp16 = || Expr16::Var(temp.clone());
+        if spec.kind == FmtKind::Dec {
+            // One conditional pad per width slot, then the
+            // exact decimal subroutine.
+            for slot in 1..width {
+                let threshold = 10u64.pow((width - slot) as u32);
+                let pad_stmt =
+                    Stmt::UartWriteByte(Expr::Lit(spec.pad_byte() as u32));
+                if threshold > 65535 {
+                    stmts.push(pad_stmt);
+                } else {
+                    stmts.push(Stmt::If {
+                        cond: Cond::Cmp16(
+                            temp16(),
+                            CmpOp::Lt,
+                            Expr16::Lit(threshold as u16),
+                        ),
+                        then: vec![pad_stmt],
+                        els: Vec::new(),
+                    });
+                }
+            }
+            stmts.push(Stmt::UartPrintDec(temp16()));
+            return Ok(stmts);
+        }
+        // Hex/binary: conditional digit per power, suppressed
+        // above the width like Python.
+        let base = spec.base();
+        let max_digits = spec.max_digits(is16);
+        let total = spec.max_len(is16);
+        for power in (0..total).rev() {
+            if power >= max_digits {
+                stmts.push(Stmt::UartWriteByte(Expr::Lit(
+                    spec.pad_byte() as u32,
+                )));
+                continue;
+            }
+            let divisor = base.pow(power as u32);
+            let digit16 = if spec.kind == FmtKind::Bin {
+                Expr16::Bin(
+                    Box::new(Expr16::Shift {
+                        left: Box::new(temp16()),
+                        dir: ShiftDir::Right,
+                        count: Box::new(Expr16::Lit(power as u16)),
+                    }),
+                    BinOp::And,
+                    Box::new(Expr16::Lit(1)),
+                )
+            } else {
+                Expr16::Bin(
+                    Box::new(Expr16::Bin(
+                        Box::new(temp16()),
+                        BinOp::FloorDiv,
+                        Box::new(Expr16::Lit(divisor as u16)),
+                    )),
+                    BinOp::Mod,
+                    Box::new(Expr16::Lit(base as u16)),
+                )
+            };
+            let char_expr = match spec.kind {
+                FmtKind::Hex | FmtKind::HexUpper => {
+                    let letter = if spec.kind == FmtKind::Hex {
+                        b'a' as u16
+                    } else {
+                        b'A' as u16
+                    };
+                    Expr::Select {
+                        cond: Box::new(Cond::Cmp16(
+                            digit16.clone(),
+                            CmpOp::Ge,
+                            Expr16::Lit(10),
+                        )),
+                        then: Box::new(Expr::LowByte(Box::new(Expr16::Bin(
+                            Box::new(Expr16::Bin(
+                                Box::new(Expr16::Lit(letter)),
+                                BinOp::Add,
+                                Box::new(digit16.clone()),
+                            )),
+                            BinOp::Sub,
+                            Box::new(Expr16::Lit(10)),
+                        )))),
+                        els: Box::new(Expr::LowByte(Box::new(Expr16::Bin(
+                            Box::new(Expr16::Lit(b'0' as u16)),
+                            BinOp::Add,
+                            Box::new(digit16),
+                        )))),
+                    }
+                }
+                _ => Expr::LowByte(Box::new(Expr16::Bin(
+                    Box::new(Expr16::Lit(b'0' as u16)),
+                    BinOp::Add,
+                    Box::new(digit16),
+                ))),
+            };
+            let pad_needed = power + 1 <= width;
+            if power == 0 {
+                stmts.push(Stmt::UartWriteByte(char_expr));
+            } else {
+                stmts.push(Stmt::If {
+                    cond: Cond::Cmp16(
+                        temp16(),
+                        CmpOp::Ge,
+                        Expr16::Lit(divisor as u16),
+                    ),
+                    then: vec![Stmt::UartWriteByte(char_expr)],
+                    els: if pad_needed {
+                        vec![Stmt::UartWriteByte(Expr::Lit(
+                            spec.pad_byte() as u32,
+                        ))]
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+        }
+        Ok(stmts)
+    }
+
     /// Resolve a string-shaped expression to its elements, or
     /// None when the expression is not a string at all (a u8, a
     /// list, a pin...). String-shaped but invalid (concatenating
@@ -2505,6 +4232,10 @@ impl Translator {
                     .map(StrElem::Byte)
                     .collect(),
                 display: "a string literal".to_string(),
+            })),
+            PyExprKind::FString(parts) => Ok(Some(StrOperand {
+                elems: self.fstring_elems(parts, scope, expr.line)?,
+                display: "an f-string".to_string(),
             })),
             PyExprKind::Name(name) => {
                 if let Some(info) = self.array_info(name, scope) {
@@ -3023,6 +4754,9 @@ impl Translator {
             PyExprKind::Neg(inner) | PyExprKind::Invert(inner) => {
                 self.is_u16_expr(inner, scope)
             }
+            PyExprKind::Select { then, els, .. } => {
+                self.is_u16_expr(then, scope) || self.is_u16_expr(els, scope)
+            }
             _ => false,
         }
     }
@@ -3065,9 +4799,9 @@ impl Translator {
                 if let PyExprKind::Name(name) = &func.kind {
                     if let Some(sig) = self.functions.get(name).cloned() {
                         if sig.return16 {
-                            self.reject_kwargs(kwargs, expr.line, "a user function")?;
-                            let args =
-                                self.translate_call_args(name, &sig, args, expr.line, scope)?;
+                            let args = self.translate_call_args(
+                                name, &sig, args, kwargs, expr.line, scope,
+                            )?;
                             return Ok(Expr16::Call {
                                 name: name.clone(),
                                 args,
@@ -3113,6 +4847,13 @@ impl Translator {
                 // function's return, ...
                 Ok(Expr16::FromU8(Box::new(self.expr(expr, scope)?)))
             }
+            PyExprKind::Select { .. } => {
+                Ok(Expr16::FromU8(Box::new(self.expr(expr, scope)?)))
+            }
+            PyExprKind::FString(_) => Err(err(
+                expr.line,
+                "an f-string cannot be used as a number; assign it                  (message = f\"value: {x}\") or print it directly:                  print(f\"value: {x}\")",
+            )),
             PyExprKind::Bin(left, op, right) => {
                 if self.str_operand(left, scope)?.is_some()
                     || self.str_operand(right, scope)?.is_some()
@@ -3216,32 +4957,34 @@ impl Translator {
         }
     }
 
-    /// Translate call arguments against a signature: u16
-    /// parameters take u16 expressions (u8 values promote), u8
-    /// parameters reject u16 values with the conversion hint.
+    /// Translate call arguments against a signature: keyword
+    /// arguments bind by name and defaults fill the rest
+    /// (bind_arguments), then u16 parameters take u16
+    /// expressions (u8 values promote) and u8 parameters
+    /// reject u16 values with the conversion hint.
     fn translate_call_args(
         &mut self,
         name: &str,
         sig: &FnSig,
         args: &[PyExpr],
+        kwargs: &[(String, PyExpr)],
         line: usize,
         scope: &Scope,
     ) -> Result<Vec<CallArg>, String> {
-        if sig.params.len() != args.len() {
-            return Err(err(
-                line,
-                format!(
-                    "function '{name}' expects {} argument(s), got {}",
-                    sig.params.len(),
-                    args.len()
-                ),
-            ));
-        }
-        for arg in args {
-            self.reject_list_argument(arg, name, scope)?;
+        let display = name.rsplit("__").next().unwrap_or(name);
+        let bound = bind_arguments(
+            &format!("function '{display}'"),
+            &sig.params,
+            &sig.defaults,
+            args,
+            kwargs,
+            line,
+        )?;
+        for arg in &bound {
+            self.reject_list_argument(arg, display, scope)?;
         }
         let mut out = Vec::new();
-        for (index, arg) in args.iter().enumerate() {
+        for (index, arg) in bound.iter().enumerate() {
             let param16 = sig.param16.get(index).copied().unwrap_or(false);
             if param16 {
                 out.push(CallArg::U16(self.expr16(arg, scope)?));
@@ -3251,7 +4994,7 @@ impl Translator {
                     format!(
                         "argument {} ('{}') of '{name}' is u8 but the value \
                          is u16; convert it with u8(...) (low byte) or \
-                         annotate the parameter: def {name}({}: u16, ...):",
+                         annotate the parameter: def {display}({}: u16, ...):",
                         index + 1,
                         sig.params[index],
                         sig.params[index]
@@ -3322,6 +5065,15 @@ impl Translator {
                     value.chars().count()
                 ),
             )),
+            PyExprKind::FString(_) => Err(err(
+                expr.line,
+                "an f-string cannot be used as a single u8 value;                  assign it (message = f\"value: {x}\"), compare it,                  index it, take len(...) or print it directly:                  print(f\"value: {x}\")",
+            )),
+            PyExprKind::Select { cond, then, els } => Ok(Expr::Select {
+                cond: Box::new(self.cond(cond, scope)?),
+                then: Box::new(self.expr(then, scope)?),
+                els: Box::new(self.expr(els, scope)?),
+            }),
             PyExprKind::NoneLit => Err(err(
                 expr.line,
                 "None is only allowed as a bare 'return'",
@@ -3782,7 +5534,6 @@ impl Translator {
                     return self.expr(&args[0], scope);
                 }
                 if let Some(sig) = self.functions.get(name).cloned() {
-                    self.reject_kwargs(kwargs, line, "a user function")?;
                     if sig.return16 {
                         return Err(err(
                             line,
@@ -3793,8 +5544,9 @@ impl Translator {
                             ),
                         ));
                     }
-                    let args =
-                        self.translate_call_args(name, &sig, args, line, scope)?;
+                    let args = self.translate_call_args(
+                        name, &sig, args, kwargs, line, scope,
+                    )?;
                     return Ok(Expr::Call { name: name.clone(), args, line });
                 }
                 Err(self.builtin_call_error(name, line, true))
@@ -5149,6 +6901,19 @@ impl Translator {
         expr: &PyExpr,
         scope: &Scope,
     ) -> Result<Option<Vec<Stmt>>, String> {
+        if contains_fstring(expr) {
+            // Exact Python digits, call interpolations once.
+            let mut owned_scope = clone_scope(scope);
+            let (rewritten, mut stmts) =
+                self.extract_fstring_calls(expr, &mut owned_scope)?;
+            match self.stream_string_stmts(&rewritten, &owned_scope)? {
+                Some(stream) => {
+                    stmts.extend(stream);
+                    return Ok(Some(stmts));
+                }
+                None => return Ok(None),
+            }
+        }
         if let Some(operand) = self.str_operand(expr, scope)? {
             let mut stmts = Vec::new();
             for elem in &operand.elems {
@@ -5858,6 +7623,22 @@ impl Translator {
             ) && (self.declared.contains(name)
                 || scope.params.contains(name));
             if !chr_to_u8 {
+                if contains_fstring(expr) {
+                    let (rewritten, mut stmts) =
+                        self.extract_fstring_calls(expr, scope)?;
+                    let Some(operand) =
+                        self.str_operand(&rewritten, scope)?
+                    else {
+                        return Err(err(
+                            line,
+                            "an f-string assignment must build a                              string: message = f\"value: {x}\"",
+                        ));
+                    };
+                    stmts.extend(
+                        self.assign_string(name, operand, line, scope)?,
+                    );
+                    return Ok(stmts);
+                }
                 if let Some(operand) = self.str_operand(expr, scope)? {
                     return self.assign_string(name, operand, line, scope);
                 }
@@ -7215,10 +8996,10 @@ impl Translator {
         match &func.kind {
             PyExprKind::Name(name) => {
                 if self.functions.contains_key(name) {
-                    self.reject_kwargs(kwargs, line, "a user function")?;
                     let sig = self.functions[name].clone();
-                    let args =
-                        self.translate_call_args(name, &sig, args, line, scope)?;
+                    let args = self.translate_call_args(
+                        name, &sig, args, kwargs, line, scope,
+                    )?;
                     return Ok(vec![Stmt::Call { name: name.clone(), args, line }]);
                 }
                 if name == "print" {
@@ -7611,7 +9392,21 @@ fn check_recursion(defs: &[&PyStmt]) -> Result<(), String> {
                     in_expr(left, names, out);
                     in_expr(right, names, out);
                 }
-                PyExprKind::Neg(inner) | PyExprKind::Not(inner) => in_expr(inner, names, out),
+                PyExprKind::Neg(inner)
+                | PyExprKind::Invert(inner)
+                | PyExprKind::Not(inner) => in_expr(inner, names, out),
+                PyExprKind::FString(parts) => {
+                    for part in parts {
+                        if let FPart::Expr(inner, _) = part {
+                            in_expr(inner, names, out);
+                        }
+                    }
+                }
+                PyExprKind::Select { cond, then, els } => {
+                    in_expr(cond, names, out);
+                    in_expr(then, names, out);
+                    in_expr(els, names, out);
+                }
                 PyExprKind::Attr(obj, _) => in_expr(obj, names, out),
                 PyExprKind::List(items) | PyExprKind::Tuple(items) => {
                     for item in items {
@@ -8631,7 +10426,7 @@ impl<'a> Rewriter<'a> {
                 }
                 Ok(out)
             }
-            PyStmtKind::Def { name, params, param16, return16, body } => {
+            PyStmtKind::Def { name, params, param16, defaults, return16, decorators, body } => {
                 let mut inner = RwScope {
                     params: params.iter().cloned().collect(),
                     locals: assigned_names(body),
@@ -8653,7 +10448,9 @@ impl<'a> Rewriter<'a> {
                     name: new_name,
                     params: params.clone(),
                     param16: param16.clone(),
+                    defaults: defaults.clone(),
                     return16: *return16,
+                    decorators: decorators.clone(),
                     body: self.rewrite_stmts(body, &inner)?,
                 })])
             }
@@ -8677,7 +10474,7 @@ impl<'a> Rewriter<'a> {
                 let mut new_body = Vec::new();
                 for item in body {
                     match &item.kind {
-                        PyStmtKind::Def { name: method, params, param16, return16, body } => {
+                        PyStmtKind::Def { name: method, params, param16, defaults, return16, decorators, body } => {
                             let mut inner = RwScope {
                                 params: params.iter().cloned().collect(),
                                 locals: assigned_names(body),
@@ -8692,7 +10489,9 @@ impl<'a> Rewriter<'a> {
                                     name: method.clone(),
                                     params: params.clone(),
                                     param16: param16.clone(),
+                                    defaults: defaults.clone(),
                                     return16: *return16,
+                                    decorators: decorators.clone(),
                                     body: self.rewrite_stmts(body, &inner)?,
                                 },
                                 line: item.line,
@@ -9065,6 +10864,37 @@ impl<'a> Rewriter<'a> {
                 ),
                 line,
             }),
+            PyExprKind::Invert(inner) => Ok(PyExpr {
+                kind: PyExprKind::Invert(Box::new(
+                    self.rewrite_expr(inner, scope)?,
+                )),
+                line,
+            }),
+            PyExprKind::FString(parts) => {
+                let mut new_parts = Vec::new();
+                for part in parts {
+                    match part {
+                        FPart::Lit(text) => {
+                            new_parts.push(FPart::Lit(text.clone()));
+                        }
+                        FPart::Expr(inner, spec) => {
+                            new_parts.push(FPart::Expr(
+                                Box::new(self.rewrite_expr(inner, scope)?),
+                                *spec,
+                            ));
+                        }
+                    }
+                }
+                Ok(PyExpr { kind: PyExprKind::FString(new_parts), line })
+            }
+            PyExprKind::Select { cond, then, els } => Ok(PyExpr {
+                kind: PyExprKind::Select {
+                    cond: Box::new(self.rewrite_expr(cond, scope)?),
+                    then: Box::new(self.rewrite_expr(then, scope)?),
+                    els: Box::new(self.rewrite_expr(els, scope)?),
+                },
+                line,
+            }),
             _ => Ok(expr.clone()),
         }
     }
@@ -9255,7 +11085,21 @@ fn collect_call_names(stmts: &[PyStmt], out: &mut HashSet<String>) {
                 in_expr(left, out);
                 in_expr(right, out);
             }
-            PyExprKind::Neg(inner) | PyExprKind::Not(inner) => in_expr(inner, out),
+            PyExprKind::Neg(inner)
+            | PyExprKind::Invert(inner)
+            | PyExprKind::Not(inner) => in_expr(inner, out),
+            PyExprKind::FString(parts) => {
+                for part in parts {
+                    if let FPart::Expr(inner, _) = part {
+                        in_expr(inner, out);
+                    }
+                }
+            }
+            PyExprKind::Select { cond, then, els } => {
+                in_expr(cond, out);
+                in_expr(then, out);
+                in_expr(els, out);
+            }
             PyExprKind::Attr(obj, _) => in_expr(obj, out),
             PyExprKind::List(items) | PyExprKind::Tuple(items) => {
                 for item in items {
@@ -9396,10 +11240,24 @@ struct MethodInfo {
     owner: String,
     params: Vec<String>,
     param16: Vec<bool>,
+    /// Default values per parameter (index 0 is self, never
+    /// a default). Call sites bind arguments against these.
+    defaults: Vec<Option<PyExpr>>,
     return16: bool,
     body: Vec<PyStmt>,
     line: usize,
     file: String,
+}
+
+/// A `@property` getter/setter pair. Either side may be
+/// missing (read-only or write-only), and inheritance merges
+/// per accessor: overriding only the getter keeps the base
+/// setter, and a subclass may add a setter to an inherited
+/// getter.
+#[derive(Clone)]
+struct PropertyInfo {
+    getter: Option<MethodInfo>,
+    setter: Option<MethodInfo>,
 }
 
 #[derive(Clone)]
@@ -9425,12 +11283,17 @@ struct ClassInfo {
     file: String,
     /// Methods defined in this class only, in source order.
     own_methods: Vec<(String, MethodInfo)>,
+    /// Properties defined in this class only, in source order.
+    own_properties: Vec<(String, PropertyInfo)>,
     /// Fields discovered in this class only, in source order.
     own_fields: Vec<FieldInfo>,
     /// Effective methods (inherited, with overrides winning),
     /// in deterministic order: base order first, an override
     /// keeps the base slot, new methods append in source order.
     methods: Vec<(String, MethodInfo)>,
+    /// Effective properties (inherited, merged per accessor),
+    /// in the same deterministic order as methods.
+    properties: Vec<(String, PropertyInfo)>,
     /// Effective fields: base fields first (RAM order), then
     /// fields first seen in this class, in source order. Field
     /// discovery scans methods in source order, so field RAM
@@ -9455,6 +11318,13 @@ impl ClassInfo {
         self.own_methods
             .iter()
             .find(|(method_name, _)| method_name == name)
+            .map(|(_, info)| info)
+    }
+
+    fn property(&self, name: &str) -> Option<&PropertyInfo> {
+        self.properties
+            .iter()
+            .find(|(prop_name, _)| prop_name == name)
             .map(|(_, info)| info)
     }
 }
@@ -9580,9 +11450,18 @@ fn collect_classes(
             .unwrap_or(name.as_str())
             .to_string();
         let mut methods: Vec<(String, MethodInfo)> = Vec::new();
+        let mut properties: Vec<(String, PropertyInfo)> = Vec::new();
         for item in body {
             match &item.kind {
-                PyStmtKind::Def { name: method, params, param16, return16, body } => {
+                PyStmtKind::Def {
+                    name: method,
+                    params,
+                    param16,
+                    defaults,
+                    return16,
+                    decorators,
+                    body,
+                } => {
                     set_current_file(&item.file);
                     if params.is_empty() {
                         return Err(err(
@@ -9594,27 +11473,148 @@ fn collect_classes(
                             ),
                         ));
                     }
+                    let info = MethodInfo {
+                        owner: name.clone(),
+                        params: params.clone(),
+                        param16: param16.clone(),
+                        defaults: defaults.clone(),
+                        return16: *return16,
+                        body: body.clone(),
+                        line: item.line,
+                        file: item.file.clone(),
+                    };
+                    if decorators.is_empty() {
+                        if methods.iter().any(|(name, _)| name == method) {
+                            return Err(err(
+                                item.line,
+                                format!(
+                                    "method '{method}' is defined twice in \
+                                     class {display}"
+                                ),
+                            ));
+                        }
+                        if properties.iter().any(|(name, _)| name == method) {
+                            return Err(err(
+                                item.line,
+                                format!(
+                                    "'{method}' is already a property of \
+                                     class {display}; it cannot also be \
+                                     a method"
+                                ),
+                            ));
+                        }
+                        methods.push((method.clone(), info));
+                        continue;
+                    }
+                    if decorators.len() > 1 {
+                        return Err(err(
+                            item.line,
+                            format!(
+                                "method '{method}' of class {display} has \
+                                 several decorators; only one of \
+                                 @property / @{method}.setter goes on \
+                                 a def"
+                            ),
+                        ));
+                    }
+                    if method == "__init__" {
+                        return Err(err(
+                            item.line,
+                            "__init__ cannot be a property",
+                        ));
+                    }
                     if methods.iter().any(|(name, _)| name == method) {
                         return Err(err(
                             item.line,
                             format!(
-                                "method '{method}' is defined twice in \
-                                 class {display}"
+                                "'{method}' is already a method of \
+                                 class {display}; it cannot also be \
+                                 a property"
                             ),
                         ));
                     }
-                    methods.push((
-                        method.clone(),
-                        MethodInfo {
-                            owner: name.clone(),
-                            params: params.clone(),
-                            param16: param16.clone(),
-                            return16: *return16,
-                            body: body.clone(),
-                            line: item.line,
-                            file: item.file.clone(),
-                        },
-                    ));
+                    let slot = match properties
+                        .iter_mut()
+                        .find(|(name, _)| name == method)
+                    {
+                        Some((_, slot)) => slot,
+                        None => {
+                            properties.push((
+                                method.clone(),
+                                PropertyInfo { getter: None, setter: None },
+                            ));
+                            &mut properties.last_mut().unwrap().1
+                        }
+                    };
+                    match &decorators[0] {
+                        Decorator::Property => {
+                            if params.len() != 1 {
+                                return Err(err(
+                                    item.line,
+                                    format!(
+                                        "the getter of property \
+                                         '{method}' in class {display} \
+                                         takes only self: \
+                                         def {method}(self):"
+                                    ),
+                                ));
+                            }
+                            if slot.getter.is_some() {
+                                return Err(err(
+                                    item.line,
+                                    format!(
+                                        "property '{method}' of class \
+                                         {display} already has a getter"
+                                    ),
+                                ));
+                            }
+                            slot.getter = Some(info);
+                        }
+                        Decorator::Setter(prop) => {
+                            if prop != method {
+                                return Err(err(
+                                    item.line,
+                                    format!(
+                                        "@{prop}.setter must decorate a \
+                                         def named '{prop}', not \
+                                         '{method}'"
+                                    ),
+                                ));
+                            }
+                            if params.len() != 2 {
+                                return Err(err(
+                                    item.line,
+                                    format!(
+                                        "the setter of property \
+                                         '{method}' in class {display} \
+                                         takes self and the new value: \
+                                         def {method}(self, value):"
+                                    ),
+                                ));
+                            }
+                            if defaults.get(1).is_some_and(|d| d.is_some()) {
+                                return Err(err(
+                                    item.line,
+                                    format!(
+                                        "the setter of property \
+                                         '{method}' cannot have a \
+                                         default value; assignment \
+                                         always passes one"
+                                    ),
+                                ));
+                            }
+                            if slot.setter.is_some() {
+                                return Err(err(
+                                    item.line,
+                                    format!(
+                                        "property '{method}' of class \
+                                         {display} already has a setter"
+                                    ),
+                                ));
+                            }
+                            slot.setter = Some(info);
+                        }
+                    }
                 }
                 PyStmtKind::Pass => {}
                 PyStmtKind::Assign { name: attr, .. } => {
@@ -9654,7 +11654,23 @@ fn collect_classes(
         // scanned: the method that creates a list field in
         // __init__ may be visited after a method that indexes it.
         let mut indexed_fields: Vec<(String, usize, String)> = Vec::new();
-        for (method_name, method) in &methods {
+        // Scan methods and property accessors alike: a setter
+        // storing self._percent creates the backing field.
+        // Assigning self.percent itself is a setter call, not a
+        // field, so own property names are skipped below.
+        let property_names: Vec<String> =
+            properties.iter().map(|(name, _)| name.clone()).collect();
+        let mut scannable: Vec<(&String, &MethodInfo)> =
+            methods.iter().map(|(name, info)| (name, info)).collect();
+        for (prop_name, prop) in &properties {
+            if let Some(getter) = &prop.getter {
+                scannable.push((prop_name, getter));
+            }
+            if let Some(setter) = &prop.setter {
+                scannable.push((prop_name, setter));
+            }
+        }
+        for (method_name, method) in scannable {
             let self_name = &method.params[0];
             fn scan(
                 stmts: &[PyStmt],
@@ -9662,6 +11678,7 @@ fn collect_classes(
                 method_name: &str,
                 method: &MethodInfo,
                 display: &str,
+                property_names: &[String],
                 fields: &mut Vec<FieldInfo>,
                 field_index: &mut HashMap<String, usize>,
                 indexed_fields: &mut Vec<(String, usize, String)>,
@@ -9671,6 +11688,7 @@ fn collect_classes(
                     match &stmt.kind {
                         PyStmtKind::AssignAttr { obj, attr, expr } => {
                             if matches!(&obj.kind, PyExprKind::Name(name) if name == self_name)
+                                && !property_names.contains(attr)
                             {
                                 let (kind, param) = if let PyExprKind::List(items)
                                 | PyExprKind::Tuple(items) = &expr.kind
@@ -9822,6 +11840,7 @@ fn collect_classes(
                         }
                         PyStmtKind::AugAssignAttr { obj, attr, expr, .. } => {
                             if matches!(&obj.kind, PyExprKind::Name(name) if name == self_name)
+                                && !property_names.contains(attr)
                                 && !field_index.contains_key(attr)
                             {
                                 field_index.insert(attr.clone(), fields.len());
@@ -9849,13 +11868,13 @@ fn collect_classes(
                         }
                         PyStmtKind::If { branches, els } => {
                             for (_, body) in branches {
-                                scan(body, self_name, method_name, method, display, fields, field_index, indexed_fields)?;
+                                scan(body, self_name, method_name, method, display, property_names, fields, field_index, indexed_fields)?;
                             }
-                            scan(els, self_name, method_name, method, display, fields, field_index, indexed_fields)?;
+                            scan(els, self_name, method_name, method, display, property_names, fields, field_index, indexed_fields)?;
                         }
                         PyStmtKind::While { body, .. }
                         | PyStmtKind::For { body, .. } => {
-                            scan(body, self_name, method_name, method, display, fields, field_index, indexed_fields)?;
+                            scan(body, self_name, method_name, method, display, property_names, fields, field_index, indexed_fields)?;
                         }
                         _ => {}
                     }
@@ -9868,6 +11887,7 @@ fn collect_classes(
                 method_name,
                 method,
                 &display,
+                &property_names,
                 &mut fields,
                 &mut field_index,
                 &mut indexed_fields,
@@ -9887,6 +11907,56 @@ fn collect_classes(
                 field.param_owner = Some(name.clone());
             }
         }
+        // A setter whose getter returns u16, or that stores
+        // its value into a u16 field, takes a u16 value (so
+        // obj.prop += 1 feeds the getter result back in).
+        for (_, prop) in &mut properties {
+            let getter16 = prop
+                .getter
+                .as_ref()
+                .is_some_and(|getter| getter.return16);
+            if let Some(setter) = &mut prop.setter {
+                let value_name = setter.params.get(1).cloned();
+                let stores_u16 = value_name.is_some_and(|value_name| {
+                    fn scan(
+                        stmts: &[PyStmt],
+                        self_name: &str,
+                        value_name: &str,
+                        fields: &[FieldInfo],
+                    ) -> bool {
+                        stmts.iter().any(|stmt| match &stmt.kind {
+                            PyStmtKind::AssignAttr { obj, attr, expr } => {
+                                matches!(&obj.kind, PyExprKind::Name(n) if n == self_name)
+                                    && matches!(&expr.kind, PyExprKind::Name(n) if n == &value_name)
+                                    && fields.iter().any(|field| {
+                                        &field.name == attr
+                                            && field.kind == FieldKind::U16
+                                    })
+                            }
+                            PyStmtKind::If { branches, els } => {
+                                branches.iter().any(|(_, body)| {
+                                    scan(body, self_name, value_name, fields)
+                                }) || scan(els, self_name, value_name, fields)
+                            }
+                            PyStmtKind::While { body, .. }
+                            | PyStmtKind::For { body, .. } => {
+                                scan(body, self_name, value_name, fields)
+                            }
+                            _ => false,
+                        })
+                    }
+                    scan(
+                        &setter.body,
+                        &setter.params[0].clone(),
+                        &value_name,
+                        &fields,
+                    )
+                });
+                if (getter16 || stores_u16) && setter.param16.len() > 1 {
+                    setter.param16[1] = true;
+                }
+            }
+        }
         bases.insert(name.clone(), base.clone());
         indexed_map.insert(name.clone(), indexed_fields);
         order.push(name.clone());
@@ -9898,8 +11968,10 @@ fn collect_classes(
                 line: stmt.line,
                 file: stmt.file.clone(),
                 own_methods: methods.clone(),
+                own_properties: properties.clone(),
                 own_fields: fields.clone(),
                 methods,
+                properties,
                 fields,
             },
         );
@@ -9982,7 +12054,60 @@ fn collect_classes(
         result?;
         let base_class = classes[&base_name].clone();
         let own_methods = classes[name].own_methods.clone();
+        let own_properties = classes[name].own_properties.clone();
         let own_fields = classes[name].own_fields.clone();
+        // A name is a field, a method or a property, never two
+        // of them across the hierarchy.
+        for (method_name, method) in &own_methods {
+            if base_class.property(method_name).is_some() {
+                set_current_file(&method.file);
+                return Err(err(
+                    method.line,
+                    format!(
+                        "'{method_name}' is a property inherited \
+                         from {}; class {display} cannot also \
+                         define it as a method",
+                        base_class.display
+                    ),
+                ));
+            }
+        }
+        for (prop_name, prop) in &own_properties {
+            if base_class.method(prop_name).is_some() {
+                let line = prop
+                    .getter
+                    .as_ref()
+                    .or(prop.setter.as_ref())
+                    .map(|info| info.line)
+                    .unwrap_or(line);
+                return Err(err(
+                    line,
+                    format!(
+                        "'{prop_name}' is a method inherited from \
+                         {}; class {display} cannot also define \
+                         it as a property",
+                        base_class.display
+                    ),
+                ));
+            }
+            if base_class.field(prop_name).is_some() {
+                let line = prop
+                    .getter
+                    .as_ref()
+                    .or(prop.setter.as_ref())
+                    .map(|info| info.line)
+                    .unwrap_or(line);
+                return Err(err(
+                    line,
+                    format!(
+                        "'{prop_name}' is a field inherited from \
+                         {}; a property cannot shadow it: rename \
+                         the property or the field (self._{prop_name})",
+                        base_class.display
+                    ),
+                ));
+            }
+        }
         // Methods: base order, override keeps the base slot,
         // new methods append in source order.
         let mut methods = base_class.methods.clone();
@@ -9996,12 +12121,40 @@ fn collect_classes(
                 methods.push((method_name, method));
             }
         }
+        // Properties merge per accessor, in the same order:
+        // overriding only the getter keeps the base setter,
+        // and a subclass may add a setter to an inherited
+        // getter with a plain @name.setter.
+        let mut properties = base_class.properties.clone();
+        for (prop_name, prop) in own_properties {
+            if let Some(slot) = properties
+                .iter_mut()
+                .find(|(existing, _)| existing == &prop_name)
+            {
+                if prop.getter.is_some() {
+                    slot.1.getter = prop.getter;
+                }
+                if prop.setter.is_some() {
+                    slot.1.setter = prop.setter;
+                }
+            } else {
+                properties.push((prop_name, prop));
+            }
+        }
         // Fields: base fields first, then new fields from this
         // class. Assigning an inherited field in a subclass
         // method reconciles with the base field instead of
-        // creating a second slot.
+        // creating a second slot. Assigning an inherited
+        // property (self.percent = x in a subclass __init__)
+        // is a setter call, not a field, so it drops out here.
         let mut fields = base_class.fields.clone();
         for own in own_fields {
+            if base_class.property(&own.name).is_some()
+                || properties.iter().any(|(prop, _)| prop == &own.name)
+                    && base_class.field(&own.name).is_none()
+            {
+                continue;
+            }
             if let Some(existing) =
                 fields.iter_mut().find(|field| field.name == own.name)
             {
@@ -10050,6 +12203,7 @@ fn collect_classes(
         let class = classes.get_mut(name).unwrap();
         class.base = Some(base_name);
         class.methods = methods;
+        class.properties = properties;
         class.fields = fields;
         resolved.insert(name.to_string());
         Ok(())
@@ -10270,7 +12424,10 @@ struct Desugar {
     classes: HashMap<String, ClassInfo>,
     instances: HashMap<String, InstanceInfo>,
     generated: Vec<PyStmt>,
-    generated_names: HashSet<String>,
+    /// Generated function name -> identity that claimed it,
+    /// so a property getter never collides with a method
+    /// that happens to share its generated name.
+    generated_names: HashMap<String, String>,
     /// Names of pin/ADC/PWM/UART objects created at the top level, to
     /// tell `Led(led_existente)` from `Led(5)`.
     hardware_objects: HashMap<String, FieldKind>,
@@ -10394,18 +12551,24 @@ impl Desugar {
         line: usize,
         file: &str,
     ) -> Result<String, String> {
-        let canonical = self.instances[instance].canonical.clone();
-        let instance_class = self.instances[instance].class_name.clone();
         let class = &self.classes[start_class];
         let Some(method_info) = class.method(method).cloned() else {
             set_current_file(file);
             let mut available: Vec<&String> =
                 class.methods.iter().map(|(name, _)| name).collect();
             available.sort();
+            let property_hint = if class.property(method).is_some() {
+                format!(
+                    "; '{method}' is a property: read it without \
+                     parentheses (obj.{method})"
+                )
+            } else {
+                String::new()
+            };
             return Err(err(
                 line,
                 format!(
-                    "class {} has no method '{method}'{}",
+                    "class {} has no method '{method}'{}{property_hint}",
                     class.display,
                     if available.is_empty() {
                         String::new()
@@ -10422,19 +12585,98 @@ impl Desugar {
                 ),
             ));
         };
+        self.ensure_generated(instance, method, &method_info)
+    }
+
+    /// The generated function behind a property access:
+    /// `obj.percent` calls the getter, `obj.percent = x` the
+    /// setter, resolved from `start_class` (the instance's
+    /// class, or the base for `super().percent`).
+    fn ensure_property_from(
+        &mut self,
+        instance: &str,
+        start_class: &str,
+        prop: &str,
+        setter: bool,
+        line: usize,
+        file: &str,
+    ) -> Result<String, String> {
+        let class = &self.classes[start_class];
+        let display = class.display.clone();
+        let Some(info) = class.property(prop).cloned() else {
+            set_current_file(file);
+            return Err(err(
+                line,
+                format!("class {display} has no property '{prop}'"),
+            ));
+        };
+        let accessor = if setter { &info.setter } else { &info.getter };
+        let Some(method_info) = accessor.clone() else {
+            set_current_file(file);
+            return Err(err(
+                line,
+                if setter {
+                    format!(
+                        "property '{prop}' of class {display} is \
+                         read-only: it has a getter but no \
+                         @{prop}.setter"
+                    )
+                } else {
+                    format!(
+                        "property '{prop}' of class {display} is \
+                         write-only: it has a setter but no \
+                         @property getter"
+                    )
+                },
+            ));
+        };
+        let segment = format!(
+            "{prop}__{}",
+            if setter { "set" } else { "get" }
+        );
+        self.ensure_generated(instance, &segment, &method_info)
+    }
+
+    /// Generate (once) the plain function behind one method or
+    /// property accessor of one instance, and return its name.
+    /// `segment` is the method name, or `name__get`/`name__set`
+    /// for a property accessor.
+    fn ensure_generated(
+        &mut self,
+        instance: &str,
+        segment: &str,
+        method_info: &MethodInfo,
+    ) -> Result<String, String> {
+        let canonical = self.instances[instance].canonical.clone();
+        let instance_class = self.instances[instance].class_name.clone();
         let owner = method_info.owner.clone();
-        let function_name =
-            Self::method_function_name(&owner, method, &canonical);
-        if self.generated_names.contains(&function_name) {
-            return Ok(function_name);
+        let method = segment;
+        let identity = format!("{owner}/{segment}/{canonical}");
+        let base_name =
+            Self::method_function_name(&owner, segment, &canonical);
+        let mut function_name = base_name.clone();
+        let mut suffix = 2;
+        loop {
+            match self.generated_names.get(&function_name) {
+                Some(existing) if existing == &identity => {
+                    return Ok(function_name);
+                }
+                Some(_) => {
+                    function_name = format!("{base_name}_{suffix}");
+                    suffix += 1;
+                }
+                None => break,
+            }
         }
-        self.generated_names.insert(function_name.clone());
+        self.generated_names
+            .insert(function_name.clone(), identity);
         // Parameters: drop self, and drop __init__ parameters that
         // became hardware fields (the pin object is created at
         // the instantiation site, not passed in).
         let instance_info = self.instances[&canonical].clone();
         let mut params: Vec<String> = Vec::new();
         let mut param16: Vec<bool> = Vec::new();
+        let mut defaults: Vec<Option<PyExpr>> = Vec::new();
         for (index, param) in method_info.params[1..].iter().enumerate() {
             let consumed = method == "__init__"
                 && self.init_param_consumed(
@@ -10459,6 +12701,9 @@ impl Desugar {
                     method_info.param16.get(index + 1).copied().unwrap_or(false)
                         || field16,
                 );
+                defaults.push(
+                    method_info.defaults.get(index + 1).cloned().flatten(),
+                );
             }
         }
         let method_return16 = method_info.return16;
@@ -10479,7 +12724,9 @@ impl Desugar {
                 name: function_name.clone(),
                 params,
                 param16,
+                defaults,
                 return16: method_return16,
+                decorators: Vec::new(),
                 body,
             },
             line: method_line,
@@ -10519,7 +12766,7 @@ impl Desugar {
                     "class {name} is only allowed at the top level of a file"
                 ),
             )),
-            PyStmtKind::Def { name, params, param16, return16, body } => {
+            PyStmtKind::Def { name, params, param16, defaults, return16, decorators, body } => {
                 let inner = DsScope {
                     params: params.iter().cloned().collect(),
                     self_instance: None,
@@ -10531,7 +12778,9 @@ impl Desugar {
                     name: name.clone(),
                     params: params.clone(),
                     param16: param16.clone(),
+                    defaults: defaults.clone(),
                     return16: *return16,
+                    decorators: decorators.clone(),
                     body: self.desugar_stmts(body, &inner)?,
                 })])
             }
@@ -10710,6 +12959,120 @@ impl Desugar {
             .map(|info| info.canonical.clone())
     }
 
+    /// If `obj` is `super()` inside a subclass method, the
+    /// instance and the base class to resolve against.
+    fn super_target(
+        &self,
+        obj: &PyExpr,
+        line: usize,
+        scope: &DsScope,
+    ) -> Result<Option<(String, String)>, String> {
+        let PyExprKind::Call { func, args, kwargs } = &obj.kind else {
+            return Ok(None);
+        };
+        if !matches!(&func.kind, PyExprKind::Name(name) if name == "super") {
+            return Ok(None);
+        }
+        if !args.is_empty() || !kwargs.is_empty() {
+            return Err(err(
+                line,
+                "super() takes no arguments here: \
+                 super().__init__(...) / super().method(...)",
+            ));
+        }
+        let (Some(instance), Some(owner)) =
+            (&scope.self_instance, &scope.self_class)
+        else {
+            return Err(err(
+                line,
+                "super() is only available inside a method of a \
+                 subclass: super().__init__(...) / \
+                 super().method(...)",
+            ));
+        };
+        let Some(base) = self.classes[owner].base.clone() else {
+            return Err(err(
+                line,
+                format!(
+                    "super() in class {}: it has no base class to call",
+                    self.classes[owner].display
+                ),
+            ));
+        };
+        Ok(Some((instance.clone(), base)))
+    }
+
+    /// `obj.prop = value` / `obj.prop += value` through the
+    /// setter; the augmented form reads through the getter
+    /// first, each side evaluated once.
+    fn property_assign(
+        &mut self,
+        instance: &str,
+        start_class: &str,
+        attr: &str,
+        expr: &PyExpr,
+        aug_op: Option<PyBinOp>,
+        stmt: &PyStmt,
+        scope: &DsScope,
+    ) -> Result<Vec<PyStmt>, String> {
+        let line = stmt.line;
+        let setter = self.ensure_property_from(
+            instance,
+            start_class,
+            attr,
+            true,
+            line,
+            &stmt.file,
+        )?;
+        let value = self.desugar_expr(expr, scope)?;
+        let value = match aug_op {
+            None => value,
+            Some(op) => {
+                let getter = self.ensure_property_from(
+                    instance,
+                    start_class,
+                    attr,
+                    false,
+                    line,
+                    &stmt.file,
+                )?;
+                PyExpr {
+                    kind: PyExprKind::Bin(
+                        Box::new(PyExpr {
+                            kind: PyExprKind::Call {
+                                func: Box::new(PyExpr {
+                                    kind: PyExprKind::Name(getter),
+                                    line,
+                                }),
+                                args: Vec::new(),
+                                kwargs: Vec::new(),
+                            },
+                            line,
+                        }),
+                        op,
+                        Box::new(value),
+                    ),
+                    line,
+                }
+            }
+        };
+        Ok(vec![PyStmt {
+            kind: PyStmtKind::ExprStmt(PyExpr {
+                kind: PyExprKind::Call {
+                    func: Box::new(PyExpr {
+                        kind: PyExprKind::Name(setter),
+                        line,
+                    }),
+                    args: vec![value],
+                    kwargs: Vec::new(),
+                },
+                line,
+            }),
+            line,
+            file: stmt.file.clone(),
+        }])
+    }
+
     fn assign_attr(
         &mut self,
         obj: &PyExpr,
@@ -10721,6 +13084,22 @@ impl Desugar {
     ) -> Result<Vec<PyStmt>, String> {
         let line = stmt.line;
         set_current_file(&stmt.file);
+        // super().prop = value: the base setter.
+        if let Some((instance, base)) = self.super_target(obj, line, scope)? {
+            if self.classes[&base].property(attr).is_some() {
+                return self.property_assign(
+                    &instance, &base, attr, expr, aug_op, stmt, scope,
+                );
+            }
+            return Err(err(
+                line,
+                format!(
+                    "class {} has no property '{attr}' to assign \
+                     through super()",
+                    self.classes[&base].display
+                ),
+            ));
+        }
         let Some(instance) = self.resolve_instance(obj, scope) else {
             let target = match &obj.kind {
                 PyExprKind::Name(name) => name.clone(),
@@ -10735,9 +13114,18 @@ impl Desugar {
             ));
         };
         let class = self.class_of(&instance);
+        if class.property(attr).is_some() {
+            let class_name = self.instances[&instance].class_name.clone();
+            return self.property_assign(
+                &instance, &class_name, attr, expr, aug_op, stmt, scope,
+            );
+        }
         let Some(field) = class.field(attr) else {
             let mut available: Vec<&str> =
                 class.fields.iter().map(|field| field.name.as_str()).collect();
+            available.extend(
+                class.properties.iter().map(|(name, _)| name.as_str()),
+            );
             available.sort();
             return Err(err(
                 line,
@@ -10885,35 +13273,34 @@ impl Desugar {
                  top level of the file (not inside a def, if or loop)",
             ));
         }
-        if !kwargs.is_empty() {
-            return Err(err(
-                line,
-                "keyword arguments are not supported when creating \
-                 an instance; pass them in order",
-            ));
-        }
         let class = self.classes[class_name].clone();
         let display = class.display.clone();
         // The effective __init__ may be inherited: its owner is
         // the class that defines it.
         let init = effective_init(&self.classes, class_name);
-        let (init_owner, init_params): (Option<String>, Vec<String>) =
-            match &init {
-                Some((owner, init)) => {
-                    (Some(owner.clone()), init.params[1..].to_vec())
-                }
-                None => (None, Vec::new()),
-            };
-        if args.len() != init_params.len() {
-            return Err(err(
-                line,
-                format!(
-                    "class {display} __init__ expects {} argument(s), got {}",
-                    init_params.len(),
-                    args.len()
-                ),
-            ));
-        }
+        let (init_owner, init_params, init_defaults): (
+            Option<String>,
+            Vec<String>,
+            Vec<Option<PyExpr>>,
+        ) = match &init {
+            Some((owner, init)) => (
+                Some(owner.clone()),
+                init.params[1..].to_vec(),
+                init.defaults[1..].to_vec(),
+            ),
+            None => (None, Vec::new(), Vec::new()),
+        };
+        // Keyword arguments bind by parameter name and
+        // defaults fill the rest, like any call.
+        let bound = bind_arguments(
+            &format!("class {display} __init__"),
+            &init_params,
+            &init_defaults,
+            args,
+            kwargs,
+            line,
+        )?;
+        let args = &bound;
         // Resolve field kinds for this instance and collect the
         // hardware objects to create here. A parameter may feed
         // a field directly or through super().__init__(...)
@@ -11427,13 +13814,6 @@ impl Desugar {
         line: usize,
         scope: &DsScope,
     ) -> Result<PyExpr, String> {
-        if !kwargs.is_empty() {
-            return Err(err(
-                line,
-                "keyword arguments are not supported in method \
-                 calls; pass them in order",
-            ));
-        }
         let (Some(instance), Some(owner)) =
             (&scope.self_instance, &scope.self_class)
         else {
@@ -11456,23 +13836,23 @@ impl Desugar {
                 ),
             ));
         };
-        let expected = self.classes[&base]
-            .method(method)
-            .map(|info| info.params.len() - 1);
+        let signature = self.classes[&base].method(method).map(|info| {
+            (info.params[1..].to_vec(), info.defaults[1..].to_vec())
+        });
         let function_name =
             self.ensure_method_from(&instance, &base, method, line, &current_file_string())?;
-        if let Some(expected) = expected {
-            if expected != args.len() {
-                return Err(err(
-                    line,
-                    format!(
-                        "method '{method}' expects {expected} \
-                         argument(s), got {}",
-                        args.len()
-                    ),
-                ));
-            }
-        }
+        let bound = match &signature {
+            Some((params, defaults)) => bind_arguments(
+                &format!("method '{method}'"),
+                params,
+                defaults,
+                args,
+                kwargs,
+                line,
+            )?,
+            None => args.to_vec(),
+        };
+        let args = &bound;
         // Drop consumed __init__ arguments: the hardware/string
         // object was already created at the instantiation site.
         let mut kept_args: Vec<PyExpr> = Vec::new();
@@ -11577,23 +13957,68 @@ impl Desugar {
                 Ok(expr.clone())
             }
             PyExprKind::Attr(obj, attr) => {
-                if let PyExprKind::Call { func: inner, .. } = &obj.kind {
-                    if matches!(&inner.kind, PyExprKind::Name(name) if name == "super")
-                    {
-                        return Err(err(
+                // super().prop: the base getter.
+                if let Some((instance, base)) =
+                    self.super_target(obj, line, scope)?
+                {
+                    if self.classes[&base].property(attr).is_some() {
+                        let getter = self.ensure_property_from(
+                            &instance,
+                            &base,
+                            attr,
+                            false,
                             line,
-                            format!(
-                                "super().{attr} needs a call: \\
-                                 super().{attr}(...)"
-                            ),
-                        ));
+                            &current_file_string(),
+                        )?;
+                        return Ok(PyExpr {
+                            kind: PyExprKind::Call {
+                                func: Box::new(PyExpr {
+                                    kind: PyExprKind::Name(getter),
+                                    line,
+                                }),
+                                args: Vec::new(),
+                                kwargs: Vec::new(),
+                            },
+                            line,
+                        });
                     }
+                    return Err(err(
+                        line,
+                        format!(
+                            "super().{attr} needs a call: \
+                             super().{attr}(...) (or define it as a \
+                             @property in the base class)"
+                        ),
+                    ));
                 }
                 // self.pin / obj.pin as a base for a method call
                 // is handled in the Call arm; here it is a field
-                // read.
+                // or property read.
                 if let Some(instance) = self.resolve_instance(obj, scope) {
                     let class = self.class_of(&instance);
+                    if class.property(attr).is_some() {
+                        let class_name =
+                            self.instances[&instance].class_name.clone();
+                        let getter = self.ensure_property_from(
+                            &instance,
+                            &class_name,
+                            attr,
+                            false,
+                            line,
+                            &current_file_string(),
+                        )?;
+                        return Ok(PyExpr {
+                            kind: PyExprKind::Call {
+                                func: Box::new(PyExpr {
+                                    kind: PyExprKind::Name(getter),
+                                    line,
+                                }),
+                                args: Vec::new(),
+                                kwargs: Vec::new(),
+                            },
+                            line,
+                        });
+                    }
                     if class.method(attr).is_some() {
                         return Err(err(
                             line,
@@ -11679,14 +14104,18 @@ impl Desugar {
                 if let PyExprKind::Attr(obj, method) = &func.kind {
                     // obj.method(...) / self.method(...)
                     if let Some(instance) = self.resolve_instance(obj, scope) {
-                        if !kwargs.is_empty() {
+                        let class = self.class_of(&instance);
+                        if class.property(method).is_some() {
                             return Err(err(
                                 line,
-                                "keyword arguments are not supported \
-                                 in method calls; pass them in order",
+                                format!(
+                                    "'{method}' is a property of class \
+                                     {}, not a method: read it without \
+                                     parentheses (obj.{method})",
+                                    class.display
+                                ),
                             ));
                         }
-                        let class = self.class_of(&instance);
                         if let Some(field) = class.field(method) {
                             let kind = self
                                 .field_kind(&instance, method)
@@ -11709,34 +14138,36 @@ impl Desugar {
                                 ),
                             ));
                         }
-                        let expected = class
-                            .method(method)
-                            .map(|info| info.params.len() - 1);
+                        let signature = class.method(method).map(|info| {
+                            (
+                                info.params[1..].to_vec(),
+                                info.defaults[1..].to_vec(),
+                            )
+                        });
                         let function_name = self.ensure_method(
                             &instance,
                             method,
                             line,
                             &current_file_string(),
                         )?;
-                        if let Some(expected) = expected {
-                            if expected != args.len() {
-                                return Err(err(
-                                    line,
-                                    format!(
-                                        "method '{method}' expects \
-                                         {expected} argument(s), got {}",
-                                        args.len()
-                                    ),
-                                ));
-                            }
-                        }
+                        let bound = match &signature {
+                            Some((params, defaults)) => bind_arguments(
+                                &format!("method '{method}'"),
+                                params,
+                                defaults,
+                                args,
+                                kwargs,
+                                line,
+                            )?,
+                            None => args.to_vec(),
+                        };
                         return Ok(PyExpr {
                             kind: PyExprKind::Call {
                                 func: Box::new(PyExpr {
                                     kind: PyExprKind::Name(function_name),
                                     line,
                                 }),
-                                args: args
+                                args: bound
                                     .iter()
                                     .map(|arg| self.desugar_expr(arg, scope))
                                     .collect::<Result<Vec<_>, _>>()?,
@@ -11869,6 +14300,37 @@ impl Desugar {
                 ),
                 line,
             }),
+            PyExprKind::Invert(inner) => Ok(PyExpr {
+                kind: PyExprKind::Invert(Box::new(
+                    self.desugar_expr(inner, scope)?,
+                )),
+                line,
+            }),
+            PyExprKind::FString(parts) => {
+                let mut new_parts = Vec::new();
+                for part in parts {
+                    match part {
+                        FPart::Lit(text) => {
+                            new_parts.push(FPart::Lit(text.clone()));
+                        }
+                        FPart::Expr(inner, spec) => {
+                            new_parts.push(FPart::Expr(
+                                Box::new(self.desugar_expr(inner, scope)?),
+                                *spec,
+                            ));
+                        }
+                    }
+                }
+                Ok(PyExpr { kind: PyExprKind::FString(new_parts), line })
+            }
+            PyExprKind::Select { cond, then, els } => Ok(PyExpr {
+                kind: PyExprKind::Select {
+                    cond: Box::new(self.desugar_expr(cond, scope)?),
+                    then: Box::new(self.desugar_expr(then, scope)?),
+                    els: Box::new(self.desugar_expr(els, scope)?),
+                },
+                line,
+            }),
             _ => Ok(expr.clone()),
         }
     }
@@ -11890,7 +14352,7 @@ fn desugar_classes(stmts: Vec<PyStmt>) -> Result<Vec<PyStmt>, String> {
             classes,
             instances: HashMap::new(),
             generated: Vec::new(),
-            generated_names: HashSet::new(),
+            generated_names: HashMap::new(),
             hardware_objects: HashMap::new(),
         };
         let scope = DsScope {
@@ -11912,7 +14374,7 @@ fn desugar_classes(stmts: Vec<PyStmt>) -> Result<Vec<PyStmt>, String> {
         classes,
         instances: HashMap::new(),
         generated: Vec::new(),
-        generated_names: HashSet::new(),
+        generated_names: HashMap::new(),
         hardware_objects,
     };
     // Pre-register top-level instances so a def written before
@@ -11929,7 +14391,7 @@ fn desugar_classes(stmts: Vec<PyStmt>) -> Result<Vec<PyStmt>, String> {
             }
             continue;
         }
-        let PyExprKind::Call { func, args, .. } = &expr.kind else {
+        let PyExprKind::Call { func, args, kwargs } = &expr.kind else {
             continue;
         };
         let PyExprKind::Name(class_name) = &func.kind else {
@@ -11939,13 +14401,30 @@ fn desugar_classes(stmts: Vec<PyStmt>) -> Result<Vec<PyStmt>, String> {
             continue;
         };
         let init = effective_init(&desugar.classes, class_name);
-        let (init_owner, init_params): (Option<String>, Vec<String>) =
-            match &init {
-                Some((owner, init)) => {
-                    (Some(owner.clone()), init.params[1..].to_vec())
-                }
-                None => (None, Vec::new()),
-            };
+        let (init_owner, init_params, init_defaults): (
+            Option<String>,
+            Vec<String>,
+            Vec<Option<PyExpr>>,
+        ) = match &init {
+            Some((owner, init)) => (
+                Some(owner.clone()),
+                init.params[1..].to_vec(),
+                init.defaults[1..].to_vec(),
+            ),
+            None => (None, Vec::new(), Vec::new()),
+        };
+        // Best effort: a binding error is reported properly
+        // when the instantiation statement is desugared below.
+        let bound = bind_arguments(
+            "class __init__",
+            &init_params,
+            &init_defaults,
+            args,
+            kwargs,
+            stmt.line,
+        )
+        .unwrap_or_else(|_| args.clone());
+        let args = &bound;
         let mut field_kinds: HashMap<String, FieldKind> = HashMap::new();
         for (index, param) in init_params.iter().enumerate() {
             let Some(arg) = args.get(index) else { break };
@@ -12141,9 +14620,18 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
                 name,
                 params,
                 param16,
+                defaults,
                 return16,
+                decorators,
                 ..
             } => {
+                if !decorators.is_empty() {
+                    return Err(err(
+                        stmt.line,
+                        "@property/@name.setter only go on methods \
+                         inside a class, not on a top-level def",
+                    ));
+                }
                 // Generated names (imported modules, class
                 // methods) carry the reserved prefixes on purpose.
                 if !name.starts_with("__mod_") && !name.starts_with("__cls_") {
@@ -12163,6 +14651,7 @@ fn translate(stmts: &[PyStmt]) -> Result<Program, String> {
                     FnSig {
                         params: params.clone(),
                         param16: param16.clone(),
+                        defaults: defaults.clone(),
                         return16: *return16,
                     },
                 );

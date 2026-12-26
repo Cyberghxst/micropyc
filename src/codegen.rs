@@ -439,6 +439,11 @@ fn collect_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
                 in_expr(left, out);
                 in_expr16(count, out);
             }
+            Expr::Select { cond, then, els } => {
+                in_cond(cond, out);
+                in_expr(then, out);
+                in_expr(els, out);
+            }
             _ => {}
         }
     }
@@ -641,6 +646,11 @@ fn uses_arith(stmts: &[Stmt]) -> (bool, bool) {
             }
             Expr::Index { index, .. } => in_expr(index, out),
             Expr::LowByte(inner) => in_expr16(inner, out),
+            Expr::Select { cond, then, els } => {
+                in_cond(cond, out);
+                in_expr(then, out);
+                in_expr(els, out);
+            }
             _ => {}
         }
     }
@@ -2413,6 +2423,49 @@ impl Codegen {
                 self.asm.emit(
                     "MOVF RCREG,W ; received byte".to_string(),
                     asm::movf_w(RCREG),
+                );
+                Ok(())
+            }
+            Expr::Select { cond, then, els } => {
+                // The condition comparison reuses __cmp, which an
+                // enclosing comparison may have parked its left
+                // side in (string == f-string digits). Save it in
+                // this depth's temporary and restore it after,
+                // parking the result one temporary deeper.
+                let scratch = self.scratch();
+                if depth + 1 >= scratch.temp_count {
+                    return Err("expression nested too deeply".to_string());
+                }
+                let save = scratch.temp_base + depth;
+                let result = save + 1;
+                self.asm.emit(
+                    "MOVF __cmp,W ; select: save comparison slot".to_string(),
+                    asm::movf_w(scratch.cmp),
+                );
+                self.asm.emit(
+                    format!("MOVWF __tmp{depth}"),
+                    asm::movwf(save),
+                );
+                let else_label = self.fresh_label("select_else");
+                let end_label = self.fresh_label("select_end");
+                self.jump_if_false(cond, &else_label)?;
+                self.expr(then, depth + 1)?;
+                self.asm.goto(&end_label);
+                self.asm.label(&else_label);
+                self.expr(els, depth + 1)?;
+                self.asm.label(&end_label);
+                self.asm.emit(
+                    format!("MOVWF __tmp{} ; select result", depth + 1),
+                    asm::movwf(result),
+                );
+                self.asm.emit(
+                    format!("MOVF __tmp{depth},W ; select: restore __cmp"),
+                    asm::movf_w(save),
+                );
+                self.asm.emit("MOVWF __cmp".to_string(), asm::movwf(scratch.cmp));
+                self.asm.emit(
+                    format!("MOVF __tmp{},W ; select done", depth + 1),
+                    asm::movf_w(result),
                 );
                 Ok(())
             }

@@ -3,7 +3,7 @@
 //! codes, ==/!= comparison, concatenation and repetition,
 //! ord()/chr(), upper()/lower() of literals, class fields and
 //! module constants, and clear errors for everything that would
-//! need a runtime string library (methods, f-strings, growth).
+//! need a runtime string library (methods, growth).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -251,8 +251,9 @@ fn module_string_constant_and_variable() {
 
 #[test]
 fn fstrings_and_ram_errors_are_clear() {
-    assert!(err("x = 1\nmessage = f\"value {x}\"\n")
-        .contains("f-strings are not supported"));
+    ok("x = 1\nmessage = f\"value {x}\"\n");
+    assert!(err("x = 1\nmessage = f\"value {x:.2f}\"\n")
+        .contains("format spec"));
     let big = format!("message = \"{}\"\n", "a".repeat(65));
     assert!(err(&big).contains("cannot fit"));
     let two = format!(

@@ -298,8 +298,11 @@ while True:
   / `(7, 8)`. Decimal conversion is a compiler subroutine
   (`__uart_print_u16`, repeated subtraction of 10000/1000/100/10,
   since the PIC16 has no divide); the tests simulate it for
-  0, 9, 10, 99, 100, 255, 1000 and 65535. **No f-strings** yet:
-  `print("value:", value)` covers the same ground.
+  0, 9, 10, 99, 100, 255, 1000 and 65535. **f-strings** work too:
+  `print(f"value: {value}")` streams the literal parts and the
+  number's exact digits (see *f-strings* in the strings section);
+  with no UART created, that first `print` configures the 9600
+  default just like a plain `print`.
 - **Writing**: `uart.write("hello")` (literal, string variable or
   concatenation), `uart.write([72, 105])` or a named list/tuple of
   byte codes, and `uart.writechar(code)` for one byte code or a
@@ -602,7 +605,20 @@ for i in range(1, 5):     # 1, 2, 3, 4
 - `def name(param1, param2):` with `return expr` or a bare `return`
   (returns 0, same as reaching the end of the body). Definitions go
   only at the top level, but can be before or after the code that
-  calls them. No default values or `*args`. Parameters are private
+  calls them. **Default values and keyword arguments** work like
+  Python: `def blink(times=3, wait=200):` can be called as
+  `blink()`, `blink(5)`, `blink(wait=500)` or `blink(5, wait=500)`,
+  and the same holds for methods and class constructors
+  (`Sensor(scale=100)`). Defaults are compile-time constants: a
+  `u8`/`u16` literal (a default above 255 makes the parameter
+  `u16`) or a fixed string (mainly useful stored into a class
+  field, `def __init__(self, name="led"):`). Parameters with
+  defaults go last, as in Python. Clear errors, all with line
+  numbers: a missing required argument, an unknown keyword, the
+  same argument given twice (`blink(1, times=2)`), a positional
+  argument after a keyword, and `*args`/`**kwargs` in a definition
+  or a call (there is no runtime argument tuple on the PIC).
+  Parameters are private
   slots of each function, `u8` by default or `u16` with an
   annotation (`def double(n: u16) -> u16:`; the `u16` return is
   also inferred, see the 16-bit section). A parameter can share a
@@ -764,6 +780,40 @@ while True:
   (`same = red` is the same object).
 - Classes can also live in a library and be imported:
   `from things import Led`.
+- **`@property`**: a getter read like a field, with an optional
+  setter written like one:
+  ```python
+  class Gauge:
+      def __init__(self):
+          self._level = 0
+
+      @property
+      def level(self):
+          return self._level
+
+      @level.setter
+      def level(self, value):
+          self._level = value
+
+  gauge = Gauge()
+  gauge.level = 40     # calls the setter
+  gauge.level += 2     # getter, add, setter
+  x = gauge.level      # calls the getter, no parentheses
+  ```
+  Keep the real value in a backing field (`self._level`); reading
+  `self.level` inside its own getter is a clear recursion error.
+  A property with only a getter is read-only (assigning it is a
+  clear error), one with only a setter cannot be read, and
+  `obj.level()` is an error pointing at `obj.level`. Properties
+  are inherited and can be overridden per accessor: overriding
+  only the getter keeps the base setter, a subclass can add a
+  setter to an inherited getter, and `super().level` reads the
+  base getter. A setter whose getter returns `u16` (or that stores
+  into a `u16` field) takes a `u16` value, so `+=` feeds the
+  getter result back in. Every other decorator is a clear error,
+  including `@staticmethod`/`@classmethod` (not implemented: use a
+  plain function or a normal method), and `@property` outside a
+  class too.
 - **Single inheritance**: `class Led(Device):` inherits the base
   fields and methods, can add fields in its own `__init__` and
   override methods (the override wins). Call the base constructor
@@ -788,7 +838,9 @@ while True:
   do not fit, the error says so.
 
 Examples in `examples/classes.py` (`Led` and `Counter` classes, two
-independent Led instances, 132 words) and
+independent Led instances, 132 words), `examples/sugar.py`
+(`@property` percent from an ADC, defaults/kwargs and an f-string,
+439 words) and
 `examples/inheritance.py` (`Device` → `Led`/`Buzzer` sharing
 pin/state, overriding `alarm()`/`toggle()`, `super()` and
 `isinstance`, 150 words), also in the IDE selector.
@@ -925,9 +977,37 @@ shout = "hello".upper()   # upper/lower only on literals
 - `.upper()`/`.lower()` only fold over literals at compile time
   (`"hello".upper()`, `command == "ON".lower()`). The other methods
   (`split`, `strip`, `join`, `format`, `find`...) are clear errors:
-  there is no runtime string library. **No f-strings** for now (a
-  clear error): `print("value:", value)` and concatenation cover
-  the same ground.
+  there is no runtime string library.
+- **f-strings**: `f"value: {x}"` interpolates `u8`/`u16`
+  expressions, fixed strings and `True`/`False`; `{{` and `}}`
+  write literal braces, `f"{x=}"` is the debug form (`x=5`), and an
+  f-string concatenates with adjacent literals
+  (`"value: " f"{x}"`). Two places, two shapes:
+  - In **`print(...)` / `uart.write(...)`** it *streams*: literal
+    parts go out character by character and a plain decimal
+    interpolation reuses `__uart_print_u16`, so the digits are
+    exact, like Python (`x = 5` prints `value: 5`, no padding).
+    A call inside (`f"{sensor.read()}"`) is evaluated once.
+  - **Assigned to a fixed string** (`message = f"value: {x}"`) the
+    length must be known at compile time, so each interpolation
+    reserves its type's maximum digits (`u8` decimal 3, `u16`
+    decimal 5, hex 2/4, binary 8/16, or the format width if
+    larger) and shorter numbers are padded on the left: with
+    `x = 5`, `message` holds `"value:   5"` (10 characters); with
+    `x = 255`, `"value: 255"`. It then compares, indexes and
+    prints like any fixed string (`message == f"value: {x}"`
+    works). If you want the exact digits in a variable, there is
+    no variable-length string on the PIC: print the f-string
+    directly instead.
+  - Format specs: `{x}`, `{x:3d}` (pad with spaces to at least 3),
+    `{x:03d}` (pad with zeros: `005`), `{x:x}` / `{x:04X}` (hex,
+    lower/upper) and `{x:08b}` (binary); width 0–32 is a minimum
+    when streaming and the reserved length when assigned (if
+    larger than the type maximum). Everything else — `{x:.2f}`,
+    alignment (`{x:<5}`), sign (`{x:+d}`), grouping (`{x:,}`),
+    precision, conversions (`{x!r}`), a spec on a string, and
+    interpolating a list/tuple/`None`/float/comparison — is a
+    clear error naming the supported forms.
 - In functions: a top-level string is read and compared from any
   `def`, and one declared inside a `def` is static, like lists. It
   is not passed as a parameter or returned with `return` (pass a
@@ -1002,6 +1082,10 @@ character, 215 words), also in the IDE selector.
 | `y = x << n` | count capped at the width + a `RLF` loop decrementing it |
 | `y = x ** 2` | `x * x`: repeated addition if it fits the small-constant path, else `CALL __mul16` |
 | `if 0 < x < 10:` | two comparisons joined by a short-circuit jump |
+| `def blink(times=3)` + `blink(wait=500)` | defaults/keywords resolved at compile time: the missing arguments are filled with their constants, same `CALL` |
+| `gauge.level` / `gauge.level = 40` | `CALL` to that instance's property getter/setter function |
+| `print(f"value: {x}")` | literal characters via `__uart_putc` + `CALL __uart_print_u16` for the exact digits |
+| `message = f"value: {x}"` | fixed bytes: literal codes + one digit character per reserved position (pad or digit), built with division by 100/10 |
 
 ### Python examples
 
@@ -1047,6 +1131,12 @@ character, 215 words), also in the IDE selector.
   percentage with `*`/`//`, remainder with `%`, a 4-LED bar built
   with `<<` and read out with `>>`/`&`, printed over UART
   (614 words).
+- `examples/sugar.py` — the three syntax sugars together: a
+  `Sensor` class whose `percent` property scales the ADC
+  `read_u16()`, an `offset` property with a setter, a constructor
+  default (`scale=100`), a `report(times=1, wait=500)` function
+  called as `report(wait=250)` and `print(f"level: {sensor.percent}%")`
+  (439 words).
 - `examples/libraries/main.py` — imports: a local `utilities.py`
   library next to main plus the standard `lib/leds.py`, module
   constants and an unused function excluded (100 words). Compile
@@ -1154,7 +1244,10 @@ a time, which is plenty for a single local user.
 - **It is not MicroPython**: there is no interpreter or REPL on the
   PIC, nor dicts or floats (except in `time.sleep`). `print` and
   UART exist, but fixed: one USART on RC6/RC7, 8N1, baud fixed at
-  compile time (9600/19200 at 4 MHz), no `readline()`, no f-strings.
+  compile time (9600/19200 at 4 MHz), no `readline()`. f-strings
+  stream exact digits in `print`/`uart.write` and reserve the
+  type's maximum digits (left-padded) when assigned to a fixed
+  string; only the `d`/`x`/`X`/`b` specs above exist.
   It is
   a subset of Python shaped like MicroPython that compiles to
   `.hex`. Classes are static templates with single inheritance
@@ -1163,7 +1256,11 @@ a time, which is plenty for a single local user.
   instances only at the top level. Lists/tuples/strings are fixed-size (no `append` or
   growing `+=`), are not passed as parameters or returned, and a
   variable index is not checked at runtime. Strings have no runtime
-  methods or f-strings; `upper`/`lower` only fold on literals.
+  runtime methods; `upper`/`lower` only fold on literals.
+  `@property` getters/setters exist; `@staticmethod`,
+  `@classmethod` and every other decorator do not. Default
+  arguments are compile-time constants and there is no
+  `*args`/`**kwargs`.
 - Unsigned `u8` and `u16` integers (no `u32` or floats); digital
   only on ports B, C and D (A/E are the ADC inputs, with the PCFG
   caveat above) and no interrupts. The ADC returns 0–255 with
@@ -1239,3 +1336,10 @@ a time, which is plenty for a single local user.
     constants, 10-bit `read_u16()`, `duty_u16` with a variable and
     `sleep_ms` with a `u16`; `u16.py` example. No `u16` lists for
     now.
+12. ~~**`@property`, f-strings and default arguments**~~ — done on
+    2026-12-25: getters/setters read and written like fields
+    (inherited, overridable per accessor), f-strings streaming
+    exact digits in `print`/`uart.write` and left-padded to the
+    type maximum in a fixed string, and defaults/keyword
+    arguments on functions, methods and constructors; the
+    `sugar.py` example combines all three.

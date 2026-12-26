@@ -224,7 +224,7 @@ fn functions_def_return_calls() {
     assert!(err("return 5\n").contains("outside a function"));
     assert!(err("def f():\n    pass\ndef f():\n    pass\n").contains("already defined"));
     assert!(err("while True:\n    def f():\n        pass\n").contains("top level"));
-    assert!(err("def f(x=1):\n    pass\n").contains("default parameter"));
+    ok("def f(x=1):\n    return x\ny = f()\n");
     // Recursion, direct and mutual, is rejected with the cycle.
     let e = err("def f(n):\n    return f(n)\nx = f(1)\n");
     assert!(e.contains("recursion is not supported: f -> f"), "{e}");
