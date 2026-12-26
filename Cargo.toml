@@ -3,7 +3,7 @@ name = "micropyc"
 version = "0.1.0"
 edition = "2021"
 description = "MicroPython-style compiler for PIC microcontrollers (PIC16F877A), written in Rust."
-license = "MIT"
+license = "Apache-2.0"
 default-run = "micropyc"
 
 [dependencies]

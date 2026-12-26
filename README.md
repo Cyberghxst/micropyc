@@ -1,9 +1,11 @@
 # micropyc
 
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 **micropyc** — *a MicroPython-style compiler for PIC microcontrollers.*
 It compiles **Python / MicroPython-style** code straight to
 **PIC16F877A** machine code (14-bit instruction words) and produces an
-**Intel HEX** file ready to flash. No external tools: it does not use
+**Intel HEX** file for your programmer. No external tools: it does not use
 gpasm or SDCC, the assembler/encoder is built into the project. It is
 written in Rust with no dependencies (`std` only), to learn compilers
 and Rust at the same time.
@@ -19,6 +21,13 @@ and receive over RC6/RC7 (see *UART and print* below).
 
 > micropyc is not affiliated with the official MicroPython project; it
 > only borrows the shape of its syntax.
+
+> **Status: experimental.** The compiler is validated by its test
+> suite (165 tests, including machine-code simulation of arithmetic,
+> UART decimal conversion and control flow), but validation on real
+> PIC16F877A hardware is still in progress: no program has been
+> flashed and run on a physical chip yet. Treat generated `.hex`
+> files as unproven on hardware until that first flash is done.
 
 ```python
 from machine import Pin
@@ -46,11 +55,18 @@ lexer -> parser -> AST -> codegen -> Intel HEX
 > retired, the project moved to MicroPython-style syntax only and was
 > renamed **micropyc** on 2026-12-24, including the GitHub repository.
 
-## Running it
+## Quick start
+
+You need **Rust** (install it with [rustup](https://rustup.rs) if you
+do not have it; any recent stable toolchain works, there are no
+crates to download):
 
 ```sh
-cargo run -- examples/blink.py
-cargo test
+git clone https://github.com/Cyberghxst/micropyc
+cd micropyc
+cargo run -- examples/blink.py     # compile an example to .asm + .hex
+cargo run --bin micropyc-ide       # local IDE at http://127.0.0.1:7878
+cargo test                         # full test suite
 ```
 
 The compiler binary is called `micropyc`
@@ -1167,7 +1183,7 @@ no CDN):
   spaces.
 - An example selector: blink, button, counter, sequence, for,
   functions, search, sensor, motor, classes, inheritance, lists,
-  strings, u16, uart and operators, all `.py`. On open it starts with `blink.py`. Examples are
+  strings, u16, uart, operators and sugar, all `.py`. On open it starts with `blink.py`. Examples are
   read-only starting points: when loaded, the file shows as
   "blink.py (example)" and **Save** asks you for a name, to save your
   copy without touching the example.
@@ -1189,7 +1205,7 @@ no CDN):
   and `-`, and must end in `.py`: no paths, so no file leaves
   `projects/`.
 - A **Download .hex** button: it downloads the last compiled HEX as
-  `program.hex`, ready to flash with your programmer.
+  `program.hex`, for your programmer (see the hardware status note above).
 
 Underneath it is hand-rolled HTTP/1.1 over `std::net::TcpListener`
 (`src/bin/micropyc-ide.rs`; the page lives in `assets/ide.html` and
@@ -1343,3 +1359,8 @@ a time, which is plenty for a single local user.
     type maximum in a fixed string, and defaults/keyword
     arguments on functions, methods and constructors; the
     `sugar.py` example combines all three.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
+Copyright 2026 Jeffrey (Cyberghxst).

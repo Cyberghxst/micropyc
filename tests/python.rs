@@ -16,7 +16,7 @@ fn err(source: &str) -> String {
 
 #[test]
 fn spec_example_compiles() {
-    // The exact shape Jeff asked for.
+    // Canonical usage shape.
     let source = format!(
         "{HEADER}led = Pin(\"RB0\", Pin.OUT)\nbutton = Pin(\"RB1\", Pin.IN)\n\n\
          while True:\n    if button.value():\n        led.on()\n    else:\n\
@@ -439,7 +439,7 @@ fn reserved_names_cannot_be_redefined() {
 
 #[test]
 fn adc_spec_example_compiles() {
-    // The exact shape Jeff asked for.
+    // Canonical usage shape.
     let source = concat!(
         "from machine import ADC, Pin\nimport time\n\n",
         "sensor = ADC(Pin(\"RA0\"))\nled = Pin(\"RB0\", Pin.OUT)\n\n",
@@ -629,7 +629,7 @@ fn sensor_example_word_count_is_stable() {
 
 #[test]
 fn pwm_spec_example_compiles() {
-    // The exact shape Jeff asked for: ramp duty_u8 over range(256).
+    // Ramp duty_u8 over the full range(256).
     let source = concat!(
         "from machine import PWM, Pin\nimport time\n\n",
         "motor = PWM(Pin(\"RC2\"), freq=1000, duty_u16=32768)\n",
