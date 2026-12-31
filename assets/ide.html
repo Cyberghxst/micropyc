@@ -5,18 +5,21 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>micropyc IDE — PIC16F877A</title>
 <style>
+  /* Arduino IDE 2.x inspired dark theme. */
   :root {
-    --bg: #1a1d23;
-    --panel: #22262f;
-    --panel2: #262b36;
-    --border: #363d4d;
-    --text: #d7dce6;
-    --muted: #8b94a7;
-    --accent: #4da3ff;
-    --accent-dark: #2b6cb8;
-    --error: #ff6b6b;
-    --ok: #7ee2a0;
-    --gutter: #5b6478;
+    --bg: #1e1e1e;
+    --panel: #252526;
+    --panel2: #2d2d30;
+    --activity: #333333;
+    --border: #3c3c3c;
+    --text: #d4d4d4;
+    --muted: #9d9d9d;
+    --teal: #00979d;
+    --teal-bright: #00c2cb;
+    --teal-dark: #00777c;
+    --error: #f48771;
+    --ok: #89d185;
+    --gutter: #6e7681;
     --line-h: 1.45;
     --font: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, Menlo, monospace;
     --font-size: 14px;
@@ -24,197 +27,220 @@
   * { box-sizing: border-box; }
   html, body { height: 100%; }
   body {
-    margin: 0;
-    background: var(--bg);
-    color: var(--text);
+    margin: 0; background: var(--bg); color: var(--text);
     font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-    display: flex;
-    flex-direction: column;
+    display: flex; flex-direction: column; overflow: hidden;
   }
-  header {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding: 10px 14px;
-    background: var(--panel);
-    border-bottom: 1px solid var(--border);
+  button, select, input { font: inherit; color: var(--text); }
+  button { cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+
+  /* ---- Top toolbar (Arduino style) ---- */
+  #toolbar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 6px 12px; background: var(--panel);
+    border-bottom: 1px solid var(--border); flex-wrap: wrap;
   }
-  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
-  header h1 .chip { color: var(--muted); font-weight: 400; font-size: 13px; }
-  header .spacer { flex: 1; }
-  label { color: var(--muted); font-size: 13px; }
-  select, button {
-    font: inherit;
-    font-size: 14px;
-    color: var(--text);
-    background: var(--panel2);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 12px;
-    cursor: pointer;
+  .logo { display: flex; align-items: center; gap: 8px; font-weight: 700; color: #fff; }
+  .logo svg { color: var(--teal-bright); }
+  .logo .chip { color: var(--muted); font-weight: 400; font-size: 12px; }
+  .round-btn {
+    width: 36px; height: 36px; border-radius: 50%; border: 2px solid var(--teal);
+    background: transparent; color: var(--teal-bright);
+    display: inline-flex; align-items: center; justify-content: center; padding: 0;
   }
-  button:hover:not(:disabled) { border-color: var(--accent); }
-  button:disabled { opacity: 0.45; cursor: default; }
-  #compileBtn {
-    background: var(--accent-dark);
-    border-color: var(--accent-dark);
-    color: #fff;
-    font-weight: 600;
+  .round-btn:hover:not(:disabled) { background: var(--teal); color: #fff; }
+  .round-btn svg { width: 19px; height: 19px; }
+  .board-box { display: flex; align-items: center; gap: 0; }
+  .board-box select {
+    background: var(--panel2); border: 1px solid var(--border); padding: 6px 8px; font-size: 13px;
   }
-  #compileBtn:hover:not(:disabled) { background: var(--accent); }
-  #status { font-size: 13px; color: var(--muted); min-height: 1em; }
-  #status.ok { color: var(--ok); }
-  #status.error { color: var(--error); }
+  #boardSelect { border-radius: 4px 0 0 4px; color: #fff; }
+  #portSelect { border-radius: 0 4px 4px 0; border-left: none; color: var(--muted); max-width: 230px; }
+  #toolbar .spacer { flex: 1; }
+  #sketchSearch {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 4px;
+    padding: 6px 10px; font-size: 13px; width: 210px;
+  }
+  #sketchSearch:focus { outline: 1px solid var(--teal); }
+
+  /* ---- Workbench ---- */
+  #workbench { flex: 1; display: flex; min-height: 0; }
+
+  /* Activity bar */
+  #activityBar {
+    width: 48px; background: var(--activity); display: flex; flex-direction: column;
+    align-items: stretch; padding-top: 4px; flex: none;
+  }
+  .activity-btn {
+    background: none; border: none; border-left: 2px solid transparent;
+    color: #b8b8b8; height: 46px; display: flex; align-items: center; justify-content: center;
+  }
+  .activity-btn svg { width: 23px; height: 23px; }
+  .activity-btn:hover { color: #fff; }
+  .activity-btn.active { color: #fff; border-left-color: var(--teal-bright); }
+
+  /* Side panel */
+  #sidePanel {
+    width: 248px; flex: none; background: var(--panel); border-right: 1px solid var(--border);
+    overflow-y: auto; padding: 10px; font-size: 13px;
+  }
+  #sidePanel.hidden { display: none; }
+  #sidePanel h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--muted); margin: 2px 0 10px; font-weight: 600;
+  }
+  .side-view.hidden { display: none; }
+  .side-row { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+  .side-btn, #sidePanel select {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 4px;
+    padding: 5px 9px; font-size: 13px;
+  }
+  .side-btn:hover:not(:disabled) { border-color: var(--teal); }
+  #sidePanel select { width: 100%; margin-bottom: 8px; }
+  .item-list { list-style: none; margin: 0; padding: 0; }
+  .item-list li { margin: 0; }
+  .item-list button {
+    width: 100%; text-align: left; background: none; border: none; border-radius: 4px;
+    padding: 5px 8px; font-size: 13px; color: var(--text); font-family: var(--font);
+  }
+  .item-list button:hover { background: var(--panel2); }
+  .item-list button.current { background: rgba(0,151,157,.25); color: #fff; }
+  .side-note { color: var(--muted); line-height: 1.5; }
+  .side-note code { font-family: var(--font); color: var(--teal-bright); }
+
+  /* Editor column */
+  #editorColumn { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #editorTabs { display: flex; background: var(--panel); border-bottom: 1px solid var(--border); }
   #filename {
-    font-family: var(--font);
-    font-size: 13px;
-    color: var(--text);
-    background: var(--panel2);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 10px;
-    white-space: nowrap;
+    font-family: var(--font); font-size: 13px; color: #fff; background: var(--bg);
+    border-top: 2px solid var(--teal); padding: 7px 16px 6px; white-space: nowrap;
   }
-  #filename .dirty { color: var(--accent); }
-  main {
-    flex: 1;
-    display: flex;
-    min-height: 0;
-  }
-  .editor-wrap {
-    flex: 1.1;
-    display: flex;
-    min-width: 0;
-    border-right: 1px solid var(--border);
-    background: #15181e;
-  }
+  #filename .dirty { color: var(--teal-bright); }
+  .editor-wrap { flex: 1; display: flex; min-height: 0; background: var(--bg); }
   #gutter {
-    padding: 12px 8px 12px 12px;
-    text-align: right;
-    color: var(--gutter);
-    font-family: var(--font);
-    font-size: var(--font-size);
-    line-height: var(--line-h);
-    overflow: hidden;
-    user-select: none;
-    white-space: pre;
-    min-width: 3em;
+    padding: 12px 8px 12px 14px; text-align: right; color: var(--gutter);
+    font-family: var(--font); font-size: var(--font-size); line-height: var(--line-h);
+    overflow: hidden; user-select: none; white-space: pre; min-width: 3em;
+    border-right: 1px solid #2a2a2a;
   }
   #gutter .err-line { color: var(--error); font-weight: 700; }
   .code-area { position: relative; flex: 1; min-width: 0; }
   #highlight, #editor {
-    position: absolute;
-    inset: 0;
-    margin: 0;
-    padding: 12px;
-    font-family: var(--font);
-    font-size: var(--font-size);
-    line-height: var(--line-h);
-    tab-size: 2;
-    white-space: pre;
-    overflow: auto;
+    position: absolute; inset: 0; margin: 0; padding: 12px;
+    font-family: var(--font); font-size: var(--font-size); line-height: var(--line-h);
+    tab-size: 2; white-space: pre; overflow: auto;
   }
   #highlight { pointer-events: none; color: var(--text); }
-  #editor {
-    background: transparent;
-    color: transparent;
-    caret-color: var(--text);
-    border: 0;
-    outline: none;
-    resize: none;
+  #editor { background: transparent; color: transparent; caret-color: #fff; border: 0; outline: none; resize: none; }
+  #editor::selection { background: rgba(0,151,157,.4); }
+  .tok-num { color: #b5cea8; }
+  .tok-comment { color: #6a9955; font-style: italic; }
+  .tok-pin { color: #c586c0; }
+  .tok-kw { color: var(--teal-bright); font-weight: 600; }
+  .tok-string { color: #ce9178; }
+
+  /* Bottom panel */
+  #bottomPanel {
+    height: 240px; flex: none; display: flex; flex-direction: column;
+    background: var(--bg); border-top: 1px solid var(--border);
   }
-  #editor::selection { background: rgba(77, 163, 255, 0.35); }
-  .tok-func { color: #82c7ff; font-weight: 600; }
-  .tok-num { color: #ffb86b; }
-  .tok-comment { color: #6a7386; font-style: italic; }
-  .tok-pin { color: #c792ea; }
-  .tok-kw { color: #7ee2a0; }
-  .tok-string { color: #e2c07e; }
-  .output-wrap {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    background: var(--panel);
-  }
-  .tabs {
-    display: flex;
-    gap: 2px;
-    padding: 8px 10px 0;
-    border-bottom: 1px solid var(--border);
-  }
+  .tabs { display: flex; gap: 2px; background: var(--panel); padding: 0 8px; border-bottom: 1px solid var(--border); }
   .tabs button {
-    border-bottom: none;
-    border-radius: 6px 6px 0 0;
-    background: transparent;
-    color: var(--muted);
-    font-family: var(--font);
-    font-size: 13px;
+    background: none; border: none; border-bottom: 2px solid transparent;
+    color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em;
+    padding: 7px 10px 5px; font-family: var(--font);
   }
-  .tabs button.active { background: #15181e; color: var(--text); }
+  .tabs button.active { color: #fff; border-bottom-color: var(--teal-bright); }
   #errorBanner {
-    display: none;
-    margin: 10px;
-    padding: 10px 12px;
-    border: 1px solid var(--error);
-    border-radius: 6px;
-    color: var(--error);
-    background: rgba(255, 107, 107, 0.08);
-    font-family: var(--font);
-    font-size: 13px;
-    white-space: pre-wrap;
-    word-break: break-word;
+    display: none; margin: 8px 12px 0; padding: 8px 10px; cursor: pointer;
+    border: 1px solid var(--error); border-radius: 4px; color: var(--error);
+    background: rgba(244,135,113,.08); font-family: var(--font); font-size: 13px;
+    white-space: pre-wrap; word-break: break-word;
   }
   .output-panels { flex: 1; min-height: 0; position: relative; }
   .output-panels pre {
-    position: absolute;
-    inset: 0;
-    margin: 0;
-    padding: 12px;
-    overflow: auto;
-    font-family: var(--font);
-    font-size: 13px;
-    line-height: var(--line-h);
-    background: #15181e;
-    color: var(--text);
-    white-space: pre;
+    position: absolute; inset: 0; margin: 0; padding: 10px 12px; overflow: auto;
+    font-family: var(--font); font-size: 13px; line-height: var(--line-h);
+    background: var(--bg); color: var(--text); white-space: pre-wrap;
   }
   .output-panels pre.hidden { display: none; }
   .placeholder { color: var(--muted); }
-  footer {
-    padding: 6px 14px;
-    border-top: 1px solid var(--border);
-    color: var(--muted);
-    font-size: 12px;
-    background: var(--panel);
+
+  /* Status bar */
+  #statusBar {
+    display: flex; align-items: center; gap: 16px; padding: 3px 12px;
+    background: var(--teal-dark); color: #fff; font-size: 12px; flex-wrap: wrap;
   }
-  kbd {
-    font-family: var(--font);
-    background: var(--panel2);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 0 4px;
+  #status { min-height: 1em; }
+  #status.error { color: #ffd7d0; font-weight: 600; }
+  #statusBar .spacer { flex: 1; }
+  #statusBar kbd {
+    font-family: var(--font); background: rgba(255,255,255,.18);
+    border-radius: 3px; padding: 0 4px;
   }
   @media (max-width: 800px) {
-    main { flex-direction: column; }
-    .editor-wrap { border-right: none; border-bottom: 1px solid var(--border); min-height: 45%; }
+    #sidePanel { width: 190px; }
+    #bottomPanel { height: 200px; }
+    #sketchSearch { width: 130px; }
   }
 </style>
 </head>
 <body>
-<header>
-  <h1>micropyc <span class="chip">IDE · PIC16F877A</span></h1>
-  <span id="filename" title="Current file">untitled</span>
-  <button id="newBtn">New</button>
-  <button id="saveBtn">Save</button>
-  <button id="saveAsBtn">Save as</button>
-  <label for="fileSelect">Files:</label>
-  <select id="fileSelect"></select>
-  <button id="openBtn" disabled>Open</button>
-  <label for="exampleSelect">Example:</label>
-  <select id="exampleSelect">
-    <option value="" disabled hidden>—</option>
+<header id="toolbar">
+  <span class="logo">
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18.6 6.6a4 4 0 1 0 0 10.8c-3.6 0-6.6-5.4-10.2-5.4a4 4 0 1 0 0-5.4c3.6 0 6.6 5.4 10.2 5.4a4 4 0 0 0 0-5.4z"/></svg>
+    micropyc <span class="chip">IDE</span>
+  </span>
+  <button id="compileBtn" class="round-btn" title="Verify — Compile (Ctrl+Enter)" aria-label="Verify, compile">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5 9.5 18 20 6.5"/></svg>
+  </button>
+  <button id="downloadBtn" class="round-btn" title="Upload — download program.hex for your programmer" aria-label="Download .hex" disabled>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+  </button>
+  <span class="board-box">
+    <select id="boardSelect" title="Board" aria-label="Board">
+      <option selected>PIC16F877A</option>
+    </select>
+    <select id="portSelect" title="Port" aria-label="Port" disabled>
+      <option selected>No port — flash the .hex with your programmer</option>
+    </select>
+  </span>
+  <div class="spacer"></div>
+  <input id="sketchSearch" type="search" placeholder="Search examples…" aria-label="Search examples">
+</header>
+
+<div id="workbench">
+  <nav id="activityBar" aria-label="Views">
+    <button class="activity-btn active" data-view="sketchbook" title="Sketchbook — your files in projects/" aria-label="Sketchbook">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+    </button>
+    <button class="activity-btn" data-view="examples" title="Examples" aria-label="Examples">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6l-3-3z"/><path d="M16 3v3h3M9 13l-2 2 2 2M15 13l2 2-2 2"/></svg>
+    </button>
+    <button class="activity-btn" data-view="libraries" title="Library Manager" aria-label="Libraries">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg>
+    </button>
+  </nav>
+
+  <aside id="sidePanel">
+    <section id="view-sketchbook" class="side-view">
+      <h2>Sketchbook</h2>
+      <div class="side-row">
+        <button id="newBtn" class="side-btn">New</button>
+        <button id="saveBtn" class="side-btn">Save</button>
+        <button id="saveAsBtn" class="side-btn">Save as</button>
+      </div>
+      <label for="fileSelect" class="side-note">Files in projects/</label>
+      <select id="fileSelect"></select>
+      <div class="side-row"><button id="openBtn" class="side-btn" disabled>Open</button></div>
+      <ul id="fileList" class="item-list"></ul>
+    </section>
+    <section id="view-examples" class="side-view hidden">
+      <h2>Examples</h2>
+      <label for="exampleSelect" class="side-note">Built-in examples</label>
+      <select id="exampleSelect">
+<option value="" disabled hidden>—</option>
     <option value="blink.py">blink.py — blink on RB0</option>
     <option value="button.py">button.py — button on RB1 lights RB0</option>
     <option value="counter.py">counter.py — count to 10</option>
@@ -232,38 +258,51 @@
     <option value="uart.py">uart.py — serial console, print and "on"/"off" commands</option>
     <option value="operators.py">operators.py — percent, masks and shifts from the ADC</option>
     <option value="sugar.py">sugar.py — defaults, @property and f-strings</option>
-  </select>
-  <div class="spacer"></div>
+        </select>
+      <ul id="exampleList" class="item-list"></ul>
+      <p class="side-note">Examples are read-only starting points: Save asks for a name and keeps your copy in projects/.</p>
+    </section>
+    <section id="view-libraries" class="side-view hidden">
+      <h2>Library Manager</h2>
+      <p class="side-note"><code>leds</code> — built-in library (blink, alternate, all_off), embedded in the binary.</p>
+      <div class="side-row"><button id="insertLedsBtn" class="side-btn">Insert import leds</button></div>
+      <p class="side-note">Your own libraries live next to your program or in <code>lib/</code>; compile those from the CLI: <code>micropyc main.py</code>.</p>
+    </section>
+  </aside>
+
+  <div id="editorColumn">
+    <div id="editorTabs"><span id="filename" title="Current file">untitled</span></div>
+    <div class="editor-wrap">
+      <div id="gutter">1</div>
+      <div class="code-area">
+        <pre id="highlight" aria-hidden="true"></pre>
+        <textarea id="editor" spellcheck="false" autocomplete="off"
+          autocapitalize="off" autocorrect="off"
+          aria-label="MicroPython-style Python code editor"></textarea>
+      </div>
+    </div>
+    <section id="bottomPanel">
+      <div class="tabs" role="tablist">
+        <button id="tabOutput" class="active" role="tab">Output</button>
+        <button id="tabAsm" role="tab">program.asm</button>
+        <button id="tabHex" role="tab">program.hex</button>
+      </div>
+      <div id="errorBanner" title="Click to jump to the error line"></div>
+      <div class="output-panels">
+        <pre id="outputOut"><span class="placeholder">Press Verify (✓) or Ctrl+Enter to Compile the sketch.</span></pre>
+        <pre id="asmOut" class="hidden"><span class="placeholder">The assembly listing will appear here after compiling.</span></pre>
+        <pre id="hexOut" class="hidden"><span class="placeholder">The Intel HEX, ready to flash, will appear here.</span></pre>
+      </div>
+    </section>
+  </div>
+</div>
+
+<footer id="statusBar">
+  <span>PIC16F877A</span>
   <span id="status" role="status"></span>
-  <button id="downloadBtn" disabled>Download .hex</button>
-  <button id="compileBtn">Compile</button>
-</header>
-<main>
-  <div class="editor-wrap">
-    <div id="gutter">1</div>
-    <div class="code-area">
-      <pre id="highlight" aria-hidden="true"></pre>
-      <textarea id="editor" spellcheck="false" autocomplete="off"
-        autocapitalize="off" autocorrect="off"
-        aria-label="MicroPython-style Python code editor"></textarea>
-    </div>
-  </div>
-  <div class="output-wrap">
-    <div class="tabs" role="tablist">
-      <button id="tabAsm" class="active" role="tab">program.asm</button>
-      <button id="tabHex" role="tab">program.hex</button>
-    </div>
-    <div id="errorBanner"></div>
-    <div class="output-panels">
-      <pre id="asmOut"><span class="placeholder">Press "Compile" (or Ctrl+Enter) to see the assembly listing.</span></pre>
-      <pre id="hexOut" class="hidden"><span class="placeholder">The Intel HEX, ready to flash, will appear here.</span></pre>
-    </div>
-  </div>
-</main>
-<footer>
-  MicroPython-style Python syntax ·
-  <kbd>Ctrl</kbd>+<kbd>Enter</kbd> compiles · <kbd>Ctrl</kbd>+<kbd>S</kbd> saves
-  into <kbd>projects/</kbd> · <kbd>Tab</kbd> inserts 4 spaces
+  <div class="spacer"></div>
+  <span id="cursorPos">Ln 1, Col 1</span>
+  <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> Verify · <kbd>Ctrl</kbd>+<kbd>S</kbd> Save · <kbd>Tab</kbd> 4 spaces</span>
 </footer>
 <script>
 "use strict";
@@ -275,6 +314,7 @@ const highlight = document.getElementById("highlight");
 const gutter = document.getElementById("gutter");
 const statusEl = document.getElementById("status");
 const errorBanner = document.getElementById("errorBanner");
+const outputOut = document.getElementById("outputOut");
 const asmOut = document.getElementById("asmOut");
 const hexOut = document.getElementById("hexOut");
 const downloadBtn = document.getElementById("downloadBtn");
@@ -287,8 +327,8 @@ let lastHex = null;
 let errorLine = null;
 // File state: currentName is the projects/ file being edited (null
 // for untitled / examples, so Save prompts for a name);
-// displayName is what the header shows; savedContent is the content
-// as last saved or loaded, to detect unsaved changes.
+// displayName is what the editor tab shows; savedContent is the
+// content as last saved or loaded, to detect unsaved changes.
 let currentName = null;
 let displayName = "untitled";
 let savedContent = "";
@@ -320,6 +360,7 @@ function updateFilename() {
     dot.title = "Unsaved changes";
     filenameEl.appendChild(dot);
   }
+  document.title = displayName + " — micropyc IDE";
 }
 
 function confirmDiscard() {
@@ -337,6 +378,8 @@ function loadContent(content, name, label) {
   errorBanner.style.display = "none";
   renderEditor();
   updateFilename();
+  updateCursor();
+  markCurrentItems();
   editor.focus();
 }
 
@@ -364,6 +407,21 @@ async function refreshFiles(selectName) {
       if (files.includes(keep)) fileSelect.value = keep;
       openBtn.disabled = false;
     }
+    const list = document.getElementById("fileList");
+    list.innerHTML = "";
+    for (const name of files) {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.textContent = name;
+      btn.dataset.file = name;
+      btn.addEventListener("click", () => {
+        fileSelect.value = name;
+        openFile();
+      });
+      li.appendChild(btn);
+      list.appendChild(li);
+    }
+    markCurrentItems();
   } catch (err) {
     setStatus("Could not list projects/: " + err, "error");
   }
@@ -448,6 +506,46 @@ document.addEventListener("keydown", e => {
   }
 });
 
+// Activity bar: switch the side panel view; clicking the active
+// icon again collapses the panel, like Arduino IDE / VS Code.
+const sidePanel = document.getElementById("sidePanel");
+let activeView = "sketchbook";
+document.querySelectorAll(".activity-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const view = btn.dataset.view;
+    if (view === activeView && !sidePanel.classList.contains("hidden")) {
+      sidePanel.classList.add("hidden");
+      btn.classList.remove("active");
+      return;
+    }
+    activeView = view;
+    sidePanel.classList.remove("hidden");
+    document.querySelectorAll(".activity-btn").forEach(b =>
+      b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".side-view").forEach(s =>
+      s.classList.toggle("hidden", s.id !== "view-" + view));
+  });
+});
+function showView(view) {
+  document.querySelector('.activity-btn[data-view="' + view + '"]').click();
+  if (sidePanel.classList.contains("hidden")) {
+    document.querySelector('.activity-btn[data-view="' + view + '"]').click();
+  }
+}
+
+document.getElementById("insertLedsBtn").addEventListener("click", () => {
+  if (editor.value.includes("import leds")) {
+    setStatus("import leds is already in the sketch", "");
+    return;
+  }
+  editor.setRangeText("import leds\n", 0, 0, "end");
+  errorLine = null;
+  renderEditor();
+  updateFilename();
+  setStatus("Inserted: import leds", "ok");
+  editor.focus();
+});
+
 function escapeHtml(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
@@ -528,10 +626,22 @@ function syncScroll() {
   gutter.scrollTop = editor.scrollTop;
 }
 
+function updateCursor() {
+  const pos = editor.selectionStart;
+  const before = editor.value.slice(0, pos);
+  const line = before.split("\n").length;
+  const col = pos - before.lastIndexOf("\n");
+  document.getElementById("cursorPos").textContent =
+    "Ln " + line + ", Col " + col;
+}
+editor.addEventListener("keyup", updateCursor);
+editor.addEventListener("click", updateCursor);
+
 editor.addEventListener("input", () => {
   errorLine = null;
   renderEditor();
   updateFilename();
+  updateCursor();
 });
 editor.addEventListener("scroll", syncScroll);
 editor.addEventListener("keydown", e => {
@@ -548,17 +658,48 @@ editor.addEventListener("keydown", e => {
   }
 });
 
-exampleSelect.addEventListener("change", e => {
+function loadExample(name) {
   if (!confirmDiscard()) {
     exampleSelect.value = selectedExample; // keep what was loaded
     return;
   }
-  selectedExample = e.target.value;
+  selectedExample = name;
+  exampleSelect.value = name;
   // Examples are read-only starting points: currentName stays null so
   // Save prompts for a name and saves a copy into projects/.
   loadContent(EXAMPLES[selectedExample] || "", null,
     selectedExample + " (example)");
   setStatus("", "");
+}
+exampleSelect.addEventListener("change", e => loadExample(e.target.value));
+
+// Clickable example list in the side panel, built from the select.
+const exampleList = document.getElementById("exampleList");
+for (const opt of exampleSelect.options) {
+  if (!opt.value) continue;
+  const li = document.createElement("li");
+  const btn = document.createElement("button");
+  btn.textContent = opt.textContent;
+  btn.dataset.example = opt.value;
+  btn.addEventListener("click", () => loadExample(opt.value));
+  li.appendChild(btn);
+  exampleList.appendChild(li);
+}
+function markCurrentItems() {
+  document.querySelectorAll("#exampleList button").forEach(b =>
+    b.classList.toggle("current", b.dataset.example === selectedExample));
+  document.querySelectorAll("#fileList button").forEach(b =>
+    b.classList.toggle("current", b.dataset.file === currentName));
+}
+
+// Toolbar search filters the example list, Arduino-style.
+document.getElementById("sketchSearch").addEventListener("input", e => {
+  const q = e.target.value.trim().toLowerCase();
+  if (q) showView("examples");
+  document.querySelectorAll("#exampleList li").forEach(li => {
+    li.style.display =
+      li.textContent.toLowerCase().includes(q) ? "" : "none";
+  });
 });
 
 function setStatus(text, cls) {
@@ -566,12 +707,20 @@ function setStatus(text, cls) {
   statusEl.className = cls || "";
 }
 
+function logOutput(lines) {
+  outputOut.textContent = lines.join("\n") + "\n";
+  outputOut.scrollTop = outputOut.scrollHeight;
+}
+
 function showTab(which) {
+  outputOut.classList.toggle("hidden", which !== "output");
   asmOut.classList.toggle("hidden", which !== "asm");
   hexOut.classList.toggle("hidden", which !== "hex");
+  document.getElementById("tabOutput").classList.toggle("active", which === "output");
   document.getElementById("tabAsm").classList.toggle("active", which === "asm");
   document.getElementById("tabHex").classList.toggle("active", which === "hex");
 }
+document.getElementById("tabOutput").addEventListener("click", () => showTab("output"));
 document.getElementById("tabAsm").addEventListener("click", () => showTab("asm"));
 document.getElementById("tabHex").addEventListener("click", () => showTab("hex"));
 
@@ -585,11 +734,17 @@ function goToLine(line) {
   const lineHeight = parseFloat(getComputedStyle(editor).lineHeight) || 20;
   editor.scrollTop = Math.max(0, (line - 3) * lineHeight);
   syncScroll();
+  updateCursor();
 }
+errorBanner.addEventListener("click", () => {
+  if (errorLine) goToLine(errorLine);
+});
 
 async function compile() {
   compileBtn.disabled = true;
   setStatus("Compiling…", "");
+  showTab("output");
+  logOutput(["Compiling sketch " + displayName + " for PIC16F877A…"]);
   try {
     const resp = await fetch("/compile", {
       method: "POST",
@@ -604,12 +759,25 @@ async function compile() {
       hexOut.textContent = data.hex;
       lastHex = data.hex;
       downloadBtn.disabled = false;
+      const pct = Math.round(data.words / 8192 * 100);
+      logOutput([
+        "Compiling sketch " + displayName + " for PIC16F877A…",
+        "Sketch uses " + data.words + " words (" + pct +
+          "%) of program storage space. Maximum is 8192 words.",
+        "Done compiling. Press Upload (↑) to download program.hex, " +
+          "then flash it with your programmer."
+      ]);
       setStatus("Compiled: " + data.words + " words", "ok");
       renderEditor();
     } else {
       const msg = data.error || "Unknown error";
       errorBanner.textContent = "Compile error: " + msg;
       errorBanner.style.display = "block";
+      logOutput([
+        "Compiling sketch " + displayName + " for PIC16F877A…",
+        "Compile error: " + msg,
+        "Error compiling for board PIC16F877A."
+      ]);
       setStatus("Compile error", "error");
       const m = /line\s+(\d+)/.exec(msg);
       errorLine = m ? parseInt(m[1], 10) : null;
@@ -619,6 +787,7 @@ async function compile() {
   } catch (err) {
     errorBanner.textContent = "Could not reach the local server: " + err;
     errorBanner.style.display = "block";
+    logOutput(["Could not reach the local server: " + err]);
     setStatus("No connection to the server", "error");
   } finally {
     compileBtn.disabled = false;
@@ -637,6 +806,7 @@ downloadBtn.addEventListener("click", () => {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+  setStatus("Downloaded program.hex", "ok");
 });
 
 // Start with the Python blink example loaded, and list projects/.

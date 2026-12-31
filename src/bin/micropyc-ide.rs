@@ -493,5 +493,11 @@ mod tests {
         assert!(page.contains("(value >> 2) * 100 // 255")); // operators.py
         assert!(page.contains("def report(times=1, wait=500):")); // sugar.py
         assert!(page.contains("Compile"));
+        // Arduino IDE style chrome.
+        assert!(page.contains("Verify"));
+        assert!(page.contains("PIC16F877A"));
+        assert!(page.contains("Output"));
+        assert!(page.contains("Sketchbook"));
+        assert!(page.contains("#00979d"));
     }
 }

@@ -1173,8 +1173,11 @@ prints `micropyc IDE ready at http://127.0.0.1:7878`; if the port is
 already taken, it says so with a clear error. To stop it, `Ctrl+C`
 in the terminal.
 
-What the page brings (dark theme, everything embedded in the binary,
-no CDN):
+What the page brings (an Arduino IDE 2.x style layout: top toolbar
+with round Verify/Upload buttons and a board selector, an icon
+activity bar with Sketchbook / Examples / Library Manager panels, an
+editor tab, a bottom Output panel and a teal status bar; dark theme,
+everything embedded in the binary, no CDN):
 
 - An editor with line numbers and Python syntax highlighting:
   keywords (`def`, `while`, `Pin`, `ADC`, `PWM`, `UART`, `print`,
@@ -1187,10 +1190,15 @@ no CDN):
   read-only starting points: when loaded, the file shows as
   "blink.py (example)" and **Save** asks you for a name, to save your
   copy without touching the example.
-- **Compile** (or `Ctrl+Enter`) compiles the Python code. It shows
-  the `.asm` and the `.hex` in tabs and how many words came out
-  ("Compiled: 25 words"). If there is an error, it shows it with its
-  line number and takes you to that line in the editor.
+- **Verify** (the round ✓ button, or `Ctrl+Enter`) compiles the
+  Python code. The bottom panel logs Arduino-style messages in its
+  **Output** tab ("Sketch uses 25 words (0%) of program storage
+  space. Maximum is 8192 words.") and shows the `.asm` and the
+  `.hex` in their own tabs. If there is an error, it shows it with
+  its line number and takes you to that line in the editor; clicking
+  the error banner jumps there again. The board selector reads
+  **PIC16F877A** and the port selector stays disabled on purpose:
+  micropyc does not flash hardware, so there is no port to pick.
 - **Files in `projects/`**: your programs are saved in the
   `projects/` folder next to where the server runs (it is created by
   itself on startup). **New** clears the editor with a Python
@@ -1204,8 +1212,11 @@ no CDN):
   discarding them. Names can only carry letters, numbers, `.`, `_`
   and `-`, and must end in `.py`: no paths, so no file leaves
   `projects/`.
-- A **Download .hex** button: it downloads the last compiled HEX as
-  `program.hex`, for your programmer (see the hardware status note above).
+- **Upload** (the round ↑ button): it downloads the last compiled
+  HEX as `program.hex`, for your programmer (see the hardware
+  status note above). The toolbar search box filters the Examples
+  panel, and the Library Manager panel can insert `import leds`
+  into the sketch.
 
 Underneath it is hand-rolled HTTP/1.1 over `std::net::TcpListener`
 (`src/bin/micropyc-ide.rs`; the page lives in `assets/ide.html` and
